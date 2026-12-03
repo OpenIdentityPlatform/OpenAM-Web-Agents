@@ -18,6 +18,8 @@ name: Windows Web Agent
 on:
   workflow_call:
     inputs:
+      ref:
+        type: string
       target:
         required: true
         type: string
@@ -37,6 +39,8 @@ jobs:
     runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
       - name: Build ZIP, run unit tests and load the Windows module
         id: package
         shell: pwsh

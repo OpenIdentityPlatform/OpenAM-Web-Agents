@@ -33,6 +33,14 @@ Each job builds its ZIP, runs the agent unit tests for the packaged architecture
 
 The separate `ibmhttp7zip` Make target requires an IBM HTTP Server 7 SDK and a matching server for validation.
 
+## Publishing a release
+
+On GitHub, open **Actions → Release → Run workflow** and select `master`. Enter the release version (for example, `4.2.0`) and the next development version (for example, `4.2.1-SNAPSHOT`). The workflow needs permission to push version commits to `master`, create a tag and publish a GitHub Release.
+
+Release updates `VERSION` in the Makefile and pushes the release commit and its tag together. Build then tests that commit across the full platform matrix. Release verifies all 23 distribution ZIPs and their uploaded digests, publishes them with generated release notes, and updates `master` to the next development version.
+
+If a job fails, use **Re-run failed jobs** on the same run to resume from the prepared commit. A source fix after tagging needs a new release version. If another commit reaches `master` during the build, the development update stops. In that case, apply the next development version to `master` after checking the published release.
+
 ## Building locally
 
 On Debian or Ubuntu install the Unix build tools and development libraries:

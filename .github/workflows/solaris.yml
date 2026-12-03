@@ -19,6 +19,8 @@ name: Solaris Apache
 on:
   workflow_call:
     inputs:
+      ref:
+        type: string
       target:
         type: string
         required: true
@@ -36,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Build ZIP, run unit tests and load the Apache module on Solaris 11.4
         # v1.4.2 pins the GCC 14 image to solaris-builder v2.0.8 (CBE 11.4.90).
