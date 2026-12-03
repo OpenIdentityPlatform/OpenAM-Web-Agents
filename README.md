@@ -1,6 +1,6 @@
 ## OpenAM Web Policy Agents
 [![Latest release](https://img.shields.io/github/release/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases)
-[![Build Status](https://travis-ci.org/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://travis-ci.org/OpenIdentityPlatform/OpenAM-Web-Agents)
+[![Build](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml/badge.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml)
 [![Issues](https://img.shields.io/github/issues/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/issues)
 [![Last commit](https://img.shields.io/github/last-commit/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/commits/master)
 [![License](https://img.shields.io/badge/license-CDDL-blue.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/blob/master/LICENSE.md)
@@ -18,15 +18,61 @@ This project is licensed under the [Common Development and Distribution License 
 * [OpenAM Web Policy Agent (Apache 2.4 Linux x64 ZIP)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases)
 * [OpenAM Web Policy Agent (IIS  Windows x32/x64 ZIP)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases)
 
-## How-to build
-```bash
-sudo apt-get install -qq -y libpcre3-dev libbz2-dev
-git clone --recursive  https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents.git
-cd OpenAM-Web-Agents
-./prepare-apache.sh
-make apache22zip && ls build/*.zip
-make apachezip && ls build/*.zip
+## Build artifacts
+
+Open a [Build workflow run](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml) and download the ZIP for your server, OS and CPU from **Artifacts**. Each successful job uploads its tested package for five days. The agent module must match the server's architecture.
+
+| Operating system | Apache 2.2 and 2.4 build targets | Other build targets |
+| --- | --- | --- |
+| Linux | x86, x86-64, ARM64 | Varnish 3.0 and 4.1 on x86-64 |
+| Windows | x86, x64, ARM64 | One IIS ZIP containing x86 and x64 modules |
+| macOS | Intel x86-64, Apple Silicon ARM64 | |
+| Oracle Solaris 11.4 | x86, x86-64 | |
+
+The Solaris jobs run in a Solaris guest on Ubuntu. Each Apache job loads the module from the extracted ZIP with a matching version of httpd. The Varnish jobs import the packaged VMOD, and the IIS job checks both DLLs.
+
+The separate `ibmhttp7zip` Make target requires an IBM HTTP Server 7 SDK and a matching server for validation.
+
+## Building locally
+
+On Debian or Ubuntu install the Unix build tools and development libraries:
+
+```sh
+sudo apt-get install build-essential curl file git libexpat1-dev libpcre2-dev perl unzip ca-certificates
 ```
+
+On macOS install the Xcode command line tools and Homebrew's `pcre2`. From the repository root, build and verify a single package:
+
+```sh
+ci/build-apache.sh apache24 x64
+ls build/*.zip
+```
+
+Use `apache22` for Apache 2.2 or `arm64` on an ARM64 host. Use `x86` with a 32-bit Linux userspace or the matching Solaris toolchain. The existing `make apachezip` and `make apache22zip` targets also build ZIPs. On Unix they prepare their private Apache and APR development files under `.deps/` on first use. Each ZIP target cleans `build/`, so copy the archive before building another in the same checkout.
+
+To run the Linux x86-64 job locally with Docker:
+
+```sh
+docker build --platform linux/amd64 -t web-agent-builder -f ci/Dockerfile.apache ci
+docker run --rm --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" web-agent-builder ci/build-apache.sh apache24 x64
+```
+
+For Varnish, build the matching daemon and compile the packaged VCL in Docker:
+
+```sh
+docker build --platform linux/amd64 -t varnish-builder -f ci/Dockerfile.varnish ci
+version=$(awk '$1 == "VERSION" && $2 == ":=" {print $3; exit}' Makefile)
+docker run --rm --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" varnish-builder ci/varnish.sh varnish4 "$version" /src/artifacts
+```
+
+Use `varnish3` for Varnish 3.0. On Windows, install Visual Studio with the C++ toolchain for the target architecture, the Windows SDK, CMake and Python 3.12 or newer. From a checkout, use:
+
+```powershell
+python ci/windows/build.py --target apache24 --arch x64
+python ci/windows/build.py --target iis --arch x64
+```
+
+The IIS command builds the combined package. For Apache choose `apache22` or `apache24` and `x86`, `x64` or `arm64`.
 
 ## Support and Mailing List Information
 * OpenAM Web Policy Agent Community Wiki: https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/wiki

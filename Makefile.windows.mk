@@ -12,16 +12,25 @@
 # information: "Portions copyright [year] [name of copyright owner]".
 #
 # Copyright 2014 - 2016 ForgeRock AS.
+# Portions Copyright 2026 3A Systems, LLC.
 #
 
 ifndef	WINDOWS_MK_INCLUDED
 WINDOWS_MK_INCLUDED := true
 
-CC32 := $(shell powershell 'Get-Command cl.exe | Where-Object {$$_.Definition -ne "" -and $$_.Definition -notlike "*amd64*"} | Select-Object -ExpandProperty Definition')
+# Preserve 64=1 and 64=; ARCH=arm64 explicitly selects the ARM64 toolset.
+ARCH ?= $(if $(64),$(if $(filter ARM64,$(PROCESSOR_ARCHITECTURE)),arm64,x64),x86)
+apachezip: ZIP_TARGET = apache24
+apache22zip: ZIP_TARGET = apache22
+iiszip: ZIP_TARGET = iis
+apachezip apache22zip iiszip: clean
+	python ci/windows/build.py --target $(ZIP_TARGET) --arch $(if $(filter iiszip,$@),x64,$(ARCH)) --version "$(VERSION)" $(if $(DEBUG),--debug)
+
+CC32 = $(shell powershell 'Get-Command cl.exe | Where-Object {$$_.Definition -ne "" -and $$_.Definition -notlike "*amd64*"} | Select-Object -ExpandProperty Definition')
 CC = cl
-LINK32 := $(shell powershell 'Get-Command link.exe | Where-Object {$$_.Definition -ne "" -and $$_.Definition -notlike "*amd64*"} | Select-Object -ExpandProperty Definition')
-LIB32_VC := $(shell powershell 'Get-Command link.exe | Where-Object {$$_.Definition -ne "" -and $$_.Definition -notlike "*amd64*"} | Select-Object -ExpandProperty Definition | split-path -parent | split-path -parent')
-LIB32_SDK := $(shell powershell 'Get-ChildItem "$(WindowsSdkDir)" -recurse | Where-Object {$$_.PSIsContainer -eq $$true -and $$_.Name -eq "um"} | Select-Object -Index 1 | Select-Object -Expand FullName')
+LINK32 = $(shell powershell 'Get-Command link.exe | Where-Object {$$_.Definition -ne "" -and $$_.Definition -notlike "*amd64*"} | Select-Object -ExpandProperty Definition')
+LIB32_VC = $(shell powershell 'Get-Command link.exe | Where-Object {$$_.Definition -ne "" -and $$_.Definition -notlike "*amd64*"} | Select-Object -ExpandProperty Definition | split-path -parent | split-path -parent')
+LIB32_SDK = $(shell powershell 'Get-ChildItem "$(WindowsSdkDir)" -recurse | Where-Object {$$_.PSIsContainer -eq $$true -and $$_.Name -eq "um"} | Select-Object -Index 1 | Select-Object -Expand FullName')
 LINK = link
 RC = rc
 SHARED = /DLL
@@ -37,7 +46,7 @@ LIBS = kernel32.lib user32.lib ws2_32.lib crypt32.lib advapi32.lib shlwapi.lib s
 $(IIS_OUT_OBJS): COMPILEOPTS += /TP
 $(TEST_OBJECTS): CFLAGS += /D HAVE_MSVC_THREAD_LOCAL_STORAGE /D HAVE__SNPRINTF_S /D HAVE__VSNPRINTF_S /D UNIT_TESTING_DEBUG=1
 
-ifneq ($(findstring $(MAKECMDGOALS), iis32 iis64 iiszip),)
+ifneq ($(findstring $(MAKECMDGOALS), iis32 iis64),)
 LIB64ENV := $(shell echo $(LIBPATH) | findstr amd64)
 
 ifeq (,$(LIB64ENV))

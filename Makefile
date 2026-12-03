@@ -12,6 +12,7 @@
 # information: "Portions copyright [year] [name of copyright owner]".
 #
 # Copyright 2014 - 2016 ForgeRock AS.
+# Portions Copyright 2026 3A Systems, LLC.
 #
 
 # make options:
@@ -21,7 +22,7 @@
 64=1
 # DEBUG=1
 
-VERSION := 4.1.0
+VERSION := 4.2.0-SNAPSHOT
 
 ifneq ("$(PROGRAMFILES)$(ProgramFiles)","")
  OS_ARCH := WINNT
@@ -110,12 +111,12 @@ endif
 TEST_SOURCES := $(wildcard cmocka/*.c) $(wildcard tests/*.c)
 TEST_OBJECTS := $(addprefix $(OBJDIR)/,$(TEST_SOURCES:.c=.$(OBJ)))
 
-$(APACHE_OUT_OBJS): CFLAGS += $(COMPILEFLAG)Iextlib/$(OS_ARCH)_$(OS_MARCH)/apache24/include \
+$(APACHE_OUT_OBJS): CFLAGS += $(APACHE_CPPFLAGS) $(COMPILEFLAG)Iextlib/$(OS_ARCH)_$(OS_MARCH)/apache24/include \
 	$(COMPILEFLAG)Iextlib/$(OS_ARCH)$(OS_MARCH)/apache24/include \
 	$(COMPILEFLAG)Iextlib/$(OS_ARCH)/apache24/include $(COMPILEFLAG)DAPACHE2 $(COMPILEFLAG)DAPACHE24
-$(VARNISH_OUT_OBJS): CFLAGS += $(COMPILEFLAG)Iextlib/$(OS_ARCH)/varnish/include
-$(VARNISH3_OUT_OBJS): CFLAGS += $(COMPILEFLAG)Iextlib/$(OS_ARCH)/varnish3/include
-$(APACHE22_OUT_OBJS): CFLAGS += $(COMPILEFLAG)Iextlib/$(OS_ARCH)_$(OS_MARCH)/apache22/include \
+$(VARNISH_OUT_OBJS): CFLAGS += $(VARNISH_CPPFLAGS) $(COMPILEFLAG)Iextlib/$(OS_ARCH)/varnish/include
+$(VARNISH3_OUT_OBJS): CFLAGS += $(VARNISH_CPPFLAGS) $(COMPILEFLAG)Iextlib/$(OS_ARCH)/varnish3/include
+$(APACHE22_OUT_OBJS): CFLAGS += $(APACHE_CPPFLAGS) $(COMPILEFLAG)Iextlib/$(OS_ARCH)_$(OS_MARCH)/apache22/include \
 	$(COMPILEFLAG)Iextlib/$(OS_ARCH)$(OS_MARCH)/apache22/include \
 	$(COMPILEFLAG)Iextlib/$(OS_ARCH)/apache22$(VENDOR_EXT)/include $(COMPILEFLAG)DAPACHE2
 $(TEST_OBJECTS): CFLAGS += $(COMPILEFLAG)I.$(PS)cmocka $(COMPILEFLAG)I.$(PS)tests $(COMPILEFLAG)I.$(PS)$(OBJDIR)$(PS)tests \
@@ -136,6 +137,36 @@ ifeq ($(OS_ARCH), Darwin)
 endif
 ifeq ($(OS_ARCH), WINNT)
  include Makefile.windows.mk
+endif
+
+ifeq ($(OS_ARCH_EXT),_arm64)
+ ZIP_PLATFORM := $(OS_ARCH)_arm64
+else
+ ZIP_PLATFORM := $(OS_ARCH)$(OS_ARCH_EXT)$(OS_BITS)
+endif
+
+# ZIP recipes clean the shared build tree before compiling and packaging.
+ifneq ($(filter all %zip tests,$(or $(MAKECMDGOALS),all)),)
+ .NOTPARALLEL:
+endif
+
+ifneq ($(filter Linux Darwin SunOS,$(OS_ARCH)),)
+ APACHE_DEP_ROOT ?= $(CURDIR)/.deps/$(OS_ARCH)-$(OS_MARCH)$(OS_BITS)
+ ifeq ($(strip $(APACHE_CPPFLAGS)),)
+  # Preserve externally supplied SDKs and the IBM HTTP Server include path.
+  ifeq ($(wildcard extlib/$(OS_ARCH)_$(OS_MARCH)/apache24/include/httpd.h extlib/$(OS_ARCH)$(OS_MARCH)/apache24/include/httpd.h extlib/$(OS_ARCH)/apache24/include/httpd.h),)
+   $(APACHE_OUT_OBJS): CFLAGS += -I$(APACHE_DEP_ROOT)/apache24/include -I$(APACHE_DEP_ROOT)/apache24/include/apr-1
+   $(APACHE_OUT_OBJS): | $(APACHE_DEP_ROOT)/apache24/.ready
+  endif
+  ifeq ($(filter ibmhttp7zip,$(MAKECMDGOALS)),)
+   ifeq ($(wildcard extlib/$(OS_ARCH)_$(OS_MARCH)/apache22/include/httpd.h extlib/$(OS_ARCH)$(OS_MARCH)/apache22/include/httpd.h extlib/$(OS_ARCH)/apache22/include/httpd.h),)
+    $(APACHE22_OUT_OBJS): CFLAGS += -I$(APACHE_DEP_ROOT)/apache22/include -I$(APACHE_DEP_ROOT)/apache22/include/apr-1
+    $(APACHE22_OUT_OBJS): | $(APACHE_DEP_ROOT)/apache22/.ready
+   endif
+  endif
+ endif
+ $(APACHE_DEP_ROOT)/%/.ready: prepare-apache.sh ci/apache-sources.txt
+	./prepare-apache.sh $* "$(@D)" "$(if $(strip $(64)),64,32)"
 endif
 
 VERSION_NUM := $(shell $(ECHO) $(VERSION) | $(SED) "s/[^-\.0-9]*//g" | $(SED) "s/[\.-]/,/g" | $(SED) "/.*,$$/ s/$$/0/")
@@ -195,25 +226,25 @@ test_includes:
 	$(ECHO) "};" >> $(OBJDIR)$(PS)tests$(PS)tests.h
 	$(SED) -ie "s$(SUB)\"$(SUB) $(SUB)g" $(OBJDIR)$(PS)tests$(PS)tests.h
 
+ifneq ($(OS_ARCH),WINNT)
 apachezip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"2.4.x"'
 apachezip: CONTAINER = $(strip Apache 2.4 $(OS_ARCH)$(OS_ARCH_EXT) $(subst _,,$(OS_BITS)))
 apachezip: clean build version apache agentadmin
 	@$(ECHO) "[***** Building Apache 2.4 agent archive *****]"
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)bin
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)lib
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)legal
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)instances
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)log
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)config
-	-$(CP) $(OBJDIR)$(PS)agentadmin* $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)bin$(PS)
-	-$(CP) $(OBJDIR)$(PS)mod_openam.so $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)lib$(PS)
-	-$(CP) $(OBJDIR)$(PS)mod_openam.dll $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)lib$(PS)
-	-$(CP) $(OBJDIR)$(PS)mod_openam.pdb $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)lib$(PS)
-	-$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)config$(PS)
-	-$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)legal$(PS)
-	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Apache_v24_$(OS_ARCH)$(OS_ARCH_EXT)$(OS_BITS)_$(VERSION).zip web_agents
+	$(MKDIR) $(OBJDIR)$(PS)web_agents
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)bin
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)lib
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)legal
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)instances
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)log
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)config
+	$(CP) $(OBJDIR)$(PS)agentadmin* $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)bin$(PS)
+	$(CP) $(OBJDIR)$(PS)mod_openam.so $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)lib$(PS)
+	$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)config$(PS)
+	$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache24_agent$(PS)legal$(PS)
+	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Apache_v24_$(ZIP_PLATFORM)_$(VERSION).zip web_agents
+endif
 
 apache22_pre:
 	-$(CP) source$(PS)apache$(PS)agent.c source$(PS)apache$(PS)agent22.c
@@ -221,25 +252,25 @@ apache22_pre:
 apache22_post:
 	-$(RMALL) source$(PS)apache$(PS)agent22.c
 
+ifneq ($(OS_ARCH),WINNT)
 apache22zip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"2.2.x"'
 apache22zip: CONTAINER = $(strip Apache 2.2 $(OS_ARCH)$(OS_ARCH_EXT) $(subst _,,$(OS_BITS)))
 apache22zip: clean build version apache22 agentadmin
 	@$(ECHO) "[***** Building Apache 2.2 agent archive *****]"
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)bin
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)lib
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)legal
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)instances
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)log
-	-$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)config
-	-$(CP) $(OBJDIR)$(PS)agentadmin* $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)bin$(PS)
-	-$(CP) $(OBJDIR)$(PS)mod_openam.so $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)lib$(PS)
-	-$(CP) $(OBJDIR)$(PS)mod_openam.dll $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)lib$(PS)
-	-$(CP) $(OBJDIR)$(PS)mod_openam.pdb $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)lib$(PS)
-	-$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)config$(PS)
-	-$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)legal$(PS)
-	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Apache_v22_$(OS_ARCH)$(OS_ARCH_EXT)$(OS_BITS)_$(VERSION).zip web_agents
+	$(MKDIR) $(OBJDIR)$(PS)web_agents
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)bin
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)lib
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)legal
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)instances
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)log
+	$(MKDIR) $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)config
+	$(CP) $(OBJDIR)$(PS)agentadmin* $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)bin$(PS)
+	$(CP) $(OBJDIR)$(PS)mod_openam.so $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)lib$(PS)
+	$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)config$(PS)
+	$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)apache22_agent$(PS)legal$(PS)
+	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Apache_v22_$(ZIP_PLATFORM)_$(VERSION).zip web_agents
+endif
 
 ibmhttp7zip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"2.2.x (IBM HTTP Server 7)"'
 ibmhttp7zip: VENDOR_EXT = _ibmhttp
@@ -260,8 +291,9 @@ ibmhttp7zip: clean build version apache22 agentadmin
 	-$(CP) $(OBJDIR)$(PS)mod_openam.pdb $(OBJDIR)$(PS)web_agents$(PS)httpserver7_agent$(PS)lib$(PS)
 	-$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)httpserver7_agent$(PS)config$(PS)
 	-$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)httpserver7_agent$(PS)legal$(PS)
-	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a IBMHTTP_v7_$(OS_ARCH)$(OS_ARCH_EXT)$(OS_BITS)_$(VERSION).zip web_agents
+	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a IBMHTTP_v7_$(ZIP_PLATFORM)_$(VERSION).zip web_agents
 
+ifneq ($(OS_ARCH),WINNT)
 iiszip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"7.5, 8.x"'
 iiszip: CONTAINER = $(strip IIS 7.5, 8.x $(OS_ARCH)$(OS_ARCH_EXT) 32\/64bit)
 iiszip: clean build version iis
@@ -279,6 +311,7 @@ iiszip: clean build version iis
 	-$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)iis_agent$(PS)config$(PS)
 	-$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)iis_agent$(PS)legal$(PS)
 	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a IIS_$(OS_ARCH)_$(VERSION).zip web_agents
+endif
 
 varnishzip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"4.1.x"'
 varnishzip: CONTAINER = $(strip Varnish 4.1.x $(OS_ARCH)$(OS_ARCH_EXT) $(subst _,,$(OS_BITS)))
@@ -296,7 +329,7 @@ varnishzip: clean build version varnish agentadmin
 	-$(CP) $(OBJDIR)$(PS)libvmod_am.so $(OBJDIR)$(PS)web_agents$(PS)varnish_agent$(PS)lib$(PS)
 	-$(CP) config$(PS)* $(OBJDIR)$(PS)web_agents$(PS)varnish_agent$(PS)config$(PS)
 	-$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)varnish_agent$(PS)legal$(PS)
-	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Varnish_v4_$(OS_ARCH)$(OS_ARCH_EXT)$(OS_BITS)_$(VERSION).zip web_agents
+	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Varnish_v4_$(ZIP_PLATFORM)_$(VERSION).zip web_agents
 
 varnish3zip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"3.0.x"'
 varnish3zip: CONTAINER = $(strip Varnish 3.0.x $(OS_ARCH)$(OS_ARCH_EXT) $(subst _,,$(OS_BITS)))
@@ -316,5 +349,5 @@ varnish3zip: clean build version varnish3 agentadmin
 	-$(CP) $(OBJDIR)$(PS)web_agents$(PS)varnish3_agent$(PS)config$(PS)agent.vcl3.template $(OBJDIR)$(PS)web_agents$(PS)varnish3_agent$(PS)config$(PS)agent.vcl.template
 	-$(RMALL) $(OBJDIR)$(PS)web_agents$(PS)varnish3_agent$(PS)config$(PS)agent.vcl3.template
 	-$(CP) legal$(PS)* $(OBJDIR)$(PS)web_agents$(PS)varnish3_agent$(PS)legal$(PS)
-	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Varnish_v3_$(OS_ARCH)$(OS_ARCH_EXT)$(OS_BITS)_$(VERSION).zip web_agents
+	$(CD) $(OBJDIR) && $(EXEC)agentadmin --a Varnish_v3_$(ZIP_PLATFORM)_$(VERSION).zip web_agents
 	

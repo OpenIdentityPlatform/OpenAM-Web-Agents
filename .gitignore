@@ -1,3 +1,7 @@
 httpd-*
 apr-*
 build
+/.deps/
+/source/version.h
+/artifacts/
+__pycache__/

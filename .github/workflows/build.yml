@@ -1,0 +1,119 @@
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+#
+
+name: Build
+
+on:
+  push:
+    branches: [master, 'features/**', 'issues/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apache:
+    name: ${{ matrix.target }} / ${{ matrix.platform.runner }} / ${{ matrix.platform.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [apache22, apache24]
+        platform:
+          - {runner: ubuntu-24.04, arch: x64, docker: linux/amd64}
+          - {runner: ubuntu-24.04, arch: x86, docker: linux/386}
+          - {runner: ubuntu-24.04-arm, arch: arm64, docker: linux/arm64}
+          - {runner: macos-15-intel, arch: x64}
+          - {runner: macos-15, arch: arm64}
+    runs-on: ${{ matrix.platform.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and verify in Debian
+        if: runner.os == 'Linux'
+        env:
+          PLATFORM: ${{ matrix.platform.docker }}
+          ARCH: ${{ matrix.platform.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          docker build --platform "$PLATFORM" -t agent-builder -f ci/Dockerfile.apache ci
+          docker run --rm --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" agent-builder ci/build-apache.sh "$TARGET" "$ARCH"
+      - name: Build and verify on macOS
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          brew list pcre2 >/dev/null || brew install pcre2
+          ci/build-apache.sh "$TARGET" "$ARCH"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 5
+
+  varnish:
+    name: ${{ matrix.target }} / Linux x64
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [varnish3, varnish4]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and load the packaged VMOD
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version=$(awk '$1 == "VERSION" && $2 == ":=" {print $3; exit}' Makefile)
+          docker build -t varnish-builder -f ci/Dockerfile.varnish ci
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src varnish-builder ci/varnish.sh "$TARGET" "$version" /src/artifacts
+      - uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 5
+
+  windows:
+    name: ${{ matrix.target }} / Windows / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [apache22, apache24]
+        arch: [x86, x64, arm64]
+        include:
+          - {target: iis, arch: x64}
+    uses: ./.github/workflows/windows.yml
+    with:
+      target: ${{ matrix.target }}
+      arch: ${{ matrix.arch }}
+
+  solaris:
+    name: ${{ matrix.target }} / Solaris / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [apache22, apache24]
+        arch: [x86, x64]
+    uses: ./.github/workflows/solaris.yml
+    with:
+      target: ${{ matrix.target }}
+      arch: ${{ matrix.arch }}

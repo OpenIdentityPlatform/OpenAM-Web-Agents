@@ -12,6 +12,7 @@
 # information: "Portions copyright [year] [name of copyright owner]".
 #
 # Copyright 2014 - 2016 ForgeRock AS.
+# Portions Copyright 2026 3A Systems, LLC.
 #
 
 ifndef	LINUX_MK_INCLUDED
@@ -30,8 +31,13 @@ else
 endif
 
 ifdef 64
- CFLAGS += -m64 -DLINUX_64
- LDFLAGS += -m64
+ CFLAGS += -DLINUX_64
+ ifneq ($(filter aarch64 arm64,$(OS_MARCH)),)
+  OS_ARCH_EXT := _arm64
+ else
+  CFLAGS += -m64
+  LDFLAGS += -m64
+ endif
 else
  CFLAGS += -m32 -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE
  LDFLAGS += -m32
