@@ -4,30 +4,32 @@
 [![Issues](https://img.shields.io/github/issues/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/issues)
 [![Last commit](https://img.shields.io/github/last-commit/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/commits/master)
 [![License](https://img.shields.io/badge/license-CDDL-blue.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/blob/master/LICENSE.md)
-[![Gitter](https://img.shields.io/gitter/room/nwjs/nw.js.svg)](https://gitter.im/OpenIdentityPlatform/OpenAM)
 [![Top language](https://img.shields.io/github/languages/top/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents)
 [![Code size in bytes](https://img.shields.io/github/languages/code-size/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents)
 
-OpenAM Web Policy Agents is an OpenAM add-on component that functions as a Policy Enforcement Point (PEP) for applications deployed on Apache HTTP Server ("httpd"). The policy agent protects web-based applications and implements single sign-on (SSO) capabilities for the applications deployed in the container.
+OpenAM Web Policy Agents provide single sign-on (SSO) and access control for web applications served by Apache HTTP Server, Microsoft IIS, or Varnish Cache. Each agent acts as a policy enforcement point (PEP), checking the user's OpenAM session and applying the access policy for the requested resource.
 
 ## License
 This project is licensed under the [Common Development and Distribution License (CDDL)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/blob/master/LICENSE.md). 
 
-## Downloads 
-* [OpenAM Web Policy Agent (Apache 2.2 Linux x64 ZIP)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases)
-* [OpenAM Web Policy Agent (Apache 2.4 Linux x64 ZIP)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases)
-* [OpenAM Web Policy Agent (IIS  Windows x32/x64 ZIP)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases)
+<a id="downloads"></a>
+
+## Web Agent downloads by platform
+
+The table lists the current build targets. To download a published ZIP, find your web server and its architecture under **Assets** in the [latest release](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases/latest).
+
+| Web server | Operating system | Architecture |
+| --- | --- | --- |
+| Apache HTTP Server 2.2 or 2.4 | Linux | x86, x86-64, ARM64 |
+| Apache HTTP Server 2.2 or 2.4 | Windows | x86, x64, ARM64 |
+| Apache HTTP Server 2.2 or 2.4 | macOS | Intel (x86-64), Apple silicon (ARM64) |
+| Apache HTTP Server 2.2 or 2.4 | Oracle Solaris 11.4 | x86, x86-64 |
+| Microsoft IIS | Windows | x86 and x64 in one ZIP |
+| Varnish Cache 3.0 or 4.1 | Linux | x86-64 |
 
 ## Build artifacts
 
 Open a [Build workflow run](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml) and download the ZIP for your server, OS and CPU from **Artifacts**. Each successful job uploads its tested package for five days. The agent module must match the server's architecture.
-
-| Operating system | Apache 2.2 and 2.4 build targets | Other build targets |
-| --- | --- | --- |
-| Linux | x86, x86-64, ARM64 | Varnish 3.0 and 4.1 on x86-64 |
-| Windows | x86, x64, ARM64 | One IIS ZIP containing x86 and x64 modules |
-| macOS | Intel x86-64, Apple Silicon ARM64 | |
-| Oracle Solaris 11.4 | x86, x86-64 | |
 
 Each job builds its ZIP, runs the agent unit tests for the packaged architecture, then loads the extracted module. A failing test stops the job before upload. Apache jobs use a matching version of httpd, Varnish jobs compile the shipped VCL, and the IIS job tests both x86 and x64. Solaris jobs run inside a Solaris guest on Ubuntu.
 
@@ -41,61 +43,116 @@ Release updates `VERSION` in the Makefile and pushes the release commit and its 
 
 If a job fails, use **Re-run failed jobs** on the same run to resume from the prepared commit. A source fix after tagging needs a new release version. If another commit reaches `master` during the build, the development update stops. In that case, apply the next development version to `master` after checking the published release.
 
-## Building locally
+<a id="building-locally"></a>
 
-On Debian or Ubuntu install the Unix build tools and development libraries:
+## How to build
+
+Run the commands from the repository root. The build scripts use the version in `Makefile`, run the unit tests, and load the packaged module in a matching server or test process.
+
+### Apache on Linux and macOS
+
+On Debian or Ubuntu, install the build dependencies.
 
 ```sh
-sudo apt-get install build-essential curl file git libexpat1-dev libpcre2-dev perl python3 unzip ca-certificates
+sudo apt-get update
+sudo apt-get install build-essential ca-certificates curl file git libexpat1-dev libpcre2-dev perl python3 unzip
 ```
 
-On macOS install the Xcode command line tools, Python 3 and Homebrew's `pcre2` and `openssl@3`. Run the following from the repository root to build and verify a single package.
+On macOS, install the Xcode Command Line Tools and Python 3, then run `brew install pcre2 openssl@3`.
+
+To build the Apache 2.4 agent for x86-64, run the command below. Use `apache22` for Apache 2.2. For the architecture argument, use `arm64` on an ARM64 host or `x86` in a 32-bit Linux environment.
 
 ```sh
 ci/build-apache.sh apache24 x64
-ls build/*.zip
 ```
 
-Use `apache22` for Apache 2.2 or `arm64` on an ARM64 host. Use `x86` with a 32-bit Linux userspace or the matching Solaris toolchain. The existing `make apachezip` and `make apache22zip` targets also build ZIPs. On Unix they prepare their private Apache and APR development files under `.deps/` on first use. Each ZIP target cleans `build/`, so copy the archive before building another in the same checkout.
+The first build installs private copies of Apache and APR under `.deps/`. The verified ZIP is in `build/`. Copy it before building another Unix package in the same checkout, since each ZIP target cleans that directory. To build just the package, use `make apachezip` or `make apache22zip`.
 
-On Linux, macOS and Solaris, `make check` builds and runs the unit suite under `build/unit/`. Python 3 starts a loopback HTTP server for the OpenAM protocol tests. Use `gmake check` on Solaris or pass `64=` for an x86 build.
+### Linux packages with Docker
 
-To run the Linux x86-64 job locally with Docker:
+For Apache 2.4 on Linux x86-64, use the same Debian image as CI. The mounted repository receives the ZIP in `build/`.
 
 ```sh
 docker build --platform linux/amd64 -t web-agent-builder -f ci/Dockerfile.apache ci
-docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" web-agent-builder ci/build-apache.sh apache24 x64
+docker run --rm --platform linux/amd64 --shm-size=2g --user "$(id -u):$(id -g)" \
+  -v "$PWD:/src" web-agent-builder ci/build-apache.sh apache24 x64
 ```
 
-For Varnish, build the matching daemon and compile the packaged VCL in Docker:
+For Varnish 4.1, use the Varnish image. The script compiles the packaged VCL against the matching daemon and copies the verified ZIP to `artifacts/`. Use `varnish3` for Varnish 3.0.
 
 ```sh
 docker build --platform linux/amd64 -t varnish-builder -f ci/Dockerfile.varnish ci
 version=$(awk '$1 == "VERSION" && $2 == ":=" {print $3; exit}' Makefile)
-docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" varnish-builder ci/varnish.sh varnish4 "$version" /src/artifacts
+docker run --rm --platform linux/amd64 --shm-size=2g --user "$(id -u):$(id -g)" \
+  -v "$PWD:/src" varnish-builder ci/varnish.sh varnish4 "$version" /src/artifacts
 ```
 
-Use `varnish3` for Varnish 3.0. On Windows, install Visual Studio with the C++ toolchain for the target architecture, the Windows SDK, CMake and Python 3.12 or newer. From a checkout, use:
+### Apache and IIS on Windows
+
+Install Visual Studio with the C++ toolchain for the target architecture, the Windows SDK, CMake, and Python 3.12 or later. Run the command for your server in PowerShell.
 
 ```powershell
+# Apache 2.4 for x64
 python ci/windows/build.py --target apache24 --arch x64
+
+# IIS for x86 and x64 in one ZIP
 python ci/windows/build.py --target iis --arch x64
 ```
 
-The IIS command builds the combined package. For Apache choose `apache22` or `apache24` and `x86`, `x64` or `arm64`.
+For Apache, choose `apache22` or `apache24` and an architecture the host can run (`x86`, `x64`, or `arm64`). Both commands write the verified ZIP to `build/`.
 
-## Support and Mailing List Information
-* OpenAM Web Policy Agent Community Wiki: https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/wiki
-* OpenAM Web Policy Agent Community Mailing List: open-identity-platform-openam@googlegroups.com
-* OpenAM Web Policy Agent Community Archive: https://groups.google.com/d/forum/open-identity-platform-openam
-* OpenAM Web Policy Agent Community on Gitter: https://gitter.im/OpenIdentityPlatform/OpenAM
-* OpenAM Web Policy Agent Commercial support RFP: support@openam.org.ru (English, Russian)
+### Apache on Oracle Solaris 11.4
 
-## Contributing
-Please, make [Pull request](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/pulls)
+Install GCC 14 and the packages listed in the [Solaris build workflow](.github/workflows/solaris.yml). Use GNU make and the Solaris linker. For x86-64, run the following commands in a fresh shell.
 
-## Thanks for OpenAM Web Policy Agent
-* Sun Access Manager
-* Sun OpenSSO
+```sh
+export PATH="/usr/bin/amd64:/usr/gcc/14/bin:/usr/gnu/bin:$PATH"
+export CC=/usr/gcc/14/bin/gcc LD=/usr/bin/ld MAKE=gmake
+sh ci/build-apache.sh apache24 x64
+```
+
+For x86, omit `/usr/bin/amd64` from the start of `PATH` and pass `x86` to the script. The ZIP is in `build/`.
+
+### Run the unit tests separately
+
+Run `make check` on Linux or macOS, or `gmake check` in the Solaris build environment. For a 32-bit build, add `64=` to the command. The target builds the test binary in `build/unit/` and starts a local OpenAM test fixture with Python 3.
+
+<a id="support-and-mailing-list-information"></a>
+
+## Support
+
+* OpenAM Community [documentation](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/wiki)
+* OpenAM Community [discussions](https://github.com/OpenIdentityPlatform/OpenAM/discussions)
+* OpenAM Community [issues](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/issues)
+* OpenAM [commercial support](https://github.com/OpenIdentityPlatform/.github/wiki/Approved-Vendor-List)
+
+## Thanks 🥰
+
+* Sun Access Manager/OpenSSO
 * Oracle OpenSSO
 * Forgerock OpenAM
+
+## Contributing
+
+Please, make [Pull request](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/pulls)
+
+<a href="https://opencollective.com/OpenAM/tiers" target="_blank">
+  <!--img src="https://contributors-img.web.app/image?repo=OpenIdentityPlatform/OpenAM-Web-Agents" /-->
+  <img src="https://opencollective.com/OpenAM/contributors.svg?width=890&button=true" />
+</a>
+
+## Backers
+
+Thank you to all our backers! [Become a backer 🙏](https://opencollective.com/OpenAM/tiers)
+
+<a href="https://opencollective.com/OpenAM/tiers" target="_blank">
+ <img src="https://opencollective.com/OpenAM/backers.svg?width=890">
+</a>
+
+## Sponsors
+
+Support this project by becoming a sponsor. Your logo will show up here with a link to your website. [Become a sponsor ❤️](https://opencollective.com/OpenAM/tiers)
+
+<a href="https://opencollective.com/OpenAM/tiers" target="_blank">
+ <img src="https://opencollective.com/OpenAM/sponsors.svg?width=890">
+</a>

@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifndef VERSION_H
@@ -27,9 +28,9 @@
 #define MODINFO         DESCRIPTION"/"VERSION
 
 #ifdef __sun
-#pragma ident "@(#)am.h    _VERSION_    _IDENT_DATE_ ForgeRock AS"
+#pragma ident "@(#)am.h    _VERSION_    _IDENT_DATE_ Open Identity Platform Community"
 #else
-static char const rcsid[] = "$Id: am.h     _VERSION_   _IDENT_DATE_ ForgeRock AS Exp $";
+static char const rcsid[] = "$Id: am.h     _VERSION_   _IDENT_DATE_ Open Identity Platform Community Exp $";
 #endif
 
 #endif
