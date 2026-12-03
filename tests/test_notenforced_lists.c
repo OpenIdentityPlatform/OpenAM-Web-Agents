@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -381,8 +382,8 @@ void test_url_notenforced_get(void **state) {
     };
     
     struct am_config_map not_enforced_map[] = {
-        { "GET,0",   ".+://\\.+" },
-        { "POST,0",  "https://www\\..+/path.*" },
+        { "GET,0",   "https://www\\..+/path.*" },
+        { "POST,0",  "https://www\\..+/submit.*" },
     };
     
     am_config_t config = {
@@ -417,8 +418,8 @@ void test_url_notenforced_get(void **state) {
         .method                     = AM_REQUEST_POST,
         .token                      = NULL,
         
-        .overridden_url             = "https://www.override.com:90/am",
-        .normalized_url             = "https://www.url.com/path",
+        .overridden_url             = "https://www.url.com:443/path",
+        .normalized_url             = "https://www.url.com:443/path",
         
         .client_ip                  = "2001:6c0:9168::2", /* not in any ip range */
     };
@@ -426,9 +427,13 @@ void test_url_notenforced_get(void **state) {
     am_test_get_state_funcs(&func_array, &array_len);
     notenforced_handler = func_array [5];
     
-    parse_url("http://www.url.com/path", &request.url);
+    assert_int_equal(parse_url(request.normalized_url, &request.url), 0);
+    assert_int_equal(notenforced_handler(&request), AM_OK);
+    assert_int_equal(request.not_enforced, AM_FALSE);
+
+    request.method = AM_REQUEST_GET;
     
-    assert_int_equal(notenforced_handler(&request), config.not_enforced_fetch_attr ? AM_OK : AM_QUIT);
+    assert_int_equal(notenforced_handler(&request), AM_QUIT);
     assert_int_equal(request.not_enforced, AM_TRUE);
 }
 
@@ -481,11 +486,11 @@ void test_deny_url_notenforced_get(void **state) {
         .conf                       = &config,
         .ctx                        = &ctx,
         
-        .method                     = AM_REQUEST_POST,
+        .method                     = AM_REQUEST_GET,
         .token                      = NULL,
         
-        .overridden_url             = "https://www.override.com:90/am",
-        .normalized_url             = "https://www.access.com/deny",
+        .overridden_url             = "https://www.access.com:443/deny",
+        .normalized_url             = "https://www.access.com:443/deny",
         
         .client_ip                  = "2001:6c0:9168:0:0:0:0:2", /* not in any ip range */
     };
@@ -493,7 +498,7 @@ void test_deny_url_notenforced_get(void **state) {
     am_test_get_state_funcs(&func_array, &array_len);
     notenforced_handler = func_array [5];
     
-    parse_url("https://www.access.com/deny", &request.url); /* this is the access-denied url */
+    assert_int_equal(parse_url(request.normalized_url, &request.url), 0);
     
     assert_int_equal(notenforced_handler(&request), AM_OK);
     assert_int_equal(request.not_enforced, AM_TRUE);

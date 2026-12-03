@@ -45,6 +45,29 @@ target_link_libraries(agent_core INTERFACE kernel32 user32 ws2_32 crypt32 advapi
 # The generated header lives with the build, including when both IIS ABIs are built.
 # Force it ahead of a source/version.h left over from a previous make build.
 target_compile_options(agent_core PUBLIC "$<$<COMPILE_LANGUAGE:C,CXX>:/FI${CMAKE_CURRENT_BINARY_DIR}/version.h>")
+
+if(AGENT_UNIT_TESTS)
+    target_compile_definitions(agent_core PUBLIC UNIT_TEST)
+    file(GLOB test_sources CONFIGURE_DEPENDS "${repo}/tests/*.c")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${test_sources})
+    # Register the public test functions described in tests/README, in Makefile order.
+    set(signature "^[ \t]*void[ \t]+test_[A-Za-z0-9_]+[ \t]*\\([ \t]*void[ \t]*\\*[ \t]*\\*[ \t]*state[ \t]*\\)")
+    foreach(source IN LISTS test_sources)
+        file(STRINGS "${source}" declarations REGEX "${signature}")
+        foreach(declaration IN LISTS declarations)
+            string(REGEX MATCH "test_[A-Za-z0-9_]+" name "${declaration}")
+            string(APPEND prototypes "void ${name}(void **state);\n")
+            string(APPEND cases "    cmocka_unit_test(${name}),\n")
+        endforeach()
+    endforeach()
+    file(CONFIGURE OUTPUT tests.h CONTENT "${prototypes}const struct CMUnitTest tests[] = {\n${cases}};\n")
+    add_executable(agent_tests ${test_sources} "${repo}/cmocka/cmocka.c")
+    target_include_directories(agent_tests PRIVATE "${repo}/cmocka")
+    target_compile_definitions(agent_tests PRIVATE HAVE_SIGNAL_H HAVE_MSVC_THREAD_LOCAL_STORAGE HAVE__SNPRINTF_S HAVE__VSNPRINTF_S)
+    target_link_libraries(agent_tests PRIVATE agent_core)
+    return()
+endif()
+
 function(resource binary type description output)
     file(READ "${repo}/source/version.rc.template" template)
     string(REPLACE [[..\source\version.h]] "version.h" template "${template}")

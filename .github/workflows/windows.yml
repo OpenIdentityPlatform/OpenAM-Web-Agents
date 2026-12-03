@@ -33,10 +33,11 @@ permissions:
 
 jobs:
   package:
-    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    name: Package for Windows ${{ inputs.target == 'iis' && 'x86+x64' || inputs.arch }}
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
-      - name: Build and verify ZIP
+      - name: Build ZIP, run unit tests and load the Windows module
         id: package
         shell: pwsh
         env:

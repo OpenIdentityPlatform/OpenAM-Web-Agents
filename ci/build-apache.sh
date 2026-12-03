@@ -40,6 +40,9 @@ case "$(uname -s)" in
     Darwin) clang --version ;;
 esac
 "$make_cmd" "64=$flag64" "APACHE_DEP_ROOT=$deps" "VERSION=$version" "$zip_target"
+echo "Running agent unit tests for $arch"
+"$make_cmd" "64=$flag64" "VERSION=$version" check
+echo "Checking the packaged $target module"
 prefix="$deps/$target"
 httpd="$prefix/bin/httpd"
 "$httpd" -v | grep -F "Apache/$server"

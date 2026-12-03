@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -30,14 +31,10 @@ struct log_range {
     long start, end;
 };
 
-/*
- * cleardown callback for information
- */
-static void test_log_callback(void *arg, char *name, int error) {
-    int *pcount = arg;
-    (*pcount)++;
-    printf("%s -> error %d (%s)\n", name, error, strerror(error));
-}
+#ifdef _WIN32
+void am_worker_pool_init_reset(void);
+void am_net_init_ssl_reset(void);
+#endif
 
 /*
  * log unique messages within a range
@@ -55,8 +52,9 @@ static void *log_procedure(void * params) {
     return NULL;
 }
 
-#define NTHREADS 256
-#define NLOGS    1234
+/* Exercise concurrent producers without saturating the bounded log queue. */
+#define NTHREADS 8
+#define NLOGS    32
 
 /*
  * create threads which willl log messages in separate ranges
@@ -88,91 +86,76 @@ static void test_threaded_logging(int instance, int nthreads, int nlogs) {
     free(ranges);
 }
 
-#define word_offset(id) ((id) >> 6)
-#define word_bit(id) (0x1ull << ((id) & 0x3full))
+/* The logger writes asynchronously. Wait for the marker queued after all producers join. */
+static void verify_file(int instance, const char *path, int count) {
+    const char *marker = "END OF LOG TEST";
+    unsigned char *seen = calloc(count, sizeof (*seen));
+    char *data = NULL, *cursor, *line;
+    size_t size;
+    time_t deadline = time(NULL) + 60;
+    int messages = 0;
 
-/*
- * read back log file and use a bit map to ensure each message
- * was logged once
- */
-static void verify_file(char * path, int count) {
-    size_t size = 0;
-    char * s, *t;
-    char * p = load_file(path, &size);
+    assert_non_null(seen);
+    AM_LOG_DEBUG(instance, "%s", marker);
+    do {
+        free(data);
+        data = load_file(path, &size);
+        if (data != NULL && strstr(data, marker) != NULL) break;
+        sleep(1);
+    } while (time(NULL) < deadline);
+    assert_non_null(data);
+    assert_non_null(strstr(data, marker));
 
-    const int offset = strlen("message ");
-
-    int i;
-    uint64_t c = word_offset(count);
-    uint64_t * bits = calloc(1 + c, sizeof (uint64_t));
-
-    t = p;
-    while ((s = am_strsep(&t, "\n")) != NULL) {
-        char * str = strstr(s, "message ");
-        if (str) {
-            char * end = NULL;
-            uint64_t msgid = strtoul(str + offset, &end, 10);
-            if (end == str + offset)
-                printf("corrupt log entry: %s\n", str);
-            else if (count <= msgid)
-                printf("out of rangelog entry: %s\n", str);
-            else if (bits [word_offset(msgid)] & word_bit(msgid))
-                printf("error: duplicated log: %s\n", str);
-            else
-                bits [word_offset(msgid)] |= word_bit(msgid);
+    cursor = data;
+    while ((line = am_strsep(&cursor, "\n")) != NULL) {
+        char *message = strstr(line, "message ");
+        if (message != NULL) {
+            char *end;
+            unsigned long id;
+            message += strlen("message ");
+            id = strtoul(message, &end, 10);
+            assert_true(end != message && (*end == '\0' || *end == '\r'));
+            assert_true(id < (unsigned long) count);
+            assert_false(seen[id]);
+            seen[id] = 1;
+            ++messages;
         }
     }
-    free(p);
-
-    /* test all bits are set (redundant) */
-
-    for (i = 0; i < count; i++)
-        if ((bits [word_offset(i)] & word_bit(i)) == 0)
-            printf("error at position %d, got %llu\n", i, bits [word_offset(i)]);
-
-    /* test all bits are set */
-
-    for (i = 0; i < c; i++)
-        if (~bits [i])
-            printf("error at word %d, got %llu\n", i, bits [i]);
-
-    if (bits [c] != word_bit(count) - 1)
-        printf("error in final word %llu, got %llu (expected %llu)\n", c, bits [c], word_bit(count) - 1);
-
-    free(bits);
+    assert_int_equal(messages, count);
+    free(data);
+    free(seen);
 }
 
 /*
  * log to a file with multiple threads and ensure that each message is present
  */
 void test_logging(void **state) {
-    int instance = 1;
-    int clearup_count = 0;
-    struct log_range range = {.inst = instance, .start = 0, .end = NLOGS};
+    int instance = AM_DEFAULT_AGENT_ID;
 
-    assert_int_equal(am_remove_shm_and_locks(instance, test_log_callback, &clearup_count), AM_SUCCESS);
+    assert_int_equal(am_log_cleanup(instance), AM_SUCCESS);
 #ifdef _WIN32
-    am_init_worker(instance);
+    assert_int_equal(am_init_worker(instance), AM_SUCCESS);
 #else
-    am_init(instance);
+    assert_int_equal(am_log_init(instance), AM_SUCCESS);
 #endif
 
     am_delete_file("temp-debug.log");
     am_delete_file("temp-audit.log");
 
-    printf("type return\n");
-    getc(stdin);
-
     am_log_register_instance(instance, "temp-debug.log", AM_LOG_LEVEL_DEBUG, 0,
             "temp-audit.log", 0, 0x100000, "temp-agent.conf");
 
-    // log_procedure(&range);
     test_threaded_logging(instance, NTHREADS, NLOGS);
 
-    am_shutdown_worker();
-    am_shutdown(instance);
+    verify_file(instance, "temp-debug.log", NTHREADS * NLOGS);
 
-    verify_file("temp-debug.log", NTHREADS * NLOGS);
+#ifdef _WIN32
+    assert_int_equal(am_shutdown(instance), AM_SUCCESS);
+    am_worker_pool_init_reset();
+    am_net_init_ssl_reset();
+#else
+    am_log_shutdown(instance);
+#endif
 
     am_delete_file("temp-debug.log");
     am_delete_file("temp-audit.log");

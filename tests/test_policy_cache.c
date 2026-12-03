@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -447,6 +448,7 @@ void test_policy_cache_many_entries(void **state) {
     am_request_t request;
     
     memset(&config, 0, sizeof(am_config_t));
+    config.token_cache_valid = 6000;
     memset(&request, 0, sizeof(am_request_t));
     request.conf = &config;
     
@@ -467,111 +469,86 @@ void test_policy_cache_many_entries(void **state) {
 }
 
 void test_policy_cache_purge_many_entries(void **state) {
-    
-    const int test_size = 4096;
-    const int cache_valid_secs = 1;
-    
-    char* buffer = NULL;
-    struct am_policy_result * result;
-    int capacity;
-    
-    am_config_t config;
-    am_request_t request;
-    
-    memset(&config, 0, sizeof(am_config_t));
-    memset(&request, 0, sizeof(am_request_t));
-    
-    config.token_cache_valid = cache_valid_secs;
-    request.conf = &config;
-    
+    const int count = 4096;
+    am_config_t config = { .token_cache_valid = 0 };
+    am_request_t request = { .conf = &config };
+    struct am_policy_result *result, *cached = NULL;
+    struct am_namevalue *session = NULL;
+    char *buffer = NULL, key[32];
+    uint64_t ets;
+    int i;
+
     am_asprintf(&buffer, pll, policy_xml);
-    result = am_parse_policy_xml(0l, buffer, strlen(buffer), 0);
-    
+    result = am_parse_policy_xml(0, buffer, strlen(buffer), 0);
     free(buffer);
-    
-    // destroy the cache, if it exists
+    assert_non_null(result);
+
     cleardown();
     assert_int_equal(am_cache_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
-    
-    capacity = test_cache(test_size, &request, result);
-    cache_garbage_collect();
+    for (i = 0; i < count; ++i) {
+        snprintf(key, sizeof(key), "expire-%d", i);
+        assert_int_equal(am_add_session_policy_cache_entry(&request, key, result, NULL), AM_SUCCESS);
+    }
+    config.token_cache_valid = 6000;
+    assert_int_equal(am_add_session_policy_cache_entry(&request, "keep", result, NULL), AM_SUCCESS);
+
+    /* Expiry is inclusive of the insertion second for zero-TTL entries. */
+    sleep(1);
     cache_purge_expired_entries(getpid());
-
-    // assert_int_equal(am_purge_caches(0, time(NULL) + cache_valid_secs + 1), capacity);
-
-    agent_memory_print(getpid());
-    // dump_cache_memory();
-
+    cache_garbage_collect();
+    for (i = 0; i < count; ++i) {
+        snprintf(key, sizeof(key), "expire-%d", i);
+        assert_int_equal(am_get_session_policy_cache_entry(&request, key, &cached, &session, &ets), AM_NOT_FOUND);
+    }
+    assert_int_equal(am_get_session_policy_cache_entry(&request, "keep", &cached, &session, &ets), AM_SUCCESS);
+    test_policy_structure(cached);
     delete_am_policy_result_list(&result);
-    
     am_cache_shutdown();
 }
 
 void test_policy_cache_purge_during_insert(void **state) {
-    const int test_size = 4096 * 10000; // must be beyond the capacity
-    const int cache_valid = 6000;    // must be large enough to not time out during insert phases
-    
-    char* buffer = NULL;
-    struct am_policy_result * result;
-    int loaded;
-    time_t t0;
-    long elapsed;
+    const int max_entries = 4096 * 10000;
+    char key[16];
+    char *buffer = NULL;
+    struct am_policy_result *result, *cached = NULL;
+    struct am_namevalue *session = NULL;
+    uint64_t ets;
+    int loaded, status;
+    am_config_t config = { .token_cache_valid = 0 };
+    am_request_t request = { .conf = &config };
 
-    am_config_t config;
-    am_request_t request;
-    
-    memset(&config, 0, sizeof(am_config_t));
-    config.token_cache_valid = cache_valid;
-    memset(&request, 0, sizeof(am_request_t));
-    request.conf = &config;
-    
     am_asprintf(&buffer, pll, policy_xml);
     result = am_parse_policy_xml(0l, buffer, strlen(buffer), 0);
     free(buffer);
-    
-    // destroy the cache, if it exists
+    assert_non_null(result);
+
     cleardown();
     assert_int_equal(am_cache_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
 
-    // time load to capacity
-    printf("starting timing phase..\n");
-    t0 = time(NULL);
-    loaded = test_cache(test_size, &request, result);
-    elapsed = time(NULL) - t0;
+    /* Fill the cache until an insertion fails. Even a replacement needs a
+     * spare allocation, since the new value is created before the old one is freed. */
+    for (loaded = 0; loaded < max_entries; loaded++) {
+        snprintf(key, sizeof(key), "key-%d", loaded);
+        status = am_add_session_policy_cache_entry(&request, key, result, NULL);
+        if (status != AM_SUCCESS) break;
+    }
+    assert_true(loaded >= 100 && loaded < max_entries);
+    assert_int_equal(status, AM_ERROR);
 
-    cache_garbage_collect();
+    /* The cache uses whole seconds and keeps entries through the expiry second. */
+    sleep(1);
     cache_purge_expired_entries(getpid());
-
-    // assert_int_equal(am_purge_caches(0, time(NULL) + cache_valid + 1), loaded);
-
-    agent_memory_print(getpid());
-    // dump_cache_memory();
-
-    printf("loading for %ld secs..\n", elapsed);
-    config.token_cache_valid = elapsed + 2;
-    loaded = test_cache(test_size, &request, result);
-
-    // wait the TTL to expire
-    printf("waiting for %ld + 1 secs..\n", elapsed);
-    sleep( (elapsed + 4) );
-    
     cache_garbage_collect();
-    cache_purge_expired_entries(getpid());
-    
-    // this update should trigger purge 
-    printf("verifying expiry during load.. \n");
-    loaded = test_cache_with_seed(321213, 100, &request, result, AM_TRUE);
+    assert_int_equal(am_get_session_policy_cache_entry(&request, "key-0", &cached, &session, &ets), AM_NOT_FOUND);
 
-    cache_garbage_collect();
-    cache_purge_expired_entries(getpid());
-
-    //assert_int_equal(am_purge_caches(0, time(NULL) + elapsed + 10), loaded);
-
-    agent_memory_print(getpid());
-    // dump_cache_memory();
+    /* Retry the failed insertion and exercise replacement and readback after the purge. */
+    config.token_cache_valid = 6000;
+    assert_int_equal(am_add_session_policy_cache_entry(&request, key, result, NULL), AM_SUCCESS);
+    assert_int_equal(am_get_session_policy_cache_entry(&request, key, &cached, &session, &ets), AM_SUCCESS);
+    test_policy_structure(cached);
+    assert_int_equal(test_cache_with_seed(321213, loaded / 2, &request, result, AM_TRUE), loaded / 2);
 
     delete_am_policy_result_list(&result);
-    
     am_cache_shutdown();
 }
 

@@ -56,7 +56,10 @@ gcc --version
     make install
 )
 make "$target" VERSION="$version" VARNISH_CPPFLAGS="-I$src/include -I$src/bin/varnishd"
+echo "Running agent unit tests for x64"
+make VERSION="$version" check
 
+echo "Checking the packaged Varnish $release module"
 unzip -q "build/$archive" -d "$work/package"
 package=$work/package/web_agents/$agent
 for path in config/agent.conf.template config/agent.vcl.template legal/CDDLv1.0.txt legal/THIRDPARTYREADME.txt; do

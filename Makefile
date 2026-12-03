@@ -183,6 +183,7 @@ $(OBJDIR)/%.$(OBJ): %.s
 
 all: apachezip
 
+.PHONY: build
 build:
 	$(MKDIR) $(OBJDIR)$(PS)expat
 	$(MKDIR) $(OBJDIR)$(PS)pcre
@@ -200,6 +201,14 @@ build:
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)source$(PS)iis
 	$(MKDIR) $(OBJDIR)$(PS)source$(PS)varnish
 	$(MKDIR) $(OBJDIR)$(PS)source$(PS)varnish3
+
+ifneq ($(filter Linux Darwin SunOS,$(OS_ARCH)),)
+PYTHON ?= python3
+.PHONY: check
+check:
+	$(MAKE) OBJDIR=$(OBJDIR)/unit tests
+	cd $(OBJDIR)/unit && $(PYTHON) "$(CURDIR)/tests/openam_fixture.py" $(UNIT_TEST_ENV) ./test </dev/null
+endif
 
 version:
 	@$(ECHO) "[***** Updating version.h *****]"

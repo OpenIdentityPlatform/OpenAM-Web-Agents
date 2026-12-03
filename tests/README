@@ -11,6 +11,7 @@
 # information: "Portions copyright [year] [name of copyright owner]".
 #
 # Copyright 2015 ForgeRock AS.
+# Portions Copyright 2026 3A Systems, LLC.
 
 
 This directory contains the unit tests for the C OpenAM Web Policy Agent.
@@ -49,18 +50,18 @@ void test_blah2(void** state) {
 
 
 -------------------------------------------------------------------------------------
-You can build all the tests with:
+On Linux, macOS and Solaris, use `make check` (GNU make) to build and run the
+suite with a local OpenAM HTTP fixture. To exercise a real OpenAM deployment,
+build with `make tests` and run build/test with AM_TEST_OPENAM_URL, AM_TEST_AGENT_USER and
+AM_TEST_AGENT_PASSWORD set in its environment. AM_TEST_AGENT_REALM defaults to /.
 
-    make tests
+To run the tests in test_blah.c, select the filename without its ".c" suffix.
 
-or alternatively if you only want to run the tests in the file, say, test_blah.c then use
-this (note you must drop the ".c" suffix from the filename):
-
-    make "TESTS=test_blah" tests
+    make TESTS=test_blah check
 
 Make invokes sed to produce a number of files, all of which can be ignored except for
 
-    build/tests/tests.h
+    build/tests/tests.h (build/unit/tests/tests.h for make check)
 
 which will look something like this:
 

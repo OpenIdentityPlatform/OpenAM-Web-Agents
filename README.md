@@ -29,7 +29,7 @@ Open a [Build workflow run](https://github.com/OpenIdentityPlatform/OpenAM-Web-A
 | macOS | Intel x86-64, Apple Silicon ARM64 | |
 | Oracle Solaris 11.4 | x86, x86-64 | |
 
-The Solaris jobs run in a Solaris guest on Ubuntu. Each Apache job loads the module from the extracted ZIP with a matching version of httpd. The Varnish jobs import the packaged VMOD, and the IIS job checks both DLLs.
+Each job builds its ZIP, runs the agent unit tests for the packaged architecture, then loads the extracted module. A failing test stops the job before upload. Apache jobs use a matching version of httpd, Varnish jobs compile the shipped VCL, and the IIS job tests both x86 and x64. Solaris jobs run inside a Solaris guest on Ubuntu.
 
 The separate `ibmhttp7zip` Make target requires an IBM HTTP Server 7 SDK and a matching server for validation.
 
@@ -38,10 +38,10 @@ The separate `ibmhttp7zip` Make target requires an IBM HTTP Server 7 SDK and a m
 On Debian or Ubuntu install the Unix build tools and development libraries:
 
 ```sh
-sudo apt-get install build-essential curl file git libexpat1-dev libpcre2-dev perl unzip ca-certificates
+sudo apt-get install build-essential curl file git libexpat1-dev libpcre2-dev perl python3 unzip ca-certificates
 ```
 
-On macOS install the Xcode command line tools and Homebrew's `pcre2`. From the repository root, build and verify a single package:
+On macOS install the Xcode command line tools, Python 3 and Homebrew's `pcre2` and `openssl@3`. Run the following from the repository root to build and verify a single package.
 
 ```sh
 ci/build-apache.sh apache24 x64
@@ -50,11 +50,13 @@ ls build/*.zip
 
 Use `apache22` for Apache 2.2 or `arm64` on an ARM64 host. Use `x86` with a 32-bit Linux userspace or the matching Solaris toolchain. The existing `make apachezip` and `make apache22zip` targets also build ZIPs. On Unix they prepare their private Apache and APR development files under `.deps/` on first use. Each ZIP target cleans `build/`, so copy the archive before building another in the same checkout.
 
+On Linux, macOS and Solaris, `make check` builds and runs the unit suite under `build/unit/`. Python 3 starts a loopback HTTP server for the OpenAM protocol tests. Use `gmake check` on Solaris or pass `64=` for an x86 build.
+
 To run the Linux x86-64 job locally with Docker:
 
 ```sh
 docker build --platform linux/amd64 -t web-agent-builder -f ci/Dockerfile.apache ci
-docker run --rm --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" web-agent-builder ci/build-apache.sh apache24 x64
+docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" web-agent-builder ci/build-apache.sh apache24 x64
 ```
 
 For Varnish, build the matching daemon and compile the packaged VCL in Docker:
@@ -62,7 +64,7 @@ For Varnish, build the matching daemon and compile the packaged VCL in Docker:
 ```sh
 docker build --platform linux/amd64 -t varnish-builder -f ci/Dockerfile.varnish ci
 version=$(awk '$1 == "VERSION" && $2 == ":=" {print $3; exit}' Makefile)
-docker run --rm --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" varnish-builder ci/varnish.sh varnish4 "$version" /src/artifacts
+docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform linux/amd64 -v "$PWD:/src" varnish-builder ci/varnish.sh varnish4 "$version" /src/artifacts
 ```
 
 Use `varnish3` for Varnish 3.0. On Windows, install Visual Studio with the C++ toolchain for the target architecture, the Windows SDK, CMake and Python 3.12 or newer. From a checkout, use:

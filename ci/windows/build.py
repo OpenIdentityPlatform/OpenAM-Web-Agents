@@ -24,6 +24,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -94,6 +95,16 @@ def version_header(build, version, container):
     (build / "version.h").write_text(header, encoding="ascii")
 
 
+def run_unit_tests(work, cpu, prefix, config):
+    build = work / f"tests-{cpu}"
+    build.mkdir()
+    shutil.copy2(work / f"agent-{cpu}" / "version.h", build)
+    cmake(SCRIPTS, build, cpu, prefix, "-DAGENT_UNIT_TESTS=ON", config=config, target="agent_tests")
+    executable = build / config / "agent_tests.exe"
+    subprocess.run([sys.executable, ROOT / "tests/openam_fixture.py", executable],
+                   cwd=build, stdin=subprocess.DEVNULL, check=True)
+
+
 def build_package(target, arch, version, work, debug=False):
     prefix = work / "sdk"
     if target != "iis":
@@ -107,7 +118,8 @@ def build_package(target, arch, version, work, debug=False):
 
     probes = {}
     config = "Debug" if debug else "RelWithDebInfo"
-    for cpu in (("x86", "x64") if target == "iis" else (arch,)):
+    architectures = ("x86", "x64") if target == "iis" else (arch,)
+    for cpu in architectures:
         build = work / f"agent-{cpu}"
         server = "IIS 7.5, 8.x" if target == "iis" else f"Apache 2.{target[-1]}"
         version_header(build, version, f"{server} WINNT {cpu}")
@@ -130,6 +142,10 @@ def build_package(target, arch, version, work, debug=False):
         suffix = {"x86": "", "x64": "_64bit", "arm64": "_arm64"}[arch]
         name = f"Apache_v{target[-2:]}_WINNT{suffix}_{version}"
     archive = Path(shutil.make_archive(str(work / name), "zip", stage, "web_agents"))
+    for cpu in architectures:
+        print(f"Running agent unit tests for {cpu}", flush=True)
+        run_unit_tests(work, cpu, prefix, config)
+    print(f"Checking {archive.name}", flush=True)
     verify(archive, target, arch, version, prefix, probes)
     return archive
 

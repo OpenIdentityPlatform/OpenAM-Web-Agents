@@ -16,6 +16,6 @@
 
 FROM debian:bookworm-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl file git libexpat1-dev libpcre2-dev perl unzip \
+        build-essential ca-certificates curl file git libexpat1-dev libpcre2-dev perl python3 unzip \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

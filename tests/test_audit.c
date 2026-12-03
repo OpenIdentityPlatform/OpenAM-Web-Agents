@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -61,13 +62,16 @@ static am_status_t write_entries_to_server(const char *openam, int count, struct
 
     proc += count;
 
-#define WRITE_TEST_SLEEP 1000 /* msec */
-#ifdef _WIN32
-    SleepEx(WRITE_TEST_SLEEP, FALSE)
-#else
-    usleep(WRITE_TEST_SLEEP * 1000);
-#endif
     return AM_SUCCESS;
+}
+
+static void drain_audit_entries(int expected) {
+    while (proc < expected) {
+        int before = proc;
+        assert_int_equal(extract_audit_entries(INSTANCE_ID, write_entries_to_server), AM_SUCCESS);
+        assert_true(proc > before);
+    }
+    assert_int_equal(proc, expected);
 }
 
 void test_audit_shm(void **state) {
@@ -80,17 +84,28 @@ void test_audit_shm(void **state) {
     conf.naming_url_sz = 1;
     conf.naming_url = am;
 
+    proc = 0;
     assert_int_equal(am_audit_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
     assert_int_equal(am_audit_register_instance(&conf), AM_SUCCESS);
 
     printf("adding %d entries\n", NUM_ENTRIES);
 
-    for (i = 0; i < NUM_ENTRIES; i++) {
-        assert_int_equal(am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", "01", "remote-file.log",
-                "USER_TOKEN", MESSAGE_TEMPLATE, i), AM_SUCCESS);
+    for (i = 0; i < NUM_ENTRIES;) {
+        int status = am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", "01", "remote-file.log",
+                "USER_TOKEN", MESSAGE_TEMPLATE, i);
+#ifdef __APPLE__
+        /* Darwin fixes each POSIX shared memory object's size at creation. */
+        if (status == AM_ENOMEM) {
+            assert_true(proc < i);
+            drain_audit_entries(i);
+            continue;
+        }
+#endif
+        assert_int_equal(status, AM_SUCCESS);
+        i++;
     }
 
-    extract_audit_entries(INSTANCE_ID, write_entries_to_server);
+    drain_audit_entries(NUM_ENTRIES);
     printf("extracted %d entries\n", proc);
 
     assert_int_equal(proc, NUM_ENTRIES);

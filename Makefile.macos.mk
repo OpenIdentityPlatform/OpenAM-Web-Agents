@@ -36,6 +36,10 @@ endif
 
 LDFLAGS += -arch $(OS_MARCH) -lpthread -ldl
 
+# macOS aborts programs that load its unversioned system libcrypto.
+OPENSSL_LIB_DIR ?= $(shell brew --prefix openssl@3)/lib
+UNIT_TEST_ENV = env DYLD_LIBRARY_PATH="$(OPENSSL_LIB_DIR)"
+
 ifeq ($(OS_MARCH),arm64)
  OS_ARCH_EXT := _arm64
 endif
@@ -70,6 +74,6 @@ agentadmin: $(OUT_OBJS) $(ADMIN_OUT_OBJS)
 tests: CFLAGS += $(COMPILEFLAG)DUNIT_TEST
 tests: clean build version test_includes $(OUT_OBJS) $(TEST_OBJECTS) 
 	@$(ECHO) "[***** Building "$@" binary *****]"
-	${CC} $(LDFLAGS) $(OUT_OBJS) $(TEST_OBJECTS) -o build$(PS)test
+	${CC} $(LDFLAGS) $(OUT_OBJS) $(TEST_OBJECTS) -o $(OBJDIR)$(PS)test
 
 endif

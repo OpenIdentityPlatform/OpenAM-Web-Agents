@@ -37,15 +37,15 @@ jobs:
       matrix:
         target: [apache22, apache24]
         platform:
-          - {runner: ubuntu-24.04, arch: x64, docker: linux/amd64}
-          - {runner: ubuntu-24.04, arch: x86, docker: linux/386}
-          - {runner: ubuntu-24.04-arm, arch: arm64, docker: linux/arm64}
-          - {runner: macos-15-intel, arch: x64}
-          - {runner: macos-15, arch: arm64}
+          - {runner: ubuntu-latest, arch: x64, docker: linux/amd64}
+          - {runner: ubuntu-latest, arch: x86, docker: linux/386}
+          - {runner: ubuntu-26.04-arm, arch: arm64, docker: linux/arm64}
+          - {runner: macos-26-intel, arch: x64}
+          - {runner: macos-latest, arch: arm64}
     runs-on: ${{ matrix.platform.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Build and verify in Debian
+      - name: Build ZIP, run unit tests and load the Apache module in Debian
         if: runner.os == 'Linux'
         env:
           PLATFORM: ${{ matrix.platform.docker }}
@@ -53,14 +53,17 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           docker build --platform "$PLATFORM" -t agent-builder -f ci/Dockerfile.apache ci
-          docker run --rm --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" agent-builder ci/build-apache.sh "$TARGET" "$ARCH"
-      - name: Build and verify on macOS
+          docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" agent-builder ci/build-apache.sh "$TARGET" "$ARCH"
+      - name: Build ZIP, run unit tests and load the Apache module on macOS
         if: runner.os == 'macOS'
         env:
+          # Keep the packaged binaries compatible with macOS 15.
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.platform.arch }}
         run: |
           brew list pcre2 >/dev/null || brew install pcre2
+          brew list openssl@3 >/dev/null || brew install openssl@3
           ci/build-apache.sh "$TARGET" "$ARCH"
       - uses: actions/upload-artifact@v7
         with:
@@ -71,20 +74,20 @@ jobs:
 
   varnish:
     name: ${{ matrix.target }} / Linux x64
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         target: [varnish3, varnish4]
     steps:
       - uses: actions/checkout@v7
-      - name: Build and load the packaged VMOD
+      - name: Build ZIP, run unit tests and load the Varnish module
         env:
           TARGET: ${{ matrix.target }}
         run: |
           version=$(awk '$1 == "VERSION" && $2 == ":=" {print $3; exit}' Makefile)
           docker build -t varnish-builder -f ci/Dockerfile.varnish ci
-          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src varnish-builder ci/varnish.sh "$TARGET" "$version" /src/artifacts
+          docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src varnish-builder ci/varnish.sh "$TARGET" "$version" /src/artifacts
       - uses: actions/upload-artifact@v7
         with:
           path: artifacts/*.zip
@@ -93,7 +96,7 @@ jobs:
           retention-days: 5
 
   windows:
-    name: ${{ matrix.target }} / Windows / ${{ matrix.arch }}
+    name: ${{ matrix.target }} (Windows ${{ matrix.target == 'iis' && 'x86+x64' || matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
@@ -107,7 +110,7 @@ jobs:
       arch: ${{ matrix.arch }}
 
   solaris:
-    name: ${{ matrix.target }} / Solaris / ${{ matrix.arch }}
+    name: ${{ matrix.target }} (Solaris 11.4 ${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
