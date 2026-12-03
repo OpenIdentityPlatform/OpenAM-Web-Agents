@@ -48,6 +48,13 @@ jobs:
           $argsList = @('--target', $env:AGENT_TARGET, '--arch', $env:AGENT_ARCH)
           if ($env:AGENT_VERSION) { $argsList += @('--version', $env:AGENT_VERSION) }
           python ci/windows/build.py @argsList
+      - name: Show Windows unit test crash details
+        if: failure() && steps.package.outcome == 'failure'
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'; Id=1000} -ErrorAction SilentlyContinue |
+            Where-Object { $_.Properties[0].Value -eq 'agent_tests.exe' } |
+            Select-Object -ExpandProperty Message
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.package.outputs.zip }}

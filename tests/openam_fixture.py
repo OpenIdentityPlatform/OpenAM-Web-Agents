@@ -113,6 +113,9 @@ def main(command):
         if status < 0:
             print("Unit test process terminated by signal %d" % -status, file=sys.stderr)
             return 128 - status
+        if status > 0x7FFFFFFF:
+            print("Unit test process exited with Windows status 0x%08X" % status, file=sys.stderr)
+            return 1
         return status or int(server.failed)
 
 

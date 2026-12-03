@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -310,17 +311,11 @@ am_status_t extract_audit_entries(unsigned long instance_id,
 #ifdef UNIT_TEST
             printf("total: %d, elapsed: %f\n", total, elapsed);
 #endif
-            for (i = 0; i < c; i++) {
-                AM_FREE(batch[i].message, batch[i].server_id, batch[i].config_file);
-                batch[i].message = batch[i].server_id = batch[i].config_file = NULL;
-            }
-            c = 0;
             break;
         }
     }
 
     if (c) {
-        total += c;
         AM_LOG_DEBUG(instance_id, "%s sending %d audit log messages to %s", thisfunc, c, config->openam);
         callback(config->openam, c, batch);
         for (i = 0; i < c; i++) {

@@ -38,7 +38,8 @@ jobs:
         target: [apache22, apache24]
         platform:
           - {runner: ubuntu-latest, arch: x64, docker: linux/amd64}
-          - {runner: ubuntu-latest, arch: x86, docker: linux/386}
+          # Docker on ubuntu-26.04 breaks networking in i386 glibc containers (actions/runner-images#14790).
+          - {runner: ubuntu-24.04, arch: x86, docker: linux/386}
           - {runner: ubuntu-26.04-arm, arch: arm64, docker: linux/arm64}
           - {runner: macos-26-intel, arch: x64}
           - {runner: macos-latest, arch: arm64}
