@@ -16,7 +16,13 @@
 
 FROM debian:bookworm-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl file git libedit-dev libncurses-dev libpcre3-dev \
+        build-essential ca-certificates curl file git libarchive-tools \
         pkg-config python3 python3-docutils unzip \
     && rm -rf /var/lib/apt/lists/*
+COPY linux/prepare-sysroot.py linux/glibc-packages.tsv linux/target-gcc /opt/webagent-ci/
+RUN python3 /opt/webagent-ci/prepare-sysroot.py
+ENV WEBAGENT_GLIBC_ROOT=/opt/webagent-glibc
+ENV PATH="/opt/webagent-glibc/bin:${PATH}"
+COPY linux/prepare-server-deps.sh /opt/webagent-ci/
+RUN sh /opt/webagent-ci/prepare-server-deps.sh varnish
 WORKDIR /src

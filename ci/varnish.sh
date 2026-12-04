@@ -50,9 +50,15 @@ gcc --version
     printf '%s  %s\n' "$digest" "$tarball" | sha256sum -c -
     tar xzf "$tarball"
     cd "$src"
+    if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+        deps=$WEBAGENT_GLIBC_ROOT/server-deps
+        export CC="$WEBAGENT_GLIBC_ROOT/bin/gcc" CPPFLAGS="-I$deps/include" LDFLAGS="-L$deps/lib"
+        export PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig"
+    fi
     ./configure --prefix="$work/install" --without-jemalloc
-    # These releases predate GCC 10's -fno-common default.
-    make -j"$(nproc)" CFLAGS='-O2 -g -fcommon'
+    # Keep pthreads and -fcommon when overriding upstream's -Werror.
+    # PIC avoids stdio copy relocations when invoking the glibc 2.17 loader directly.
+    make -j"$(nproc)" CFLAGS='-O2 -g -fcommon -pthread -fPIC'
     make install
 )
 make "$target" VERSION="$version" VARNISH_CPPFLAGS="-I$src/include -I$src/bin/varnishd"
@@ -79,5 +85,9 @@ if ! "$server" -C -n "$work/instance" -p "vmod_dir=$package/lib" \
     exit 1
 fi
 grep -F "\"$package/lib/libvmod_am.so\"" "$work/vcl.log"
+if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+    python3 ci/linux/check-package.py x64 "$package" "$server" --version "$version" \
+        --library-dir "$work/install/lib/varnish" --varnish-vcl "$package/config/agent.vcl.template"
+fi
 mkdir -p "$artifacts"
 cp "build/$archive" "$artifacts/$archive"

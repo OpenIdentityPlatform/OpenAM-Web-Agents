@@ -27,6 +27,8 @@ The table lists the current build targets. To download a published ZIP, find you
 | Microsoft IIS | Windows | x86 and x64 in one ZIP |
 | Varnish Cache 3.0 or 4.1 | Linux | x86-64 |
 
+**glibc 2.17 is the minimum supported version** for Linux packages on x86, x86-64, and ARM64.
+
 ## Build artifacts
 
 Open a [Build workflow run](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml) and download the ZIP for your server, OS and CPU from **Artifacts**. Each successful job uploads its tested package for five days. The agent module must match the server's architecture.
@@ -70,7 +72,7 @@ The first build installs private copies of Apache and APR under `.deps/`. The ve
 
 ### Linux packages with Docker
 
-For Apache 2.4 on Linux x86-64, use the same Debian image as CI. The mounted repository receives the ZIP in `build/`.
+For Apache 2.4 on Linux x86-64, use the same Debian image as CI. Its GCC toolchain compiles against the target glibc headers and libraries. The build verifies the extracted ZIP on the supported glibc versions and writes it to `build/`. A native build uses the host development libraries.
 
 ```sh
 docker build --platform linux/amd64 -t web-agent-builder -f ci/Dockerfile.apache ci

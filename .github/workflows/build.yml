@@ -54,7 +54,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - name: Build ZIP, run unit tests and load the Apache module in Debian
+      - name: Build Apache ZIP, run unit tests and verify glibc compatibility
         if: runner.os == 'Linux'
         env:
           PLATFORM: ${{ matrix.platform.docker }}
@@ -92,7 +92,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-      - name: Build ZIP, run unit tests and load the Varnish module
+      - name: Build Varnish ZIP, run unit tests and verify glibc compatibility
         env:
           TARGET: ${{ matrix.target }}
         run: |

@@ -43,7 +43,7 @@ esac
 echo "Running agent unit tests for $arch"
 "$make_cmd" "64=$flag64" "VERSION=$version" check
 echo "Checking the packaged $target module"
-prefix="$deps/$target"
+prefix="$(./prepare-apache.sh --cache-root "$deps")/$target"
 httpd="$prefix/bin/httpd"
 "$httpd" -v | grep -F "Apache/$server"
 
@@ -79,3 +79,8 @@ EOF
 "$httpd" -f "$scratch/httpd.conf" -t
 "$httpd" -f "$scratch/httpd.conf" -M > "$scratch/modules"
 grep -E 'amagent_module[[:space:]]+\(shared\)' "$scratch/modules"
+
+if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+    python3 ci/linux/check-package.py "$arch" "$dir" "$httpd" \
+        --version "$version" --apache-config "$scratch/httpd.conf"
+fi

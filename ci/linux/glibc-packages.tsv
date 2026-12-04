@@ -1,0 +1,43 @@
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+#
+
+# Debian architecture, glibc ABI, package role, SHA-256, archive URL.
+# CentOS 7 libcrypt uses the NSS freebl library.
+amd64	2.17	runtime	49eb081de1ddd13f5440abdbb3b42cdd01d11b74d624793ae1b80a1cf432551b	https://vault.centos.org/7.9.2009/os/x86_64/Packages/glibc-2.17-317.el7.x86_64.rpm
+amd64	2.17	sdk	57e04523b12c9aa5a0632cbfa2ff13e33f1ecec5e6bd0b609a77d9c24cebf8c4	https://vault.centos.org/7.9.2009/os/x86_64/Packages/glibc-devel-2.17-317.el7.x86_64.rpm
+amd64	2.17	sdk	b7e4e19b362cbd73e09e6ee5eff3d70dbeb7cc2c702a927b8f646f324d4ec4a3	https://vault.centos.org/7.9.2009/os/x86_64/Packages/glibc-headers-2.17-317.el7.x86_64.rpm
+amd64	2.17	sdk	81b4e4f401d2402736ceba4627eaafd5b615c2cc45aa4d4f941ea79562045139	https://vault.centos.org/7.9.2009/os/x86_64/Packages/kernel-headers-3.10.0-1160.el7.x86_64.rpm
+amd64	2.17	runtime	9949831b67f6eb68dc9df6df3e4570bd5f9301de3c7d67c41512fcaaadb40da5	https://vault.centos.org/7.9.2009/os/x86_64/Packages/nss-softokn-freebl-3.44.0-8.el7_7.x86_64.rpm
+i386	2.17	runtime	e4df5a58d0f90095d141e1835d93bb4822824a49e24db3d00d712c1bc6683686	https://vault.centos.org/altarch/7.9.2009/os/i386/Packages/glibc-2.17-317.el7.i686.rpm
+i386	2.17	sdk	e3bebba3a5737523364d480b7992bcd7faea3be46818ba587c6881f0a393e0aa	https://vault.centos.org/altarch/7.9.2009/os/i386/Packages/glibc-devel-2.17-317.el7.i686.rpm
+i386	2.17	sdk	de17f95fb7359c352d774243ce7a2d7f0eb16fdaf90feb711083fe8f3ebd418d	https://vault.centos.org/altarch/7.9.2009/os/i386/Packages/glibc-headers-2.17-317.el7.i686.rpm
+i386	2.17	sdk	23465b4ab7f1f7df7c9482a9b0e0b84d1068ddca93bc57dd664a18aeae2edd69	https://vault.centos.org/altarch/7.9.2009/os/i386/Packages/kernel-headers-3.10.0-1160.2.2.el7.centos.plus.i686.rpm
+i386	2.17	runtime	8810195ab1f44e12e638db9fa6001ffa2066b0b07549e1c6f1913af1175d0900	https://vault.centos.org/altarch/7.9.2009/os/i386/Packages/nss-softokn-freebl-3.44.0-8.el7_7.i686.rpm
+arm64	2.17	runtime	ca1976545bcd4a6c099f1b3e2505469083b6bb4901d2517275a8da4138c0b21a	https://vault.centos.org/altarch/7.9.2009/os/aarch64/Packages/glibc-2.17-317.el7.aarch64.rpm
+arm64	2.17	sdk	458738f7b415fb73473725b6bef340234954e4eb00731cbf8aa1afad5ccd12f6	https://vault.centos.org/altarch/7.9.2009/os/aarch64/Packages/glibc-devel-2.17-317.el7.aarch64.rpm
+arm64	2.17	sdk	58a5802d026435b36d7080ea4943868a82fc41642a2b0e475239bd6aaa5882cd	https://vault.centos.org/altarch/7.9.2009/os/aarch64/Packages/glibc-headers-2.17-317.el7.aarch64.rpm
+arm64	2.17	sdk	56fffc40800cd7c30830009c860f04c8dba1110a6271efd804a0bb01e0bdf8a4	https://vault.centos.org/altarch/7.9.2009/os/aarch64/Packages/kernel-headers-4.18.0-193.28.1.el7.aarch64.rpm
+arm64	2.17	runtime	5a62051cc69e76ffa44291ed12464a3ce4a8224dbf829330739aae500f33b2b2	https://vault.centos.org/altarch/7.9.2009/os/aarch64/Packages/nss-softokn-freebl-3.44.0-8.el7_7.aarch64.rpm
+amd64	2.24	runtime	c4602def4345f4db0e04a6d6164c7aa35656a5a45092dea74e601fa7b90300d2	https://archive.debian.org/debian/pool/main/g/glibc/libc6_2.24-11+deb9u4_amd64.deb
+amd64	2.34	runtime	1dc7cd6a1a0636ff2ded93e40e888619baadaa43236f27d0dea0a46f43470f9a	https://download.rockylinux.org/vault/rocky/9.0/BaseOS/x86_64/os/Packages/g/glibc-2.34-28.el9_0.2.x86_64.rpm
+i386	2.24	runtime	5b87a11adc42ead9551ac8dc81c69bd7623fd9b17e79f584dd4f280af7eb95c9	https://archive.debian.org/debian/pool/main/g/glibc/libc6_2.24-11+deb9u4_i386.deb
+i386	2.34	runtime	04357c78547825c3fdfd72d837c330aca82c6723e81f60557733ac01740a3fb8	https://download.rockylinux.org/vault/rocky/9.0/BaseOS/x86_64/os/Packages/g/glibc-2.34-28.el9_0.2.i686.rpm
+arm64	2.24	runtime	7efb2dfdafb751cd8cd8cebe2aa5ad232acf60a35d36e47bb2972a7365bc0098	https://archive.debian.org/debian/pool/main/g/glibc/libc6_2.24-11+deb9u4_arm64.deb
+arm64	2.34	runtime	00e7d30b3fb9a7cd8440399f8b93e683e3bf5415347fb2f9344a45f87533c85f	https://download.rockylinux.org/vault/rocky/9.0/BaseOS/aarch64/os/Packages/g/glibc-2.34-28.el9_0.2.aarch64.rpm
+# Rocky 9 supplies the legacy libcrypt.so.1 used by APR in this package.
+amd64	2.34	runtime	b4c7367dfae8a3d43b33c8bc098d77931e15df21c4cde0f3727c4e5478c37829	https://download.rockylinux.org/vault/rocky/9.0/AppStream/x86_64/os/Packages/l/libxcrypt-compat-4.4.18-3.el9.x86_64.rpm
+i386	2.34	runtime	4802eca3fa9e428aaaeaa58b6ea6b9c13a06e1911ddbb4c3b95c8e72b7829953	https://download.rockylinux.org/vault/rocky/9.0/AppStream/x86_64/os/Packages/l/libxcrypt-compat-4.4.18-3.el9.i686.rpm
+arm64	2.34	runtime	661eeb5d541973a56b202fdd2238c059d821dd4fcb822ab1f4b1e06a96639b9c	https://download.rockylinux.org/vault/rocky/9.0/AppStream/aarch64/os/Packages/l/libxcrypt-compat-4.4.18-3.el9.aarch64.rpm

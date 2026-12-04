@@ -152,20 +152,28 @@ endif
 
 ifneq ($(filter Linux Darwin SunOS,$(OS_ARCH)),)
  APACHE_DEP_ROOT ?= $(CURDIR)/.deps/$(OS_ARCH)-$(OS_MARCH)$(OS_BITS)
+ apache_dep_dir := $(APACHE_DEP_ROOT)
+ # Only the Linux Apache builder installs an Apache toolchain fingerprint.
+ ifneq ($(if $(WEBAGENT_GLIBC_ROOT),$(wildcard $(WEBAGENT_GLIBC_ROOT)/toolchain-id)),)
+  apache_dep_dir := $(shell ./prepare-apache.sh --cache-root "$(APACHE_DEP_ROOT)")
+  ifeq ($(apache_dep_dir),)
+   $(error Cannot resolve the Apache dependency directory)
+  endif
+ endif
  ifeq ($(strip $(APACHE_CPPFLAGS)),)
   # Preserve externally supplied SDKs and the IBM HTTP Server include path.
   ifeq ($(wildcard extlib/$(OS_ARCH)_$(OS_MARCH)/apache24/include/httpd.h extlib/$(OS_ARCH)$(OS_MARCH)/apache24/include/httpd.h extlib/$(OS_ARCH)/apache24/include/httpd.h),)
-   $(APACHE_OUT_OBJS): CFLAGS += -I$(APACHE_DEP_ROOT)/apache24/include -I$(APACHE_DEP_ROOT)/apache24/include/apr-1
-   $(APACHE_OUT_OBJS): | $(APACHE_DEP_ROOT)/apache24/.ready
+   $(APACHE_OUT_OBJS): CFLAGS += -I$(apache_dep_dir)/apache24/include -I$(apache_dep_dir)/apache24/include/apr-1
+   $(APACHE_OUT_OBJS): | $(apache_dep_dir)/apache24/.ready
   endif
   ifeq ($(filter ibmhttp7zip,$(MAKECMDGOALS)),)
    ifeq ($(wildcard extlib/$(OS_ARCH)_$(OS_MARCH)/apache22/include/httpd.h extlib/$(OS_ARCH)$(OS_MARCH)/apache22/include/httpd.h extlib/$(OS_ARCH)/apache22/include/httpd.h),)
-    $(APACHE22_OUT_OBJS): CFLAGS += -I$(APACHE_DEP_ROOT)/apache22/include -I$(APACHE_DEP_ROOT)/apache22/include/apr-1
-    $(APACHE22_OUT_OBJS): | $(APACHE_DEP_ROOT)/apache22/.ready
+    $(APACHE22_OUT_OBJS): CFLAGS += -I$(apache_dep_dir)/apache22/include -I$(apache_dep_dir)/apache22/include/apr-1
+    $(APACHE22_OUT_OBJS): | $(apache_dep_dir)/apache22/.ready
    endif
   endif
  endif
- $(APACHE_DEP_ROOT)/%/.ready: prepare-apache.sh ci/apache-sources.txt
+ $(apache_dep_dir)/%/.ready: prepare-apache.sh ci/apache-sources.txt
 	./prepare-apache.sh $* "$(@D)" "$(if $(strip $(64)),64,32)"
 endif
 

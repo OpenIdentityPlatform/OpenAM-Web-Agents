@@ -18,6 +18,21 @@
 # Install an ABI-matched Apache and its development headers for both the
 # agent build and the module-load check. The prefix is private to this build.
 set -eu
+recipes=$(cd "$(dirname "$0")" && pwd)
+cache_root() {
+    if [ -z "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+        printf '%s\n' "$1"
+        return
+    fi
+    # The compiler, target libraries and Apache sources determine the server ABI.
+    inputs=$(cd "$recipes" && sha256sum "$WEBAGENT_GLIBC_ROOT/toolchain-id" prepare-apache.sh ci/apache-sources.txt) || return 1
+    key=$(printf '%s\n' "$inputs" | sha256sum)
+    printf '%s/glibc-%s\n' "$1" "${key%% *}"
+}
+if [ "$#" -eq 2 ] && [ "$1" = --cache-root ]; then
+    cache_root "$2"
+    exit
+fi
 if [ "$#" -eq 0 ]; then
     bits=$(getconf LONG_BIT)
     case "$bits" in
@@ -25,7 +40,7 @@ if [ "$#" -eq 0 ]; then
         64) suffix=_64bit ;;
         *) echo "Unsupported native word size: $bits" >&2; exit 2 ;;
     esac
-    root="$PWD/.deps/$(uname -s)-$(uname -m)$suffix"
+    root=$(cache_root "${APACHE_DEP_ROOT:-$PWD/.deps/$(uname -s)-$(uname -m)$suffix}")
     "$0" apache22 "$root/apache22" "$bits"
     exec "$0" apache24 "$root/apache24" "$bits"
 fi
@@ -38,7 +53,7 @@ prefix=$2
 bits=$3
 case "$prefix" in /*) ;; *) echo "Absolute prefix required" >&2; exit 2 ;; esac
 case "$target" in apache22|apache24) ;; *) echo "Unsupported Apache target: $target" >&2; exit 2 ;; esac
-sources=$(cd "$(dirname "$0")" && pwd)/ci/apache-sources.txt
+sources=$recipes/ci/apache-sources.txt
 case "$(uname -m):$bits" in
     x86_64:32|amd64:32|i?86:32|i86pc:32|sun4*:32) abi=-m32 ;;
     x86_64:64|amd64:64|i86pc:64|sun4*:64) abi=-m64 ;;
@@ -53,6 +68,12 @@ jobs=${BUILD_JOBS:-4}
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES
 # Configure probes and programs must use the same ABI as the final DSO.
 export CFLAGS="${CFLAGS:-} $abi" LDFLAGS="${LDFLAGS:-} $abi"
+if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+    deps=$WEBAGENT_GLIBC_ROOT/server-deps
+    export CC="$WEBAGENT_GLIBC_ROOT/bin/gcc" PCRE_CONFIG="$deps/bin/pcre-config"
+    export CPPFLAGS="-I$deps/include ${CPPFLAGS:-}" LDFLAGS="-L$deps/lib $LDFLAGS"
+    export PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig"
+fi
 export PATH="$prefix/bin:$PATH"
 mkdir -p "$prefix"
 cache=${WEB_AGENT_DOWNLOADS:-"$(dirname "$prefix")/downloads"}
@@ -110,10 +131,18 @@ EOF
         export apu_iconv_inbuf_const=0
     fi
 fi
-build "$package" --with-apr="$prefix/bin/apr-1-config" --without-berkeley-db
+set -- --with-apr="$prefix/bin/apr-1-config" --without-berkeley-db
+if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+    set -- "$@" --with-expat="$deps"
+fi
+build "$package" "$@"
 unpack "$target"
 # Use a static MPM and mod_so so the check can load the agent with a minimal config.
-build "$package" --with-apr="$prefix/bin/apr-1-config" \
+set -- --with-apr="$prefix/bin/apr-1-config" \
     --with-apr-util="$prefix/bin/apu-1-config" --with-mpm=prefork --enable-so \
     --disable-ssl --disable-http2 --enable-modules=none --enable-mods-shared=none
+if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
+    set -- "$@" --with-pcre="$deps/bin/pcre-config"
+fi
+build "$package" "$@"
 touch "$prefix/.ready"
