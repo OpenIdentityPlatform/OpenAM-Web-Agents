@@ -29,9 +29,9 @@ The table lists the current build targets. To download a published ZIP, find you
 
 **glibc 2.17 is the minimum supported version** for Linux packages on x86, x86-64, and ARM64.
 
-For outbound HTTPS, the agent loads the installed OpenSSL libraries at runtime. Linux packages use the distribution's `libssl.so.3` and `libcrypto.so.3` for OpenSSL 3.x. On Debian 9, `libssl1.1` provides both OpenSSL 1.1 libraries. On macOS, install Homebrew `openssl@3` for the architecture of Apache.
+For outbound HTTPS, the agent loads the installed OpenSSL libraries at runtime. On Linux, Ubuntu 26.10's `libssl4` provides `libssl.so.4` and `libcrypto.so.4`. Distributions using OpenSSL 3 provide `libssl.so.3` and `libcrypto.so.3`, and Debian 9's `libssl1.1` provides the OpenSSL 1.1 libraries. On macOS, install Homebrew `openssl@3` or `openssl@4` for the architecture of Apache. The default macOS build tries Homebrew OpenSSL 3 before 4.
 
-With OpenSSL 1.1.1 and 3.x, the agent can negotiate TLS 1.3 by default. An explicit `com.forgerock.agents.config.ciphers` list restricts negotiation to TLS 1.2 and earlier, where OpenSSL can apply that list.
+With OpenSSL 1.1.1, 3.x and 4.x, the agent can negotiate TLS 1.3 by default. An explicit `com.forgerock.agents.config.ciphers` list restricts negotiation to TLS 1.2 and earlier, where OpenSSL can apply that list.
 
 ## How to build
 

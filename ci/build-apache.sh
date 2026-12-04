@@ -81,7 +81,7 @@ EOF
 grep -E 'amagent_module[[:space:]]+\(shared\)' "$scratch/modules"
 
 if [ "$platform" = Darwin ]; then
-    set -- "$dir" 3 --httpd "$httpd" --expect-tls13
+    set -- "$dir" "${WEB_AGENT_OPENSSL_ABI:-3}" --httpd "$httpd" --expect-tls13
     if [ -n "${OPENSSL_LIB_DIR:-}" ]; then
         set -- "$@" --openssl-lib-dir "$OPENSSL_LIB_DIR"
     fi

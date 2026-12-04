@@ -170,7 +170,7 @@ AmAgentConf "{root}/agent.conf"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("abi", choices=["1.1", "1.0.2", "3"])
+    parser.add_argument("abi", choices=["1.1", "1.0.2", "3", "4"])
     parser.add_argument("--expect-tls13", action="store_true", help="Check TLS 1.3 negotiation and opt-out")
     parser.add_argument("--httpd", type=Path, default=Path("/usr/sbin/apache2"))
     parser.add_argument("--modules-dir", type=Path, default=Path("/usr/lib/apache2/modules"),
@@ -183,9 +183,10 @@ def main():
     if sys.platform == "darwin":
         lib_dir = args.openssl_lib_dir
         if lib_dir is None:
-            prefix = subprocess.check_output(["brew", "--prefix", "openssl@3"], universal_newlines=True).strip()
+            prefix = subprocess.check_output(["brew", "--prefix", "openssl@" + args.abi],
+                                             universal_newlines=True).strip()
             lib_dir = Path(prefix) / "lib"
-        suffix = ".3.dylib"
+        suffix = "." + args.abi + ".dylib"
     else:
         args.modules = "\n".join('<IfModule !{0}_module>\nLoadModule {0}_module "{1}/mod_{0}.so"\n</IfModule>'
                                  .format(name, args.modules_dir.resolve()) for name in ("mpm_prefork", "unixd", "authz_core"))
@@ -211,7 +212,7 @@ def main():
             try:
                 check(args, server, "trusted", expected_protocol="TLSv1.3" if args.expect_tls13 else None)
                 check(args, server, "unrelated")
-                if args.abi in ("1.1", "3"):
+                if args.abi != "1.0.2":
                     check(args, server, "trusted", CIPHER)
                 if args.expect_tls13:
                     check(args, server, "trusted", tls_options="-TLSv1.3", expected_protocol="TLSv1.2")

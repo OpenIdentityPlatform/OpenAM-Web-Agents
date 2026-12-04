@@ -55,7 +55,15 @@ case $(basename "$1") in
         ;;
     *) echo "Unexpected package: $1" >&2; exit 2 ;;
 esac
-docker build --platform "$platform" --target "$suite" -t "webagent-https-$suite" -f ci/Dockerfile.https3 ci
-docker run --rm --platform "$platform" --network none --shm-size=256m \
-    -v "$agent:/agent:ro" -v "$PWD/tests:/tests:ro" "webagent-https-$suite" \
-    python3 /tests/package_https.py /agent 3 --httpd "$httpd" --modules-dir "$modules" --openssl-lib-dir "$openssl_lib" --expect-tls13
+test_modern_runtime() {
+    docker build --platform "$platform" --target "$1" -t "webagent-https-$1" -f ci/Dockerfile.https-modern ci
+    docker run --rm --platform "$platform" --network none --shm-size=256m \
+        -v "$agent:/agent:ro" -v "$PWD/tests:/tests:ro" "webagent-https-$1" \
+        python3 /tests/package_https.py /agent "$2" --httpd "$httpd" --modules-dir "$modules" \
+        --openssl-lib-dir "$openssl_lib" --expect-tls13
+}
+
+test_modern_runtime "$suite" 3
+if [ "$platform" = linux/amd64 ]; then
+    test_modern_runtime stonking 4
+fi
