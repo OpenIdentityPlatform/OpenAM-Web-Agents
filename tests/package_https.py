@@ -39,6 +39,7 @@ class OpenAMServer(HTTPServer):
     def get_request(self):
         conn, addr = super().get_request()
         self.ciphers.add(conn.cipher()[0])
+        self.protocols.add(conn.version())
         return conn, addr
 
 
@@ -73,7 +74,7 @@ def request(port, apache):
         return response.status, response.read()
 
 
-def check(package, abi, server, ca, cipher=""):
+def check(package, abi, server, ca, cipher="", tls_options="", expected_protocol=None):
     work = Path.cwd()
     with closing(socket.socket()) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -81,8 +82,8 @@ def check(package, abi, server, ca, cipher=""):
     server.step = 0
     server.failed = False
     server.ciphers = set()
-    root = work / (ca + ("-cipher" if cipher else ""))
-    root.mkdir()
+    server.protocols = set()
+    root = Path(tempfile.mkdtemp(prefix=ca + "-", dir=str(work)))
     (root / "probe.txt").write_text("Web Agent HTTPS test\n")
     (root / "agent.conf").write_text("""
 com.sun.identity.agents.config.repository.location = local
@@ -96,12 +97,13 @@ com.sun.identity.agents.config.local.audit.logfile = {root}/audit.log
 com.sun.identity.agents.config.debug.level = error
 com.sun.identity.agents.config.polling.interval = 10
 com.forgerock.agents.config.ciphers = {cipher}
+org.forgerock.agents.config.tls = {tls_options}
 com.forgerock.agents.config.cert.ca.file = {work}/{ca}.pem
 com.sun.identity.agents.config.trust.server.certs = false
 com.sun.identity.agents.config.notenforced.url[0] = http://127.0.0.1:{port}/probe.txt
 org.forgerock.agents.config.keepalive.disable = true
 """.format(openam=server.server_port, password=server.password, root=root,
-           work=work, ca=ca, port=port, cipher=cipher))
+           work=work, ca=ca, port=port, cipher=cipher, tls_options=tls_options))
     (root / "httpd.conf").write_text("""
 ServerRoot "{root}"
 ServerName 127.0.0.1
@@ -146,16 +148,19 @@ AmAgentConf "{root}/agent.conf"
                            (status, server.step, debug))
     if cipher and server.ciphers != {cipher}:
         raise RuntimeError("expected %s, negotiated %s" % (cipher, sorted(server.ciphers)))
+    if expected_protocol and server.protocols != {expected_protocol}:
+        raise RuntimeError("expected %s, negotiated %s" % (expected_protocol, sorted(server.protocols)))
     if libraries != {"libssl.so." + abi, "libcrypto.so." + abi}:
         raise RuntimeError("expected OpenSSL ABI %s, loaded %s" % (abi, sorted(libraries)))
-    print("%s CA: HTTP %d after %d OpenAM requests, loaded %s, negotiated %s" %
-          (ca, status, server.step, sorted(libraries), sorted(server.ciphers)), flush=True)
+    print("%s CA: HTTP %d after %d OpenAM requests, loaded %s, protocols %s, ciphers %s" %
+          (ca, status, server.step, sorted(libraries), sorted(server.protocols), sorted(server.ciphers)), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("abi", choices=["1.1", "1.0.2"])
+    parser.add_argument("--expect-tls13", action="store_true", help="Check TLS 1.3 negotiation and opt-out")
     args = parser.parse_args()
     package = args.package.resolve()
     with tempfile.TemporaryDirectory() as work:
@@ -173,10 +178,12 @@ def main():
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
-                for ca in ("trusted", "unrelated"):
-                    check(package, args.abi, server, ca)
+                check(package, args.abi, server, "trusted", expected_protocol="TLSv1.3" if args.expect_tls13 else None)
+                check(package, args.abi, server, "unrelated")
                 if args.abi == "1.1":
                     check(package, args.abi, server, "trusted", CIPHER)
+                if args.expect_tls13:
+                    check(package, args.abi, server, "trusted", tls_options="-TLSv1.3", expected_protocol="TLSv1.2")
             finally:
                 server.shutdown()
                 thread.join()

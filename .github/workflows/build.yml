@@ -39,19 +39,21 @@ jobs:
   prepare-apache-sources:
     runs-on: ubuntu-latest
     steps:
+      # Use the workflow event's revision for the downloader and manifest.
+      # The release commit supplied in inputs.ref is for the package jobs.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: actions/cache@v6
         with:
-          path: apache-sources
+          path: ${{ runner.temp }}/apache-sources
           key: apache-sources-${{ hashFiles('ci/apache-sources.txt') }}
       - name: Fetch and verify the pinned Apache sources
-        run: python3 ci/apache_sources.py apache-sources
+        run: python3 ci/apache_sources.py "$RUNNER_TEMP/apache-sources"
       - uses: actions/upload-artifact@v7
         with:
           name: apache-sources
-          path: apache-sources/*.tar.gz
+          path: ${{ runner.temp }}/apache-sources/*.tar.gz
           compression-level: 0
           if-no-files-found: error
           overwrite: true

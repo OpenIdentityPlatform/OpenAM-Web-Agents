@@ -26,14 +26,15 @@ test_runtime() {
     suite=$1
     abi=$2
     version=$3
+    shift 3
     image="webagent-https-$version"
     docker build --platform linux/amd64 --build-arg "SUITE=$suite" --build-arg "ABI=$abi" \
         --build-arg "OPENSSL_VERSION=$version" -t "$image" -f ci/Dockerfile.https ci
     docker run --rm --platform linux/amd64 --network none --shm-size=256m \
         -v "$agent:/agent:ro" -v "$PWD/tests:/tests:ro" "$image" \
-        python3 /tests/package_https.py /agent "$abi"
+        python3 /tests/package_https.py /agent "$abi" "$@"
 }
 
 test_runtime stretch 1.1 1.1.0l
-test_runtime buster 1.1 1.1.1n
+test_runtime buster 1.1 1.1.1n --expect-tls13
 test_runtime stretch 1.0.2 1.0.2u
