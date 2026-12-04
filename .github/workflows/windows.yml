@@ -79,7 +79,7 @@ jobs:
               openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" `
                 -CAcreateserial -days 1 -sha256 -extfile "$tls/server.ext" -out "$tls/server.pem"
               openssl x509 -in "$tls/ca.pem" -outform DER -out "$tls/ca.cer"
-              $testRoot = Import-Certificate -FilePath "$tls/ca.cer" -CertStoreLocation 'Cert:\CurrentUser\Root'
+              $testRoot = Import-Certificate -FilePath "$tls/ca.cer" -CertStoreLocation 'Cert:\LocalMachine\Root'
               $env:AM_SSL_SCHANNEL = 'on'
               $env:AM_TEST_TLS_CERT = "$tls/server.pem"
               $env:AM_TEST_TLS_KEY = "$tls/server.key"
@@ -87,7 +87,7 @@ jobs:
             }
             python ci/windows/build.py @argsList
           } finally {
-            if ($testRoot) { Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($testRoot.Thumbprint)" }
+            if ($testRoot) { Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($testRoot.Thumbprint)" }
           }
       - name: Show Windows unit test crash details
         if: failure() && steps.package.outcome == 'failure'
