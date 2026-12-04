@@ -29,25 +29,9 @@ The table lists the current build targets. To download a published ZIP, find you
 
 **glibc 2.17 is the minimum supported version** for Linux packages on x86, x86-64, and ARM64.
 
-## Build artifacts
+## How to build
 
 Open a [Build workflow run](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml) and download the ZIP for your server, OS and CPU from **Artifacts**. Each successful job uploads its tested package for five days. The agent module must match the server's architecture.
-
-Each job builds its ZIP, runs the agent unit tests for the packaged architecture, then loads the extracted module. A failing test stops the job before upload. Apache jobs use a matching version of httpd, Varnish jobs compile the shipped VCL, and the IIS job tests both x86 and x64. Solaris jobs run inside a Solaris guest on Ubuntu.
-
-The separate `ibmhttp7zip` Make target requires an IBM HTTP Server 7 SDK and a matching server for validation.
-
-## Publishing a release
-
-On GitHub, open **Actions → Release → Run workflow** and select `master`. Enter the release version (for example, `4.2.0`) and the next development version (for example, `4.2.1-SNAPSHOT`). The workflow needs permission to push version commits to `master`, create a tag and publish a GitHub Release.
-
-Release updates `VERSION` in the Makefile and pushes the release commit and its tag together. Build then tests that commit across the full platform matrix. Release verifies all 23 distribution ZIPs and their uploaded digests, publishes them with generated release notes, and updates `master` to the next development version.
-
-If a job fails, use **Re-run failed jobs** on the same run to resume from the prepared commit. A source fix after tagging needs a new release version. If another commit reaches `master` during the build, the development update stops. In that case, apply the next development version to `master` after checking the published release.
-
-<a id="building-locally"></a>
-
-## How to build
 
 Run the commands from the repository root. The build scripts use the version in `Makefile`, run the unit tests, and load the packaged module in a matching server or test process.
 
