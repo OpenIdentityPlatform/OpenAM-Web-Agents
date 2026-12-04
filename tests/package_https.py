@@ -14,7 +14,7 @@
 # Copyright 2026 3A Systems, LLC.
 #
 
-"""Test the extracted Apache 2.4 module against a loopback HTTPS OpenAM fixture."""
+"""Test the extracted Apache module against a loopback HTTPS OpenAM fixture."""
 
 import argparse
 from contextlib import closing
@@ -25,6 +25,8 @@ from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -74,7 +76,18 @@ def request(port, apache):
         return response.status, response.read()
 
 
-def check(package, abi, server, ca, cipher="", tls_options="", expected_protocol=None):
+def openssl_libraries(pid):
+    if sys.platform == "darwin":
+        output = subprocess.check_output(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "txt", "-Fn"],
+                                         universal_newlines=True)
+        return {Path(line[1:]).resolve() for line in output.splitlines() if line.startswith("n/")
+                and Path(line[1:]).name.startswith(("libssl.", "libcrypto."))}
+    maps = Path("/proc/%d/maps" % pid).read_text()
+    return {Path(line.split()[-1]).resolve() for line in maps.splitlines()
+            if "/libssl.so" in line or "/libcrypto.so" in line}
+
+
+def check(args, server, ca, cipher="", tls_options="", expected_protocol=None):
     work = Path.cwd()
     with closing(socket.socket()) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -109,27 +122,25 @@ ServerRoot "{root}"
 ServerName 127.0.0.1
 Listen 127.0.0.1:{port}
 PidFile "{root}/httpd.pid"
-LoadModule mpm_prefork_module /usr/lib/apache2/modules/mod_mpm_prefork.so
-LoadModule authz_core_module /usr/lib/apache2/modules/mod_authz_core.so
+{modules}
 LoadModule amagent_module "{package}/lib/mod_openam.so"
-User www-data
-Group www-data
+<IfModule mime_module>
+    TypesConfig /dev/null
+</IfModule>
 ErrorLog "{root}/apache.log"
 DocumentRoot "{root}"
 AmAgent On
 AmAgentId {agent_id}
 AmAgentConf "{root}/agent.conf"
-""".format(root=root, port=port, package=package, agent_id=os.getpid()))
+""".format(root=root, port=port, package=args.package, modules=args.modules, agent_id=os.getpid()))
     env = dict(os.environ, AM_MAX_SESSION_CACHE_SIZE=str(64 << 20),
                AM_MAX_SHARED_POOL_SIZE=str(128 << 20))
     with (root / "apache.log").open("ab") as stream:
-        apache = subprocess.Popen(["/usr/sbin/apache2", "-X", "-f", str(root / "httpd.conf")],
+        apache = subprocess.Popen([str(args.httpd), "-X", "-f", str(root / "httpd.conf")],
                                   stderr=stream, env=env)
         try:
             status, body = request(port, apache)
-            maps = Path("/proc/%d/maps" % apache.pid).read_text()
-            libraries = {Path(line.split()[-1]).name for line in maps.splitlines()
-                         if "/libssl.so" in line or "/libcrypto.so" in line}
+            libraries = openssl_libraries(apache.pid)
         except Exception:
             print((root / "apache.log").read_text(), flush=True)
             raise
@@ -143,33 +154,51 @@ AmAgentConf "{root}/agent.conf"
                 server.step != len(server.exchange)):
             raise RuntimeError("trusted CA: HTTP %d after %d OpenAM requests\n%s" %
                                (status, server.step, debug))
-    elif status != 403 or server.ciphers or "certificate verify failed" not in debug:
+    elif status != 403 or server.step or server.ciphers or "certificate verify failed" not in debug:
         raise RuntimeError("unrelated CA: HTTP %d after %d OpenAM requests\n%s" %
                            (status, server.step, debug))
     if cipher and server.ciphers != {cipher}:
         raise RuntimeError("expected %s, negotiated %s" % (cipher, sorted(server.ciphers)))
     if expected_protocol and server.protocols != {expected_protocol}:
         raise RuntimeError("expected %s, negotiated %s" % (expected_protocol, sorted(server.protocols)))
-    if libraries != {"libssl.so." + abi, "libcrypto.so." + abi}:
-        raise RuntimeError("expected OpenSSL ABI %s, loaded %s" % (abi, sorted(libraries)))
+    if libraries != args.expected_libraries:
+        raise RuntimeError("expected OpenSSL ABI %s, loaded %s" % (args.abi, sorted(map(str, libraries))))
     print("%s CA: HTTP %d after %d OpenAM requests, loaded %s, protocols %s, ciphers %s" %
-          (ca, status, server.step, sorted(libraries), sorted(server.protocols), sorted(server.ciphers)), flush=True)
+          (ca, status, server.step, sorted(map(str, libraries)), sorted(server.protocols), sorted(server.ciphers)), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("abi", choices=["1.1", "1.0.2"])
+    parser.add_argument("abi", choices=["1.1", "1.0.2", "3"])
     parser.add_argument("--expect-tls13", action="store_true", help="Check TLS 1.3 negotiation and opt-out")
+    parser.add_argument("--httpd", type=Path, default=Path("/usr/sbin/apache2"))
+    parser.add_argument("--modules-dir", type=Path, default=Path("/usr/lib/apache2/modules"),
+                        help="Directory containing the distribution's Apache modules")
+    parser.add_argument("--openssl-lib-dir", type=Path, help="Directory containing the expected runtime libraries")
     args = parser.parse_args()
-    package = args.package.resolve()
+    args.package = args.package.resolve()
+    args.httpd = args.httpd.resolve()
+    args.modules = ""
+    if sys.platform == "darwin":
+        prefix = subprocess.check_output(["brew", "--prefix", "openssl@3"], universal_newlines=True).strip()
+        lib_dir = args.openssl_lib_dir or Path(prefix) / "lib"
+        suffix = ".3.dylib"
+    else:
+        args.modules = "\n".join('<IfModule !{0}_module>\nLoadModule {0}_module "{1}/mod_{0}.so"\n</IfModule>'
+                                 .format(name, args.modules_dir.resolve()) for name in ("mpm_prefork", "unixd", "authz_core"))
+        lib_dir = args.openssl_lib_dir or Path("/usr/lib") / sysconfig.get_config_var("MULTIARCH")
+        suffix = ".so." + args.abi
+    # Some distributions map the full patch version behind the ABI symlink.
+    args.expected_libraries = {(lib_dir / (name + suffix)).resolve() for name in ("libssl", "libcrypto")}
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
         os.environ["RANDFILE"] = str(Path(work) / ".rnd")
         certificates()
         server = OpenAMServer(("127.0.0.1", 0), OpenAMHandler)
         try:
-            context = ssl.SSLContext(getattr(ssl, "PROTOCOL_TLS_SERVER", ssl.PROTOCOL_SSLv23))
+            protocol = ssl.PROTOCOL_TLS_SERVER if hasattr(ssl, "PROTOCOL_TLS_SERVER") else ssl.PROTOCOL_SSLv23
+            context = ssl.SSLContext(protocol)
             context.load_cert_chain("server.pem", "server.key")
             server.socket = context.wrap_socket(server.socket, server_side=True)
             server.password = os.urandom(16).hex()
@@ -178,12 +207,12 @@ def main():
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
-                check(package, args.abi, server, "trusted", expected_protocol="TLSv1.3" if args.expect_tls13 else None)
-                check(package, args.abi, server, "unrelated")
-                if args.abi == "1.1":
-                    check(package, args.abi, server, "trusted", CIPHER)
+                check(args, server, "trusted", expected_protocol="TLSv1.3" if args.expect_tls13 else None)
+                check(args, server, "unrelated")
+                if args.abi in ("1.1", "3"):
+                    check(args, server, "trusted", CIPHER)
                 if args.expect_tls13:
-                    check(package, args.abi, server, "trusted", tls_options="-TLSv1.3", expected_protocol="TLSv1.2")
+                    check(args, server, "trusted", tls_options="-TLSv1.3", expected_protocol="TLSv1.2")
             finally:
                 server.shutdown()
                 thread.join()

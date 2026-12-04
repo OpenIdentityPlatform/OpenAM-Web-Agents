@@ -16,7 +16,7 @@
 #
 
 set -eu
-[ "$#" -eq 1 ] || { echo "Usage: $0 Apache_v24_Linux_64bit_VERSION.zip" >&2; exit 2; }
+[ "$#" -eq 1 ] || { echo "Usage: $0 Apache_v24_Linux_{64bit,arm64}_VERSION.zip" >&2; exit 2; }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 unzip -q "$1" -d "$scratch"
@@ -35,6 +35,27 @@ test_runtime() {
         python3 /tests/package_https.py /agent "$abi" "$@"
 }
 
-test_runtime stretch 1.1 1.1.0l
-test_runtime buster 1.1 1.1.1n --expect-tls13
-test_runtime stretch 1.0.2 1.0.2u
+case $(basename "$1") in
+    Apache_v24_Linux_64bit_*)
+        test_runtime stretch 1.1 1.1.0l
+        test_runtime buster 1.1 1.1.1n --expect-tls13
+        test_runtime stretch 1.0.2 1.0.2u
+        platform=linux/amd64
+        suite=bookworm
+        httpd=/usr/sbin/apache2
+        modules=/usr/lib/apache2/modules
+        openssl_lib=/usr/lib/x86_64-linux-gnu
+        ;;
+    Apache_v24_Linux_arm64_*)
+        platform=linux/arm64
+        suite=al2023
+        httpd=/usr/sbin/httpd
+        modules=/usr/lib64/httpd/modules
+        openssl_lib=/usr/lib64
+        ;;
+    *) echo "Unexpected package: $1" >&2; exit 2 ;;
+esac
+docker build --platform "$platform" --target "$suite" -t "webagent-https-$suite" -f ci/Dockerfile.https3 ci
+docker run --rm --platform "$platform" --network none --shm-size=256m \
+    -v "$agent:/agent:ro" -v "$PWD/tests:/tests:ro" "webagent-https-$suite" \
+    python3 /tests/package_https.py /agent 3 --httpd "$httpd" --modules-dir "$modules" --openssl-lib-dir "$openssl_lib" --expect-tls13
