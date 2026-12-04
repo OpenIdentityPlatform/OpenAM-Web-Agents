@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -362,30 +363,64 @@ static void show_version(int argc, char **argv) {
     check_system_resources(AM_TRUE);
 }
 
-static int am_read_instances(const char *path, struct am_conf_entry **list) {
-    int ret = 0;
-    char buff[AM_PATH_SIZE * 3];
-    char a[AM_PATH_SIZE], b[AM_PATH_SIZE], c[AM_PATH_SIZE];
-    FILE *fin = fopen(path, "r");
-    if (fin != NULL) {
-        while (fgets(buff, (AM_PATH_SIZE * 3), fin)) {
-            if (buff[0] == '#' || buff[0] == '\n') {
-                continue;
-            }
-            if (sscanf(buff, "%s %s %s", a, b, c) == 3) {
-                struct am_conf_entry *e = malloc(sizeof(struct am_conf_entry));
-                strncpy(e->name, a, sizeof(e->name) - 1);
-                strncpy(e->path, b, sizeof(e->path) - 1);
-                strncpy(e->web, c, sizeof(e->web) - 1);
-                e->next = NULL;
-                AM_LIST_INSERT(*list, e);
-                ret++;
-            }
+/* Return the line length, zero for an invalid line, or -1 at the end of the file. */
+static int read_instance_line(FILE *file, char *buffer, size_t capacity) {
+    size_t size = 0;
+    am_bool_t valid = AM_TRUE;
+    int ch;
+
+    while ((ch = fgetc(file)) != EOF && ch != '\n') {
+        if (ch == '\0' || size == capacity - 1) {
+            valid = AM_FALSE;
+        } else {
+            buffer[size++] = (char) ch;
         }
-        fclose(fin);
-    } else {
-        ret = AM_FILE_ERROR;
     }
+    if (ch == EOF && (size == 0 || ferror(file))) {
+        return -1;
+    }
+    buffer[size] = '\0';
+    return valid ? (int) size : 0;
+}
+
+static int am_read_instances(const char *path, struct am_conf_entry **list) {
+    static const char whitespace[] = " \t\r\n\v\f";
+    int ret = 0, size;
+    char buff[AM_PATH_SIZE * 3 + 1]; /* Three full fields, two separators, CR and NUL. */
+    FILE *fin = fopen(path, "r");
+    if (fin == NULL) {
+        return AM_FILE_ERROR;
+    }
+
+    while ((size = read_instance_line(fin, buff, sizeof (buff))) >= 0) {
+        char *next = NULL;
+        char *name, *config_path, *web;
+        struct am_conf_entry *entry;
+
+        if (size == 0 || buff[0] == '#') {
+            continue;
+        }
+
+        name = strtok_r(buff, whitespace, &next);
+        config_path = name == NULL ? NULL : strtok_r(NULL, whitespace, &next);
+        web = config_path == NULL ? NULL : strtok_r(NULL, whitespace, &next);
+        if (web == NULL || strlen(name) >= AM_PATH_SIZE ||
+                strlen(config_path) >= AM_PATH_SIZE || strlen(web) >= AM_PATH_SIZE) {
+            continue;
+        }
+        entry = malloc(sizeof (*entry));
+        if (entry == NULL) {
+            ret = AM_ENOMEM;
+            break;
+        }
+        snprintf(entry->name, sizeof (entry->name), "%s", name);
+        snprintf(entry->path, sizeof (entry->path), "%s", config_path);
+        snprintf(entry->web, sizeof (entry->web), "%s", web);
+        entry->next = NULL;
+        AM_LIST_INSERT(*list, entry);
+        ret++;
+    }
+    fclose(fin);
     return ret;
 }
 
