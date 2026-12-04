@@ -133,6 +133,7 @@ static struct ssl_func crypto_sw[] = {
 #define SSL_ERROR_NONE 0
 #define SSL_ERROR_WANT_READ 2
 #define SSL_ERROR_WANT_WRITE 3
+#define SSL_ERROR_ZERO_RETURN 6
 #define SSL_OP_NO_SSLv2 0x01000000L
 #define SSL_OP_NO_SSLv3 0x02000000L
 #define SSL_OP_NO_TLSv1 0x04000000L
@@ -844,7 +845,7 @@ void net_connect_ssl(am_net_t *n) {
 
 static int read_data_after_handshake(am_net_t *n) {
     char *buf;
-    int err, ret = 0, status = AM_SUCCESS;
+    int status;
 
 #define AM_SSL_BUFFER_SZ 1024
 
@@ -853,24 +854,33 @@ static int read_data_after_handshake(am_net_t *n) {
         return AM_ENOMEM;
     }
 
-    do {
-        ret = SSL_read(n->ssl.ssl_handle, buf, AM_SSL_BUFFER_SZ);
-        if (ret == 0) {
-            /* connection closed */
-            break;
-        }
-        if (ret < 0) {
-            err = SSL_get_error(n->ssl.ssl_handle, ret);
-            if (!ssl_is_fatal_error(n, err)) {
+    for (;;) {
+        int ret = SSL_read(n->ssl.ssl_handle, buf, AM_SSL_BUFFER_SZ);
+        if (ret <= 0) {
+            int err = SSL_get_error(n->ssl.ssl_handle, ret);
+            if (err == SSL_ERROR_ZERO_RETURN) {
+                /* TLS close_notify marks the end of a close-delimited response. */
+                http_parser_execute(n->hp, n->hs, buf, 0);
+                status = AM_EOF;
+            } else if (!ssl_is_fatal_error(n, err)) {
                 write_bio_to_socket(n);
-                free(buf);
-                return AM_EAGAIN;
+                status = AM_EAGAIN;
+            } else {
+                status = AM_EPROTO;
             }
             break;
         }
 
         http_parser_execute(n->hp, n->hs, buf, ret);
-    } while (ret > 0);
+        if (HTTP_PARSER_ERRNO(n->hp) != HPE_OK) {
+            status = AM_EPROTO;
+            break;
+        }
+        if (n->is_complete(n->data)) {
+            status = AM_SUCCESS;
+            break;
+        }
+    }
 
     free(buf);
     return status;
@@ -899,15 +909,15 @@ void net_write_ssl(am_net_t *n) {
 }
 
 int net_read_ssl(am_net_t *n, const char *buf, int sz) {
-    int status, handshake_finished;
+    int status;
+    int handshake_finished = openssl_abi != OPENSSL_LEGACY
+            ? SSL_is_init_finished(n->ssl.ssl_handle) : SSL_state(n->ssl.ssl_handle) == SSL_ST_OK;
     if (sz == 0) {
-        read_data_after_handshake(n);
+        if (handshake_finished) read_data_after_handshake(n);
         return AM_EOF;
     }
 
     BIO_write(n->ssl.read_bio, buf, sz);
-    handshake_finished = openssl_abi != OPENSSL_LEGACY
-            ? SSL_is_init_finished(n->ssl.ssl_handle) : SSL_state(n->ssl.ssl_handle) == SSL_ST_OK;
     if (handshake_finished) {
         return read_data_after_handshake(n);
     }

@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifdef _GNU_SOURCE
@@ -97,7 +98,7 @@ void net_close_ssl_notify(am_net_t *n);
 #ifdef _WIN32
 void sync_connect_win(am_net_t *net);
 int wnet_write(am_net_t *net, const char *buf, int len);
-void wnet_read(am_net_t *net);
+int wnet_read(am_net_t *net);
 void wnet_close_ssl(am_net_t *net);
 #endif
 
@@ -298,7 +299,9 @@ static int on_headers_complete_cb(http_parser *parser) {
 
 static int on_message_complete_cb(http_parser *parser) {
     am_net_t *n = (am_net_t *) parser->data;
-    if (n->on_complete) n->on_complete(n->data, 0);
+    if (n->on_complete && (parser->status_code >= 200 || parser->status_code == 101)) {
+        n->on_complete(n->data, 0);
+    }
     return 0;
 }
 
@@ -754,102 +757,87 @@ int am_net_write(am_net_t *n, const char *data, size_t data_sz) {
 #endif
 }
 
-/**
- * receive and parse http message, returning when message http message is complete
- */
-static void am_net_sync_recv_internal(am_net_t *n, int timeout_secs) {
-    int ev = 0;
+/* Read until the HTTP response is complete or the transport fails. */
+static int am_net_sync_recv_internal(am_net_t *n, int timeout_secs) {
+    int status;
     int poll_msec = timeout_secs * 1000;
-    POLLFD fds[1];
-    char *buffer;
-
-    if (n == NULL) {
-        return;
-    }
-
-    buffer = malloc(RECV_BUFFER_SZ);
+    POLLFD fd;
+    char *buffer = malloc(RECV_BUFFER_SZ);
     if (buffer == NULL) {
-        n->error = AM_ENOMEM;
-        return;
+        return AM_ENOMEM;
     }
 
-    memset(fds, 0, sizeof (fds));
-    n->reset_complete(n->data);
-
-    while (ev != -1) {
-        fds[0].fd = n->sock;
-        fds[0].events = read_ev;
-        fds[0].revents = 0;
-
-        ev = poll_with_interrupt(fds, 1, poll_msec);
+    fd.fd = n->sock;
+    fd.events = read_ev;
+    for (;;) {
+        int ev, got;
+        fd.revents = 0;
+        ev = poll_with_interrupt(&fd, 1, poll_msec);
         if (ev == 0) {
-            /* timeout */
             AM_LOG_WARNING(n->instance_id,
                     "am_net_sync_recv(): timeout waiting for a response from a server");
-
-            n->error = AM_ETIMEDOUT;
+            status = AM_ETIMEDOUT;
             break;
         }
         if (ev < 0) {
             net_log_error(n->instance_id, net_error());
+            status = AM_EFAULT;
             break;
         }
-        if (ev == 1 && fds[0].revents & (POLLNVAL | POLLERR)) {
-            if (n->on_close) n->on_close(n->data, 0);
+        if (!(fd.revents & read_avail_ev)) {
+            if (fd.revents & (POLLNVAL | POLLERR)) {
+                status = AM_EFAULT;
+                break;
+            }
+            continue;
+        }
+
+        got = recv(n->sock, buffer, RECV_BUFFER_SZ, 0);
+        if (got < 0) {
+            int error = net_error();
+            if (net_in_progress(error)) continue;
+            net_log_error(n->instance_id, error);
+            status = AM_EFAULT;
             break;
         }
-        if (ev == 1 && fds[0].revents & read_avail_ev) {
-            /* read an output from a remote side */
-            int got = 0;
-            int error = 0;
-            SOCKLEN_T errlen = sizeof (error);
-            if (getsockopt(n->sock, SOL_SOCKET, SO_ERROR, (void *) &error, &errlen) == 0 && error != 0) {
-                net_log_error(n->instance_id, error);
-                n->error = error;
-                break;
-            }
-            memset(buffer, 0, RECV_BUFFER_SZ);
-            got = recv(n->sock, buffer, RECV_BUFFER_SZ, 0);
-            if (n->ssl.on) {
-                error = net_read_ssl(n, buffer, got);
-                if (error != AM_SUCCESS) {
-                    if (error != AM_EAGAIN) {
-                        if (n->on_close) n->on_close(n->data, 0);
-                        break;
-                    }
-                }
-            } else {
-                if (got < 0) {
-                    if (!net_in_progress(net_error())) {
-                        if (n->on_close) n->on_close(n->data, 0);
-                        break;
-                    }
-                } else if (got == 0) {
-                    if (n->on_close) n->on_close(n->data, 0);
-                    break;
-                } else {
-                    http_parser_execute(n->hp, n->hs, buffer, got);
-                }
-            }
-            /* message is complete here */
-            if (n->is_complete(n->data)) {
-                break;
-            }
+        if (n->ssl.on) {
+            status = net_read_ssl(n, buffer, got);
+        } else {
+            http_parser_execute(n->hp, n->hs, buffer, got);
+            status = got == 0 ? AM_EOF : AM_SUCCESS;
+        }
+
+        if (n->is_complete(n->data)) {
+            status = AM_SUCCESS;
+            break;
+        }
+        if (status != AM_SUCCESS && status != AM_EAGAIN) break;
+        if (HTTP_PARSER_ERRNO(n->hp) != HPE_OK) {
+            status = AM_EPROTO;
+            break;
         }
     }
-    AM_FREE(buffer);
+    free(buffer);
+    return status;
 }
 
-void am_net_sync_recv(am_net_t *n, int timeout_secs) {
+int am_net_sync_recv(am_net_t *n, int timeout_secs) {
+    int status;
+    if (n == NULL) return AM_EINVAL;
+
+    n->http_status = 0;
+    n->reset_complete(n->data);
 #ifdef _WIN32
     if (n->uv.ssl && n->options != NULL && !n->options->secure_channel_disable) {
-        wnet_read(n);
-        return;
-    }
-    am_net_sync_recv_internal(n, timeout_secs);
-#else
-    am_net_sync_recv_internal(n, timeout_secs);
+        status = wnet_read(n);
+    } else
 #endif
+    {
+        status = am_net_sync_recv_internal(n, timeout_secs);
+    }
+    n->error = status;
+    if (status != AM_SUCCESS && n->on_close) n->on_close(n->data, status);
+    return status;
 }
 
 /**

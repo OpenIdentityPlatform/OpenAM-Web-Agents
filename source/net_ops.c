@@ -1245,8 +1245,7 @@ int am_agent_logout(unsigned long instance_id, const char *openam, const char *t
 
 
     if (status == AM_SUCCESS) {
-        am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
-        status = conn->ssl.error;
+        status = am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
     } else {
         AM_LOG_DEBUG(instance_id, "%s closing connection after failure", thisfunc);
         if (options != NULL && options->log != NULL) {
@@ -1432,8 +1431,7 @@ int am_url_validate(unsigned long instance_id, const char* url, am_net_options_t
     }
 
     if (status == AM_SUCCESS) {
-        am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
-        status = conn->ssl.error;
+        status = am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
     } else {
         AM_LOG_DEBUG(instance_id, "%s closing connection after failure", thisfunc);
         if (options != NULL && options->log != NULL) {
@@ -1528,8 +1526,7 @@ int am_agent_audit_request(unsigned long instance_id, const char *openam, const 
     }
 
     if (status == AM_SUCCESS) {
-        am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
-        status = conn->ssl.error;
+        status = am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
     } else {
         AM_LOG_DEBUG(instance_id, "%s closing connection after failure", thisfunc);
     }

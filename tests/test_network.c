@@ -84,3 +84,95 @@ void test_multiple_requests(void **state) {
     assert_true(has_session);
     assert_int_equal(logout_status, AM_SUCCESS);
 }
+
+static void check_receive_status(const char *scenario, int expected, int expected_httpcode) {
+    const char *receive_url = getenv("AM_TEST_RECEIVE_URL");
+    am_net_options_t options = test_net_options();
+    char *url = NULL;
+    int validate, logout, audit, httpcode = 0;
+
+    if (receive_url == NULL) skip();
+    am_asprintf(&url, "%s/%s", receive_url, scenario);
+    assert_non_null(url);
+
+    am_net_init();
+    validate = am_url_validate(0, url, &options, &httpcode);
+    logout = am_agent_logout(0, url, "fixture-session", &options);
+    audit = am_agent_audit_request(0, url, "<Log/>", &options);
+    am_net_shutdown();
+    am_net_init_ssl_reset();
+    free(url);
+
+    assert_int_equal(validate, expected);
+    assert_int_equal(httpcode, expected_httpcode);
+    assert_int_equal(logout, expected);
+    assert_int_equal(audit, expected);
+}
+
+void test_receive_eof_before_response(void **state) {
+    check_receive_status("eof", AM_EOF, 0);
+}
+
+void test_receive_timeout_before_response(void **state) {
+    check_receive_status("timeout", AM_ETIMEDOUT, 0);
+}
+
+void test_receive_complete_response_before_close(void **state) {
+    check_receive_status("complete", AM_SUCCESS, 200);
+}
+
+void test_receive_close_delimited_response(void **state) {
+    check_receive_status("close-delimited", AM_SUCCESS, 200);
+}
+
+static void run_logout_worker(const char *receive_url, const char *scenario, const char *token) {
+    struct logout_worker_data *work = calloc(1, sizeof (*work));
+    assert_non_null(work);
+    work->token = strdup(token);
+    am_asprintf(&work->openam, "%s/%s", receive_url, scenario);
+    work->options = malloc(sizeof (*work->options));
+    assert_non_null(work->token);
+    assert_non_null(work->openam);
+    assert_non_null(work->options);
+    *work->options = test_net_options();
+    if (work->options->cert_ca_file != NULL) {
+        work->options->cert_ca_file = strdup(work->options->cert_ca_file);
+        assert_non_null(work->options->cert_ca_file);
+    }
+    session_logout_worker(work);
+}
+
+void test_logout_removes_cached_session_after_response(void **state) {
+    const char *receive_url = getenv("AM_TEST_RECEIVE_URL");
+    const char *token = "fixture-logout-cache";
+    struct am_namevalue value = { .ns = 3, .vs = 5, .n = "uid", .v = "agent" };
+    struct am_namevalue *session = NULL;
+    struct am_policy_result *policy = NULL;
+    am_config_t config = { .token_cache_valid = 60 };
+    am_request_t request = { .conf = &config };
+    uint64_t timestamp;
+    int after_failure, after_success;
+
+    if (receive_url == NULL) skip();
+    am_cache_destroy();
+    assert_int_equal(am_cache_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
+    assert_int_equal(am_add_session_policy_cache_entry(&request, token, NULL, &value), AM_SUCCESS);
+
+    am_net_init();
+    run_logout_worker(receive_url, "eof", token);
+    after_failure = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
+    delete_am_namevalue_list(&session);
+    delete_am_policy_result_list(&policy);
+    session = NULL;
+    policy = NULL;
+    run_logout_worker(receive_url, "complete", token);
+    after_success = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
+    delete_am_namevalue_list(&session);
+    delete_am_policy_result_list(&policy);
+    am_net_shutdown();
+    am_net_init_ssl_reset();
+    am_cache_destroy();
+
+    assert_int_equal(after_failure, AM_SUCCESS);
+    assert_int_equal(after_success, AM_NOT_FOUND);
+}

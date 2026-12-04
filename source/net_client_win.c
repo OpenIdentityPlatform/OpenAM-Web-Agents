@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifdef _WIN32
@@ -76,18 +77,6 @@ struct win_net {
     HCERTSTORE cert_store;
     PCCERT_CONTEXT cert_ctxt;
 };
-
-static long net_data_avail(am_net_t *n) {
-    u_long len = 0;
-    if (ioctlsocket(n->sock, FIONREAD, &len) != 0) {
-        n->error = WSAGetLastError();
-    }
-    return len;
-}
-
-static int net_ssl_pending(struct win_net *n) {
-    return n->dec_buf_offset;
-}
 
 static wchar_t *from_utf8(const char *string) {
     wchar_t *out;
@@ -248,23 +237,23 @@ static int net_read(am_net_t *net, char *buf, int len) {
     if (error == WSAECONNRESET) return 0;
     if (error != WSAEWOULDBLOCK) {
         net_log_error(net->instance_id, error);
-        return rv;
+        return AM_EFAULT;
     }
 
     while (1) {
         rv = WSAWaitForMultipleEvents(1, &n->ev_net, TRUE, timeout * 1000, FALSE);
-        if (rv == WSA_WAIT_EVENT_0 + 1) {
-            AM_LOG_DEBUG(net->instance_id, "%s socket aborted", thisfunc);
-            return -1;
+        if (rv == WSA_WAIT_TIMEOUT) {
+            AM_LOG_DEBUG(net->instance_id, "%s socket timed out", thisfunc);
+            return AM_ETIMEDOUT;
         }
         if (rv != WSA_WAIT_EVENT_0) {
-            AM_LOG_DEBUG(net->instance_id, "%s socket timed out", thisfunc);
-            return -1;
+            net_log_error(net->instance_id, WSAGetLastError());
+            return AM_EFAULT;
         }
         rv = WSAEnumNetworkEvents(net->sock, n->ev_net, &events);
         if (rv == SOCKET_ERROR) {
             net_log_error(net->instance_id, WSAGetLastError());
-            return -1;
+            return AM_EFAULT;
         }
 
         if (!events.lNetworkEvents) {
@@ -276,7 +265,7 @@ static int net_read(am_net_t *net, char *buf, int len) {
             if (rv >= 0) return rv;
             if (error != WSAEWOULDBLOCK) {
                 net_log_error(net->instance_id, error);
-                return rv;
+                return AM_EFAULT;
             }
         } else if (events.lNetworkEvents & FD_CLOSE) {
             return 0;
@@ -653,7 +642,7 @@ static int net_read_ssl(am_net_t *net, char *buf, int len) {
 
                 break;
             case SEC_E_INCOMPLETE_MESSAGE:
-                return net_read_ssl_cleanup(n, buf, len, AM_EAGAIN);
+                return net_read_ssl_cleanup(n, buf, len, n->connection_closed ? AM_EOF : AM_EAGAIN);
             default:
                 AM_LOG_ERROR(net->instance_id, "%s unable to decrypt message (0x%lx)",
                         thisfunc, sspi_ret);
@@ -677,46 +666,46 @@ int wnet_write(am_net_t *net, const char *buf, int len) {
             net_write(net, buf, len);
 }
 
-void wnet_read(am_net_t *net) {
+int wnet_read(am_net_t *net) {
     static const char *thisfunc = "wnet_read():";
     struct win_net *n = (struct win_net *) net->ssl.ssl_handle;
     const unsigned int read_buf_sz = MAX(n->dec_buf_size, INITIAL_BUFFER_SIZE);
-    int rv;
+    int status = AM_EOF;
     char *buf;
 
     if (net->uv.ssl && !n->connected) {
         AM_LOG_ERROR(net->instance_id, "%s SSL/TLS not connected", thisfunc);
-        net->error = AM_ENOSSL;
-        return;
+        return AM_ENOSSL;
     }
     buf = malloc(read_buf_sz);
     if (buf == NULL) {
-        net->error = AM_ENOMEM;
-        return;
+        return AM_ENOMEM;
     }
 
-    net->reset_complete(net->data);
-
-    do {
-        rv = net->uv.ssl && n->connected ?
-                net_read_ssl(net, buf, read_buf_sz) :
-                net_read(net, buf, read_buf_sz);
+    for (;;) {
+        int rv = net_read_ssl(net, buf, read_buf_sz);
         if (rv == AM_EAGAIN) continue;
         if (rv < 0) {
-            if (net->on_close) net->on_close(net->data, 0);
+            status = rv;
             break;
         }
 
-        http_parser_execute(net->hp, net->hs, buf, rv);
-        if (rv == 0 || (net_ssl_pending(n) <= 0 && net_data_avail(net) <= 0)) {
-            if (!net->is_complete(net->data)) continue;
-            if (net->on_close) net->on_close(net->data, 0);
+        if (rv > 0 || n->sspi_close_notify) {
+            http_parser_execute(net->hp, net->hs, buf, rv);
+        }
+        if (net->is_complete(net->data)) {
+            status = AM_SUCCESS;
             break;
         }
-
-    } while (1);
+        if (rv == 0) break;
+        if (HTTP_PARSER_ERRNO(net->hp) != HPE_OK) {
+            status = AM_EPROTO;
+            break;
+        }
+    }
 
     free(buf);
+    return status;
 }
 
 static int net_client_handshake(am_net_t *net) {
