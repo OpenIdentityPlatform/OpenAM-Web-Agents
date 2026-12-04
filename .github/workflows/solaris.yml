@@ -1,0 +1,86 @@
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below this CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+#
+
+name: Solaris Apache
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+      target:
+        type: string
+        required: true
+      arch:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build for Solaris 11.4 ${{ inputs.arch }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Build ZIP, run unit tests and load the Apache module on Solaris 11.4
+        # v1.4.2 pins the GCC 14 image to solaris-builder v2.0.8 (CBE 11.4.90).
+        uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7
+        env:
+          TARGET: ${{ inputs.target }}
+          ARCH: ${{ inputs.arch }}
+        with:
+          release: '11.4-gcc-14'
+          envs: TARGET ARCH
+          prepare: |
+            set -eu
+            pkg install --no-backup-be --accept developer/build/gnu-make \
+                archiver/gnu-tar file/gnu-coreutils text/gnu-sed text/gnu-grep text/gawk \
+                developer/gnu-binutils developer/versioning/git web/curl \
+                compress/unzip library/expat library/pcre2 runtime/python-311 || [ "$?" -eq 4 ]
+          run: |
+            set -eu
+            PATH="/usr/gcc/14/bin:/usr/gnu/bin:$PATH"
+            case "$ARCH" in
+              x64) PATH="/usr/bin/amd64:$PATH" ;;
+              x86) ;;
+              *) exit 2 ;;
+            esac
+            export PATH CC=/usr/gcc/14/bin/gcc LD=/usr/bin/ld MAKE=gmake
+            export APACHE_DEP_ROOT=/var/tmp/webagent-httpd
+            uname -a
+            pkg list entire developer/gcc-14
+            "$CC" --version
+            sh ci/build-apache.sh "$TARGET" "$ARCH"
+            sha256sum build/*.zip > build/solaris.sha256
+      - name: Check the ZIP copied from the guest
+        id: package
+        run: |
+          sha256sum --check build/solaris.sha256
+          set -- build/*.zip
+          test "$#" -eq 1
+          test -s "$1"
+          echo "path=$1" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 5

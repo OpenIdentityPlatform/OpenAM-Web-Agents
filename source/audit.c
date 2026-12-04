@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -244,13 +245,14 @@ int am_add_remote_audit_entry(unsigned long instance_id, const char *agent_token
 static
 #endif
 am_status_t extract_audit_entries(unsigned long instance_id,
-        am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch)) {
+        am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch),
+        int ratio, double (*elapsed_seconds)(am_timer_t *)) {
     static const char *thisfunc = "extract_audit_entries():";
     am_status_t status;
     struct am_audit_entry *e;
     unsigned int offset = 0;
     struct am_audit_config *config;
-    int i, c = 0, total = 0, ratio;
+    int i, c = 0, total = 0;
     struct am_audit_transfer *batch;
     uint64_t batch_size = 0;
     am_timer_t tm;
@@ -274,7 +276,6 @@ am_status_t extract_audit_entries(unsigned long instance_id,
         return AM_EINVAL;
     }
 
-    ratio = throttle_ratio();
     am_timer_start(&tm);
 
     AM_OFFSET_LIST_FOR_EACH_OFFSET(audit_shm->pool, &config->list_hdr, e, offset) {
@@ -305,22 +306,16 @@ am_status_t extract_audit_entries(unsigned long instance_id,
         OFFSET_LIST_UNLINK(&config->list_hdr, AUDIT_ENTRY_LINKS, offset);
         am_shm_free(audit_shm, e);
 
-        elapsed = am_timer_elapsed(&tm);
+        elapsed = elapsed_seconds(&tm);
         if (elapsed > 1 && (total / elapsed) > ratio) {
 #ifdef UNIT_TEST
             printf("total: %d, elapsed: %f\n", total, elapsed);
 #endif
-            for (i = 0; i < c; i++) {
-                AM_FREE(batch[i].message, batch[i].server_id, batch[i].config_file);
-                batch[i].message = batch[i].server_id = batch[i].config_file = NULL;
-            }
-            c = 0;
             break;
         }
     }
 
     if (c) {
-        total += c;
         AM_LOG_DEBUG(instance_id, "%s sending %d audit log messages to %s", thisfunc, c, config->openam);
         callback(config->openam, c, batch);
         for (i = 0; i < c; i++) {
@@ -330,9 +325,9 @@ am_status_t extract_audit_entries(unsigned long instance_id,
 
     if (total > 0) {
         AM_LOG_DEBUG(instance_id, "%s processed %d entries (%f seconds)",
-                thisfunc, total, am_timer_elapsed(&tm));
+                thisfunc, total, elapsed_seconds(&tm));
 #ifdef UNIT_TEST
-        printf("processed %d entries (%f seconds)\n", total, am_timer_elapsed(&tm));
+        printf("processed %d entries (%f seconds)\n", total, elapsed_seconds(&tm));
 #endif
     }
 
@@ -421,7 +416,8 @@ static void am_audit_tick(void *arg) {
             /* reset run-count for this instance */
             audit_data->config[i].last = 0;
 
-            status = extract_audit_entries(audit_data->config[i].instance_id, write_entries_to_server);
+            status = extract_audit_entries(audit_data->config[i].instance_id, write_entries_to_server,
+                    throttle_ratio(), am_timer_elapsed);
             if (status != AM_SUCCESS) {
                 AM_LOG_WARNING(audit_data->config[i].instance_id,
                         "%s failed to extract audit entries (%s)", thisfunc, am_strerror(status));

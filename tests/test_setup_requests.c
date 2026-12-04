@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -318,14 +319,13 @@ void test_setup_with_SAML_token(void **state) {
 
 
 
-/*
- * note: this test requires an Internet connection since it contacts a DNS server to verify the client host
- */
 void test_setup_with_resolve_host(void **state) {
 
     am_state_func_t const* func_array = NULL;
     int array_len = 0;
     am_state_func_t setup;
+    struct sockaddr_in6 loopback = {0};
+    char loopback_host[NI_MAXHOST];
     
     struct ctx {
         void *dummy;
@@ -350,8 +350,8 @@ void test_setup_with_resolve_host(void **state) {
         .ctx                    = &ctx,
         .am_get_request_url_f   = get_valid_path_url,
         
-        .client_ip              = "2001:4860:4860::8888,2001:5c0:9168:0:0:0:0:1",
-        .client_host            = "www.google.com",
+        .client_ip              = "::1,2001:db8::1",
+        .client_host            = "supplied.invalid",
         
         .method                 = AM_REQUEST_GET,
         .token                  = NULL,
@@ -361,12 +361,18 @@ void test_setup_with_resolve_host(void **state) {
     setup = func_array [0];
     
     am_net_init();
+    /* The canonical loopback name varies across operating systems. */
+    loopback.sin6_family = AF_INET6;
+    assert_int_equal(INETPTON(AF_INET6, "::1", &loopback.sin6_addr), 1);
+    assert_int_equal(getnameinfo((struct sockaddr *) &loopback, sizeof(loopback),
+            loopback_host, sizeof(loopback_host), NULL, 0, NI_NAMEREQD), 0);
     
     assert_int_equal(setup(&request), AM_OK);
     assert_int_equal(compare_prefix("https://www.override.com:80/d/e/f", request.overridden_url), 0);
     assert_string_equal("/d/e/f", request.url.path);
     assert_string_equal("?g=h&i=j", request.url.query);
-    assert_string_equal("google-public-dns-a.google.com", request.client_host);
+    assert_string_equal("::1", request.client_ip);
+    assert_string_equal(loopback_host, request.client_host);
     assert_string_equal(TEST_TOKEN_VALUE, request.token);
     
     am_net_shutdown();

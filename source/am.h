@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifndef AM_H
@@ -96,7 +97,12 @@ typedef enum {
  * Used in: a) unit tests, 
  * b) webserver environments which do not support multiple server instances.
  */
-#define AM_DEFAULT_AGENT_ID         0 
+#ifdef UNIT_TEST
+/* Each test process owns its shared memory and cleanup operations. */
+#define AM_DEFAULT_AGENT_ID         ((int) getpid())
+#else
+#define AM_DEFAULT_AGENT_ID         0
+#endif
 
 #define EMPTY               "(empty)"
 #define LOGEMPTY(x)         (x == NULL ? EMPTY : x)

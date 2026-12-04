@@ -1,0 +1,29 @@
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+#
+
+FROM debian:bookworm-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl file git libarchive-tools perl python3 unzip \
+    && rm -rf /var/lib/apt/lists/*
+COPY linux/prepare-sysroot.py linux/glibc-packages.tsv linux/target-gcc /opt/webagent-ci/
+RUN python3 /opt/webagent-ci/prepare-sysroot.py
+ENV WEBAGENT_GLIBC_ROOT=/opt/webagent-glibc
+ENV PATH="/opt/webagent-glibc/bin:${PATH}"
+COPY linux/prepare-server-deps.sh /opt/webagent-ci/
+RUN sh /opt/webagent-ci/prepare-server-deps.sh apache
+RUN { sha256sum /opt/webagent-ci/* && /usr/bin/gcc -dumpmachine && \
+        dpkg-query -W "gcc-$(/usr/bin/gcc -dumpversion)" binutils; } > /opt/webagent-glibc/toolchain-id
+WORKDIR /src

@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -444,7 +445,7 @@ int am_cache_shutdown() {
 
 void am_cache_destroy() {
     #ifdef UNIT_TEST
-    cache_initialise(0);
+    cache_initialise(AM_DEFAULT_AGENT_ID);
     #endif
     cache_shutdown(AM_TRUE);
 }

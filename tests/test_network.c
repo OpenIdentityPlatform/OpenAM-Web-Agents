@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -28,93 +29,58 @@
 
 void am_net_init_ssl_reset();
 
-static void install_log(const char *format, ...) {
-    char ts[64];
-    struct tm now;
-#ifdef _WIN32
-    FILE *f = fopen("c:\\windows\\temp\\test.log", "a+");
-    time_t tv;
-    time(&tv);
-    localtime_s(&now, &tv);
-#else
-    FILE *f = fopen("/tmp/test.log", "a+");
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    localtime_r(&tv.tv_sec, &now);
-#endif
-    strftime(ts, sizeof (ts) - 1, "%Y-%m-%d %H:%M:%S", &now);
-    if (f != NULL) {
-        va_list args;
-        fprintf(f, "%s  ", ts);
-        va_start(args, format);
-        vfprintf(f, format, args);
-        va_end(args);
-        fprintf(f, "\n");
-        fclose(f);
-    }
+static am_net_options_t test_net_options(void) {
+    am_net_options_t options = {0};
+    options.keepalive = options.local = AM_TRUE;
+    options.cert_ca_file = getenv("AM_TEST_CA_FILE");
+    return options;
 }
 
 void test_single_request(void **state) {
-    int rv;
-    const char *openam_url = "https://am.example.com:443/am";
-    int httpcode = 0;
-    am_net_options_t net_options;
+    const char *openam_url = getenv("AM_TEST_OPENAM_URL");
+    int rv, httpcode = 0;
+    am_net_options_t options = test_net_options();
 
-    memset(&net_options, 0, sizeof (am_net_options_t));
-    net_options.keepalive = net_options.local = net_options.cert_trust = AM_TRUE;
-    net_options.log = install_log;
-
+    assert_non_null(openam_url);
     am_net_init();
-
-    rv = am_url_validate(0, openam_url, &net_options, &httpcode);
-
-    am_net_options_delete(&net_options);
-
-    assert_int_equal(rv, AM_SUCCESS);
-
+    rv = am_url_validate(0, openam_url, &options, &httpcode);
     am_net_shutdown();
     am_net_init_ssl_reset();
 
-    fprintf(stderr, "STATUS: %s\n", am_strerror(rv));
-    fprintf(stderr, "HTTP STATUS: %d\n", httpcode);
+    assert_int_equal(rv, AM_SUCCESS);
+    assert_in_range(httpcode, 200, 399);
 }
 
 void test_multiple_requests(void **state) {
-    int rv;
-    const char *openam_url = "https://am.example.com:443/am";
-    const char *agent_user = "agent";
-    const char *agent_password = "password";
-    const char *agent_realm = "/";
+    const char *openam_url = getenv("AM_TEST_OPENAM_URL");
+    const char *agent_user = getenv("AM_TEST_AGENT_USER");
+    const char *agent_password = getenv("AM_TEST_AGENT_PASSWORD");
+    const char *agent_realm = getenv("AM_TEST_AGENT_REALM");
     char *agent_token = NULL;
-    am_net_options_t net_options;
     struct am_namevalue *agent_session = NULL;
     char *profile_xml = NULL;
     size_t profile_xml_sz = 0;
+    am_net_options_t options = test_net_options();
+    int login_status, logout_status = AM_ERROR;
+    int has_session;
 
-    memset(&net_options, 0, sizeof (am_net_options_t));
-    net_options.keepalive = net_options.local = net_options.cert_trust = AM_TRUE;
-    net_options.log = install_log;
-
+    assert_non_null(openam_url);
+    assert_non_null(agent_user);
+    assert_non_null(agent_password);
     am_net_init();
-
-    rv = am_agent_login(0, openam_url, agent_user, agent_password, agent_realm, NULL, &net_options,
+    login_status = am_agent_login(0, openam_url, agent_user, agent_password,
+            agent_realm ? agent_realm : "/", NULL, &options,
             &agent_token, &profile_xml, &profile_xml_sz, &agent_session);
-
-    fprintf(stderr, "LOGIN STATUS: %s\n", am_strerror(rv));
-    assert_int_equal(rv, AM_SUCCESS);
-
-    if (agent_token != NULL) {
-        rv = am_agent_logout(0, openam_url, agent_token, &net_options);
-
-        fprintf(stderr, "LOGOUT STATUS: %s\n", am_strerror(rv));
-        assert_int_equal(rv, AM_SUCCESS);
+    has_session = agent_session != NULL;
+    if (login_status == AM_SUCCESS) {
+        logout_status = am_agent_logout(0, openam_url, agent_token, &options);
     }
-    am_net_options_delete(&net_options);
-
     am_net_shutdown();
     am_net_init_ssl_reset();
-
-    fprintf(stderr, "TOKEN: %s\n", LOGEMPTY(agent_token));
     AM_FREE(agent_token, profile_xml);
     delete_am_namevalue_list(&agent_session);
+
+    assert_int_equal(login_status, AM_SUCCESS);
+    assert_true(has_session);
+    assert_int_equal(logout_status, AM_SUCCESS);
 }

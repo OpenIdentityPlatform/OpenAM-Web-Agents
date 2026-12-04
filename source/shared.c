@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -658,8 +659,6 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
             , name); /* shared memory name */
 #endif
 
-    size = page_size(usize + SIZEOF_mem_pool); /* need at least the size of the mem_pool header */
-    
     if (use_new_initialiser && strncmp(name, BLOCKFILE, strlen(BLOCKFILE)) == 0) {
         max_size = cache_memory_size();
         sys_size = get_total_system_memory();
@@ -677,20 +676,21 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
              * use 1/4 of the system memory, not exceeding AM_SHARED_MAX_SIZE */
             max_size = page_size(sys_size);
         }
+        /* Cluster offsets start at base_ptr, after the pool header. */
+        uint64_t payload_size = MIN(usize, max_size);
+        if (limit != NULL) *limit = payload_size;
+        size = max_size = page_size(SIZEOF_mem_pool + payload_size);
     } else {
+        size = page_size(usize + SIZEOF_mem_pool);
         max_size = page_size(am_shm_max_pool_size());
         /* config and audit shared memory is resized automatically; 
          * the rest of shared memory segments do not need size adjustment */
-    }
-    
-    /* enable shm size limits */
-    if (max_size < size) {
+        if (max_size < size) {
 #ifdef UNIT_TEST
-        printf("size is changed from %llu, %llu to %llu\n", usize, size, max_size);
+            printf("size is changed from %llu, %llu to %llu\n", usize, size, max_size);
 #endif
-        size = max_size;
-        if (limit != NULL) {
-            *limit = max_size;
+            size = max_size;
+            if (limit != NULL) *limit = max_size;
         }
     }
 
@@ -891,22 +891,20 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
     am_shm_lock(ret);
 
     ret->fd = shm_open(ret->name[1], O_CREAT | O_EXCL | O_RDWR, 0666);
-    error = errno;
-    if (ret->fd == -1 && error != EEXIST) {
-        munmap(ret->lock, sizeof (pthread_mutex_t));
-        ret->error = error;
-        am_shm_unlock(ret);
-        return ret;
+    if (ret->fd == -1 && errno == EEXIST) {
+        ret->fd = shm_open(ret->name[1], O_RDWR, 0666);
+        opened = AM_TRUE;
     }
     if (ret->fd == -1) {
-        ret->fd = shm_open(ret->name[1], O_RDWR, 0666);
         error = errno;
-        if (ret->fd == -1) {
-            munmap(ret->lock, sizeof (pthread_mutex_t));
-            ret->error = error;
-            am_shm_unlock(ret);
-            return ret;
-        }
+        am_shm_unlock(ret);
+        munmap(ret->lock, sizeof (pthread_mutex_t));
+        munmap(ret->global_size, sizeof (uint64_t));
+        free(ret);
+        if (ret_status != NULL) *ret_status = error;
+        return NULL;
+    }
+    if (opened) {
         /* reset FD_CLOEXEC */
         fdflags = fcntl(ret->fd, F_GETFD);
         fdflags &= ~FD_CLOEXEC;
@@ -930,7 +928,6 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
             am_shm_unlock(ret);
             return ret;
         }
-        opened = AM_TRUE;
     } else {
         /* reset FD_CLOEXEC */
         fdflags = fcntl(ret->fd, F_GETFD);

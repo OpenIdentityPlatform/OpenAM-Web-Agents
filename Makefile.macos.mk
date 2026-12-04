@@ -12,6 +12,7 @@
 # information: "Portions copyright [year] [name of copyright owner]".
 #
 # Copyright 2014 - 2016 ForgeRock AS.
+# Portions Copyright 2026 3A Systems, LLC.
 #
 
 ifndef	MACOS_MK_INCLUDED
@@ -20,7 +21,7 @@ MACOS_MK_INCLUDED := true
 CC := clang
 SHARED := -dynamiclib
 
-CFLAGS  += -std=c99 -fPIC -fno-common -D_REENTRANT -arch x86_64 -Wno-unused-value \
+CFLAGS  += -std=c99 -fPIC -fno-common -D_REENTRANT -arch $(OS_MARCH) -Wno-unused-value \
 	    -Wno-deprecated-declarations
 
 ifdef DEBUG
@@ -33,8 +34,15 @@ ifndef 64
  $(error 32bit build on this platform is not supported)
 endif
 
-LDFLAGS += -Wl,-flat_namespace -Wl,-undefined,suppress -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN' \
-	     -lpthread -lc -ldl
+LDFLAGS += -arch $(OS_MARCH) -lpthread -ldl
+
+# macOS aborts programs that load its unversioned system libcrypto.
+OPENSSL_LIB_DIR ?= $(shell brew --prefix openssl@3)/lib
+UNIT_TEST_ENV = env DYLD_LIBRARY_PATH="$(OPENSSL_LIB_DIR)"
+
+ifeq ($(OS_MARCH),arm64)
+ OS_ARCH_EXT := _arm64
+endif
 
 libopenam: $(OUT_OBJS)
 	@$(ECHO) "[*** Creating "$@" shared library ***]"
@@ -42,12 +50,12 @@ libopenam: $(OUT_OBJS)
 	
 apache: $(OUT_OBJS) $(APACHE_OUT_OBJS)
 	@$(ECHO) "[*** Creating "$@" shared library ***]"
-	${CC} $(SHARED) -Wl,-install_name,mod_openam.so -Wl,-exported_symbols_list,source/apache/agent.exp \
+	${CC} -bundle -Wl,-undefined,dynamic_lookup -Wl,-exported_symbols_list,source/apache/agent.exp \
 	    $(LDFLAGS) $(OUT_OBJS) $(APACHE_OUT_OBJS) -o build/mod_openam.so
 
 apache22: apache22_pre $(OUT_OBJS) $(APACHE22_OUT_OBJS) apache22_post
 	@$(ECHO) "[*** Creating "$@" shared library ***]"
-	${CC} $(SHARED) -Wl,-install_name,mod_openam.so -Wl,-exported_symbols_list,source/apache/agent.exp \
+	${CC} -bundle -Wl,-undefined,dynamic_lookup -Wl,-exported_symbols_list,source/apache/agent.exp \
 	    $(LDFLAGS) $(OUT_OBJS) $(APACHE22_OUT_OBJS) -o build/mod_openam.so
 	
 iis: 
@@ -66,6 +74,6 @@ agentadmin: $(OUT_OBJS) $(ADMIN_OUT_OBJS)
 tests: CFLAGS += $(COMPILEFLAG)DUNIT_TEST
 tests: clean build version test_includes $(OUT_OBJS) $(TEST_OBJECTS) 
 	@$(ECHO) "[***** Building "$@" binary *****]"
-	${CC} $(LDFLAGS) $(OUT_OBJS) $(TEST_OBJECTS) -o build$(PS)test
+	${CC} $(LDFLAGS) $(OUT_OBJS) $(TEST_OBJECTS) -o $(OBJDIR)$(PS)test
 
 endif

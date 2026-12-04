@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015-2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -197,10 +198,11 @@ static char * simplify_degenerate_pattern(const char *pattern) {
         } else if (skip == onelevel) {
            *q++ = '-'; *q++ = '*'; *q++ = '-';
 
+        } else {
+            *q++ = *p++;
         }
-        *q++ = *p++;
-
     }
+    *q = '\0';
 
     if (strlen(base) != strlen(pattern)) {
         printf("changed %s to %s\n", pattern, base);

@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <windows.h>
@@ -27,10 +28,10 @@ BLOCK "StringFileInfo"
 BEGIN        
 BLOCK "00000000"         
 BEGIN             
-VALUE "CompanyName", "ForgeRock AS" "\000"             
+VALUE "CompanyName", "Open Identity Platform Community" "\000"
 VALUE "FileDescription", DESCRIPTION "\000"             
 VALUE "FileVersion", VERSION "\000"             
-VALUE "LegalCopyright", "ForgeRock AS" "\000"             
+VALUE "LegalCopyright", "Open Identity Platform Community" "\000"
 VALUE "OriginalFilename", "_FILE_NAME_" "\000"             
 VALUE "ProductName", DESCRIPTION "\000"             
 VALUE "ProductVersion", VERSION "\000"             

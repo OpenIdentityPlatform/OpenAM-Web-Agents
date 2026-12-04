@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -1567,7 +1568,7 @@ class OpenAMHttpModuleFactory : public IHttpModuleFactory{
         int status;
 };
 
-HRESULT __stdcall RegisterModule(DWORD dwServerVersion,
+extern "C" HRESULT __stdcall RegisterModule(DWORD dwServerVersion,
         IHttpModuleRegistrationInfo *pModuleInfo, IHttpServer *pHttpServer) {
     HRESULT status = S_OK;
     OpenAMHttpModuleFactory *modf = NULL;
