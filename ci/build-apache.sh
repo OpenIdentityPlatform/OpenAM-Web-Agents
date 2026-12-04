@@ -81,7 +81,11 @@ EOF
 grep -E 'amagent_module[[:space:]]+\(shared\)' "$scratch/modules"
 
 if [ "$platform" = Darwin ]; then
-    python3 tests/package_https.py "$dir" 3 --httpd "$httpd" --expect-tls13
+    set -- "$dir" 3 --httpd "$httpd" --expect-tls13
+    if [ -n "${OPENSSL_LIB_DIR:-}" ]; then
+        set -- "$@" --openssl-lib-dir "$OPENSSL_LIB_DIR"
+    fi
+    python3 tests/package_https.py "$@"
 fi
 
 if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then

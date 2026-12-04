@@ -181,8 +181,10 @@ def main():
     args.httpd = args.httpd.resolve()
     args.modules = ""
     if sys.platform == "darwin":
-        prefix = subprocess.check_output(["brew", "--prefix", "openssl@3"], universal_newlines=True).strip()
-        lib_dir = args.openssl_lib_dir or Path(prefix) / "lib"
+        lib_dir = args.openssl_lib_dir
+        if lib_dir is None:
+            prefix = subprocess.check_output(["brew", "--prefix", "openssl@3"], universal_newlines=True).strip()
+            lib_dir = Path(prefix) / "lib"
         suffix = ".3.dylib"
     else:
         args.modules = "\n".join('<IfModule !{0}_module>\nLoadModule {0}_module "{1}/mod_{0}.so"\n</IfModule>'
