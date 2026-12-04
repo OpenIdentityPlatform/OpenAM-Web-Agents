@@ -22,6 +22,7 @@ from http.client import HTTPConnection
 from http.server import HTTPServer
 import os
 from pathlib import Path
+import signal
 import socket
 import ssl
 import subprocess
@@ -170,6 +171,25 @@ AmAgentConf "{root}/agent.conf"
           (ca, status, server.step, sorted(map(str, libraries)), sorted(server.protocols), sorted(server.ciphers)), flush=True)
 
 
+def hide_openssl3(path, work, cleanup):
+    backup = Path(work) / path.name
+
+    def restore():
+        if backup.is_symlink():
+            backup.rename(path)
+
+    def exit_on_sigterm(signum, _frame):
+        # SIGTERM can interrupt the restore callback itself.
+        signal.signal(signum, signal.SIG_IGN)
+        restore()
+        raise SystemExit(128 + signum)
+
+    cleanup.callback(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    cleanup.callback(restore)
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
+    path.rename(backup)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
@@ -209,9 +229,7 @@ def main():
         certificates()
         # Python and the certificate generator can depend on OpenSSL 3.
         if args.hide_openssl3:
-            backup = Path(work) / args.hide_openssl3.name
-            args.hide_openssl3.rename(backup)
-            cleanup.callback(backup.rename, args.hide_openssl3)
+            hide_openssl3(args.hide_openssl3, work, cleanup)
         server = OpenAMServer(("127.0.0.1", 0), OpenAMHandler)
         try:
             protocol = ssl.PROTOCOL_TLS_SERVER if hasattr(ssl, "PROTOCOL_TLS_SERVER") else ssl.PROTOCOL_SSLv23
