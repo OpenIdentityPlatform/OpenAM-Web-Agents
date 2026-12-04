@@ -43,23 +43,12 @@ static int proc = 0;
 am_status_t extract_audit_entries(unsigned long instance_id,
         am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch),
         int ratio, double (*elapsed_seconds)(am_timer_t *));
+am_status_t assemble_audit_batch(int count, const struct am_audit_transfer *batch, char **message);
 
-static am_status_t write_entries_to_server(const char *openam, int count, struct am_audit_transfer *batch) {
-    int msg_size, i;
-    unsigned long instance_id;
-    char *server_id = NULL, *msg = NULL, *config_file = NULL;
-
-    for (i = 0; i < count; i++) {
-        if (msg == NULL) {
-            server_id = batch[i].server_id;
-            instance_id = batch[i].instance_id;
-            config_file = batch[i].config_file;
-            msg_size = am_asprintf(&msg, batch[i].message, i + 1, "");
-        } else {
-            msg_size = am_asprintf(&msg, batch[i].message, i + 1, msg);
-        }
-    }
-    AM_FREE(msg);
+static am_status_t count_formatted_entries(const char *openam, int count, struct am_audit_transfer *batch) {
+    char *message = NULL;
+    assert_int_equal(assemble_audit_batch(count, batch, &message), AM_SUCCESS);
+    free(message);
 
     proc += count;
 
@@ -69,7 +58,7 @@ static am_status_t write_entries_to_server(const char *openam, int count, struct
 static void drain_audit_entries(int expected) {
     while (proc < expected) {
         int before = proc;
-        assert_int_equal(extract_audit_entries(INSTANCE_ID, write_entries_to_server, 50, am_timer_elapsed), AM_SUCCESS);
+        assert_int_equal(extract_audit_entries(INSTANCE_ID, count_formatted_entries, 50, am_timer_elapsed), AM_SUCCESS);
         assert_true(proc > before);
     }
     assert_int_equal(proc, expected);
@@ -115,6 +104,36 @@ void test_audit_shm(void **state) {
 
     assert_int_equal(proc, NUM_ENTRIES);
 
+    am_audit_shutdown();
+}
+
+static am_status_t check_formatted_batch(const char *openam, int count, struct am_audit_transfer *batch) {
+    static const char expected[] =
+            "<Request><![CDATA[<logRecWrite reqid=\"2\"><log logName=\"audit-100%%.log\" sid=\"AGENT_TOKEN\"></log>"
+            "<logRecord><level>800</level><recMsg>YXVkaXQgbWVzc2FnZQ==</recMsg><logInfoMap><logInfo>"
+            "<infoKey>LoginIDSid</infoKey><infoValue>NEWER</infoValue></logInfo></logInfoMap></logRecord></logRecWrite>]]></Request>"
+            "<Request><![CDATA[<logRecWrite reqid=\"1\"><log logName=\"audit.log\" sid=\"AGENT_TOKEN\"></log>"
+            "<logRecord><level>800</level><recMsg>YXVkaXQgbWVzc2FnZQ==</recMsg><logInfoMap><logInfo>"
+            "<infoKey>LoginIDSid</infoKey><infoValue>OLDER</infoValue></logInfo></logInfoMap></logRecord></logRecWrite>]]></Request>";
+    char *message = NULL;
+
+    assert_int_equal(count, 2);
+    assert_int_equal(assemble_audit_batch(count, batch, &message), AM_SUCCESS);
+    assert_non_null(message);
+    assert_string_equal(message, expected);
+    free(message);
+    proc += count;
+    return AM_SUCCESS;
+}
+
+void test_audit_batch_preserves_literal_data(void **state) {
+    init_audit();
+    assert_int_equal(am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", "01",
+            "audit.log", "OLDER", "audit message"), AM_SUCCESS);
+    assert_int_equal(am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", "01",
+            "audit-100%%.log", "NEWER", "audit message"), AM_SUCCESS);
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_formatted_batch, 50, am_timer_elapsed), AM_SUCCESS);
+    assert_int_equal(proc, 2);
     am_audit_shutdown();
 }
 

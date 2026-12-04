@@ -15,6 +15,8 @@
  * Portions Copyright 2026 3A Systems, LLC.
  */
 
+#include <limits.h>
+
 #include "platform.h"
 #include "am.h"
 #include "utility.h"
@@ -89,7 +91,9 @@ struct am_audit_transfer {
 static am_timer_event_t *audit_timer = NULL;
 static am_shm_t *audit_shm = NULL;
 
-static const char *AUDIT_REQ_MSG = "<Request><![CDATA[<logRecWrite reqid=\"%%d\"><log logName=\"%s\" sid=\"%s\">"
+#define AUDIT_REQ_PREFIX "<Request><![CDATA[<logRecWrite reqid=\""
+
+static const char AUDIT_REQ_MSG[] = AUDIT_REQ_PREFIX "%%d\"><log logName=\"%s\" sid=\"%s\">"
         "</log><logRecord><level>800</level><recMsg>%s</recMsg><logInfoMap><logInfo><infoKey>LoginIDSid</infoKey>"
         "<infoValue>%s</infoValue></logInfo></logInfoMap></logRecord></logRecWrite>]]></Request>%%s";
 
@@ -339,47 +343,73 @@ am_status_t extract_audit_entries(unsigned long instance_id,
     return status;
 }
 
+#ifndef UNIT_TEST
+static
+#endif
+am_status_t assemble_audit_batch(int count, const struct am_audit_transfer *batch, char **message) {
+    /* Keep the shared-memory format and replace its markers only at the record boundaries. */
+    const size_t prefix_size = sizeof (AUDIT_REQ_PREFIX "%d") - 1;
+    const size_t suffix_size = sizeof ("%s") - 1;
+    int i;
+
+    for (i = 0; i < count; i++) {
+        const char *record = batch[i].message;
+        size_t size, body_size;
+
+        if (record == NULL) {
+            return AM_ENOMEM;
+        }
+        size = strlen(record);
+        if (size < prefix_size + suffix_size ||
+                strncmp(record, AUDIT_REQ_PREFIX "%d", prefix_size) != 0 ||
+                strcmp(record + size - suffix_size, "%s") != 0) {
+            return AM_EINVAL;
+        }
+        body_size = size - prefix_size - suffix_size;
+        if (body_size > INT_MAX) {
+            return AM_E2BIG;
+        }
+        if (am_asprintf(message, AUDIT_REQ_PREFIX "%d%.*s%s", i + 1, (int) body_size,
+                record + prefix_size, *message == NULL ? "" : *message) <= 0 || *message == NULL) {
+            return AM_ENOMEM;
+        }
+    }
+    return AM_SUCCESS;
+}
+
 static am_status_t write_entries_to_server(const char *openam, int count, struct am_audit_transfer *batch) {
     static const char *thisfunc = "write_entries_to_server():";
-    int i, msg_size;
+    am_status_t status;
     struct audit_worker_data *wd;
-    char *server_id = NULL, *msg = NULL, *config_file = NULL;
+    char *msg = NULL;
     unsigned long instance_id;
 
     if (count == 0 || batch == NULL || ISINVALID(openam)) {
         return AM_EINVAL;
     }
 
+    status = assemble_audit_batch(count, batch, &msg);
+    if (status != AM_SUCCESS) {
+        am_free(msg);
+        return status;
+    }
     wd = malloc(sizeof (struct audit_worker_data));
     if (wd == NULL) {
+        am_free(msg);
         return AM_ENOMEM;
     }
 
-    for (i = 0; i < count; i++) {
-        if (msg == NULL) {
-            server_id = batch[i].server_id;
-            instance_id = batch[i].instance_id;
-            config_file = batch[i].config_file;
-            msg_size = am_asprintf(&msg, batch[i].message, i + 1, "");
-        } else {
-            msg_size = am_asprintf(&msg, batch[i].message, i + 1, msg);
-        }
-        if (msg_size <= 0 || msg == NULL) {
-            AM_FREE(wd, msg);
-            return AM_ENOMEM;
-        }
-    }
-
+    instance_id = batch[0].instance_id;
     wd->instance_id = instance_id;
     wd->openam = strdup(openam);
     wd->logdata = msg;
     wd->options = malloc(sizeof (am_net_options_t));
     if (wd->options != NULL) {
         am_config_t *conf = NULL;
-        if (am_get_agent_config(instance_id, config_file, &conf) == AM_SUCCESS) {
+        if (am_get_agent_config(instance_id, batch[0].config_file, &conf) == AM_SUCCESS) {
             am_net_options_create(conf, wd->options, NULL);
         }
-        wd->options->server_id = strdup(server_id);
+        wd->options->server_id = strdup(batch[0].server_id);
         am_config_free(&conf);
     }
 
