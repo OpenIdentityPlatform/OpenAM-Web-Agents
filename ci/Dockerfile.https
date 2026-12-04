@@ -1,0 +1,49 @@
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+#
+
+ARG SUITE=stretch
+FROM debian:stretch-slim@sha256:abaa313c7e1dfe16069a1a42fa254014780f165d4fd084844602edbe29915e70 AS stretch
+FROM debian:buster-slim@sha256:bb3dc79fddbca7e8903248ab916bb775c96ec61014b3d02b4f06043b604726dc AS buster
+FROM ${SUITE}
+ARG ABI
+ARG OPENSSL_VERSION
+RUN set -eu; \
+    . /etc/os-release; \
+    echo "deb http://archive.debian.org/debian $VERSION_CODENAME main" > /etc/apt/sources.list; \
+    echo "deb http://archive.debian.org/debian-security $VERSION_CODENAME/updates main" >> /etc/apt/sources.list; \
+    apt-get -o Acquire::Check-Valid-Until=false update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends apache2-bin python3 openssl "libssl$ABI"; \
+    rm -rf /var/lib/apt/lists/*; \
+    test "$(dpkg-query -W -f='${Version}' "libssl$ABI" | cut -d- -f1)" = "$OPENSSL_VERSION"; \
+    test ! -e /usr/lib/x86_64-linux-gnu/libssl.so; \
+    test ! -e /usr/lib/x86_64-linux-gnu/libcrypto.so
+
+# Stretch's Python and openssl CLI use 1.1.0l to serve the TLS fixture.
+# Keep exactly the requested ABI on Apache's loader path in each container.
+RUN set -eu; \
+    lib=/usr/lib/x86_64-linux-gnu; \
+    if [ "$ABI" = 1.0.2 ]; then \
+        mkdir /opt/fixture-ssl; \
+        mv "$lib/libssl.so.1.1" "$lib/libcrypto.so.1.1" /opt/fixture-ssl/; \
+        for tool in python3 openssl; do \
+            printf '#!/bin/sh\nexec /lib64/ld-linux-x86-64.so.2 --library-path /opt/fixture-ssl /usr/bin/%s "$@"\n' "$tool" > "/usr/local/bin/$tool"; \
+            chmod +x "/usr/local/bin/$tool"; \
+        done; \
+    elif [ -e "$lib/libssl.so.1.0.2" ]; then \
+        rm "$lib/libssl.so.1.0.2" "$lib/libcrypto.so.1.0.2"; \
+    fi; \
+    ldconfig
+USER www-data

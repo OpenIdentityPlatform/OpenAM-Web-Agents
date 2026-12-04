@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -42,16 +43,18 @@ static pthread_mutex_t *ssl_mutexes = NULL;
 #endif
 static void *crypto_lib = NULL;
 static void *ssl_lib = NULL;
+static am_bool_t openssl_11;
 
 struct ssl_func {
     const char *name;
     void (*ptr)(void);
+    am_bool_t legacy_only;
 };
 
 static struct ssl_func ssl_sw[] = {
-    {"SSL_library_init", NULL},
+    {"SSL_library_init", NULL, AM_TRUE},
     {"SSL_CTX_new", NULL},
-    {"SSLv23_client_method", NULL},
+    {"SSLv23_client_method", NULL, AM_TRUE},
     {"SSL_CTX_ctrl", NULL},
     {"SSL_CTX_set_cipher_list", NULL},
     {"SSL_CTX_load_verify_locations", NULL},
@@ -81,8 +84,8 @@ static struct ssl_func ssl_sw[] = {
     {"SSL_get_verify_result", NULL},
     {"SSL_state_string", NULL},
     {"SSL_state_string_long", NULL},
-    {"SSL_state", NULL},
-    {"SSL_load_error_strings", NULL},
+    {"SSL_state", NULL, AM_TRUE},
+    {"SSL_load_error_strings", NULL, AM_TRUE},
     {"SSL_CTX_set_verify_depth", NULL},
 #ifndef _WIN32
     {"BIO_s_mem", NULL},
@@ -94,12 +97,20 @@ static struct ssl_func ssl_sw[] = {
     {NULL, NULL}
 };
 
+static struct ssl_func ssl_11_sw[] = {
+    {"OPENSSL_init_ssl", NULL},
+    {"TLS_client_method", NULL},
+    {"SSL_is_init_finished", NULL},
+    {"SSL_CTX_set_options", NULL},
+    {NULL, NULL}
+};
+
 static struct ssl_func crypto_sw[] = {
-    {"CRYPTO_num_locks", NULL},
-    {"CRYPTO_set_locking_callback", NULL},
-    {"CRYPTO_set_id_callback", NULL},
-    {"CRYPTO_set_mem_functions", NULL},
-    {"OPENSSL_add_all_algorithms_noconf", NULL},
+    {"CRYPTO_num_locks", NULL, AM_TRUE},
+    {"CRYPTO_set_locking_callback", NULL, AM_TRUE},
+    {"CRYPTO_set_id_callback", NULL, AM_TRUE},
+    {"CRYPTO_set_mem_functions", NULL, AM_TRUE},
+    {"OPENSSL_add_all_algorithms_noconf", NULL, AM_TRUE},
     {"X509_get_subject_name", NULL},
     {"X509_get_issuer_name", NULL},
     {"X509_NAME_oneline", NULL},
@@ -124,6 +135,7 @@ static struct ssl_func crypto_sw[] = {
 #define SSL_OP_NO_TLSv1 0x04000000L
 #define SSL_OP_NO_TLSv1_2 0x08000000L
 #define SSL_OP_NO_TLSv1_1 0x10000000L
+#define SSL_OP_NO_TLSv1_3 0x20000000L
 #define SSL_FILETYPE_PEM 1
 #define SSL_VERIFY_NONE 0
 #define SSL_VERIFY_PEER 0x01
@@ -200,6 +212,11 @@ typedef struct bio_method_st BIO_METHOD;
 #define BIO_ctrl (* (long (*)(BIO *, int, long, void *)) ssl_sw[39].ptr)
 #endif
 
+#define OPENSSL_init_ssl (* (int (*)(uint64_t, const void *)) ssl_11_sw[0].ptr)
+#define TLS_client_method (* (SSL_METHOD * (*)(void)) ssl_11_sw[1].ptr)
+#define SSL_is_init_finished (* (int (*)(SSL *)) ssl_11_sw[2].ptr)
+#define SSL_CTX_set_options (* (unsigned long (*)(SSL_CTX *, unsigned long)) ssl_11_sw[3].ptr)
+
 #define CRYPTO_num_locks (* (int (*)(void)) crypto_sw[0].ptr)
 #define CRYPTO_set_locking_callback (* (void (*)(void (*)(int, int, const char *, int))) crypto_sw[1].ptr)
 #define CRYPTO_set_id_callback (* (void (*)(unsigned long (*)(void))) crypto_sw[2].ptr)
@@ -235,110 +252,115 @@ static void close_library(void *lib) {
 #endif
 }
 
-static void *load_library(const char *lib, struct ssl_func *sw) {
-    char name[AM_PATH_SIZE];
-#if defined(AIX)
-    char name_098[AM_PATH_SIZE];
-#endif    
-#if !defined(_WIN32) && !defined(__APPLE__)
-    int i;
-    const char *name_variants[] = {"%s.so.10",  "%s.so.1.1", "%s.so.1.0.2", "%s.so.1.0.1", "%s.so.1.0.0", "%s.so.0.9.8", "%s.so.0.9.8e", "%s.so.6", NULL};
-    char temp[AM_PATH_SIZE];
+/* Each candidate names both halves of a single ABI. Keep the existing
+ * platform search order, including the unversioned fallback. */
+#define LIBRARY_PAIR(suffix) {AM_SSL_LIB suffix, AM_CRYPTO_LIB suffix}
+static const struct {
+    const char *ssl;
+    const char *crypto;
+} library_pairs[] = {
+#ifdef _WIN32
+    LIBRARY_PAIR(".dll")
+#elif defined(__APPLE__)
+    LIBRARY_PAIR(".dylib")
+#else
+#ifdef AIX
+#ifdef __64BIT__
+    { "libssl.a(libssl64.so.1.0.0)", "libcrypto.a(libcrypto64.so.1.0.0)" },
+#else
+    { "libssl.a(libssl.so.1.0.0)", "libcrypto.a(libcrypto.so.1.0.0)" },
 #endif
-    void *lib_handle = NULL;
-    struct ssl_func *fp, *fpd;
+#else
+    LIBRARY_PAIR(".so.10"),
+#endif
+    LIBRARY_PAIR(".so.1.1"),
+    LIBRARY_PAIR(".so.1.0.2"),
+    LIBRARY_PAIR(".so.1.0.1"),
+    LIBRARY_PAIR(".so.1.0.0"),
+    LIBRARY_PAIR(".so.0.9.8"),
+    LIBRARY_PAIR(".so.0.9.8e"),
+    LIBRARY_PAIR(".so.6"),
+#ifdef AIX
+#ifdef __64BIT__
+    { "libssl.a(libssl64.so.0.9.8)", "libcrypto.a(libcrypto64.so.0.9.8)" }
+#else
+    { "libssl.a(libssl.so.0.9.8)", "libcrypto.a(libcrypto.so.0.9.8)" }
+#endif
+#else
+    LIBRARY_PAIR(".so")
+#endif
+#endif
+};
+#undef LIBRARY_PAIR
 
+static void *open_library(const char *name) {
+#ifdef _WIN32
+    return (void *) LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#elif defined(AIX)
+    return dlopen(name, RTLD_LAZY | RTLD_GLOBAL | RTLD_MEMBER);
+#else
+    return dlopen(name, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+#endif
+}
+
+static am_bool_t load_symbols(void *lib, struct ssl_func *sw) {
+    struct ssl_func *fp;
     union {
         void *p;
         void (*fp)(void);
-    } u;
-
-    snprintf(name, sizeof (name),
-#if defined(_WIN32)
-            "%s.dll"
-#elif defined(__APPLE__)
-            "%s.dylib"
-#elif defined(AIX)
-#ifdef __64BIT__
-            "%s.a(%s64.so.1.0.0)"
-#else
-            "%s.a(%s.so.1.0.0)"
-#endif
-#else
-            "%s.so"
-#endif   
-            , NOTNULL(lib)
-#if defined(AIX)      
-            , NOTNULL(lib)
-#endif  
-            );
-
-#if defined(AIX)
-    /* add support for OpenSSL 0.9.8 bundle in AIX */
-    snprintf(name_098, sizeof (name_098),
-#ifdef __64BIT__
-            "%s.a(%s64.so.0.9.8)"
-#else
-            "%s.a(%s.so.0.9.8)"
-#endif
-            , NOTNULL(lib), NOTNULL(lib));
-#endif     
-
-#ifdef _WIN32
-    if ((lib_handle = (void *) LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) == NULL) {
-        fprintf(stderr, "init_ssl(): %s is not available (error: %d)\n", name, GetLastError());
-        return NULL;
-    }
-#else
-#if defined(__APPLE__)
-    lib_handle = dlopen(name, RTLD_LAZY | RTLD_GLOBAL | RTLD_NODELETE);
-#else
-
-#if defined(AIX) 
-    name_variants[0] = name; /* .so.1.0.0 bundle will be the first one to check */
-    name_variants[ARRAY_SIZE(name_variants) - 1] = name_098; /* and as the last one - check for .so.0.9.8 bundle */
-#else
-    name_variants[ARRAY_SIZE(name_variants) - 1] = name;
-#endif    
-        
-    for (i = 0; i < ARRAY_SIZE(name_variants); i++) {
-        if (strchr(name_variants[i], '%') != NULL) {
-            snprintf(temp, sizeof (temp), name_variants[i], NOTNULL(lib));
-        } else {
-            strncpy(temp, name_variants[i], sizeof (temp) - 1);
-        }
-        lib_handle = dlopen(temp, RTLD_LAZY | RTLD_GLOBAL
-#if defined(AIX)      
-                | RTLD_MEMBER
-#else 
-                | RTLD_NODELETE
-#endif 
-                );
-        if (lib_handle != NULL) {
-            break;
-        }
-    }
-#endif
-    if (lib_handle == NULL) {
-        fprintf(stderr, "init_ssl(): %s is not available\n", name);
-        return NULL;
-    }
-#endif
-
-    fpd = sw;
+    } symbol;
     for (fp = sw; fp->name != NULL; fp++) {
-        u.p = get_function(lib_handle, fp->name);
-        if (u.fp == NULL) {
-            fprintf(stderr, "init_ssl(): failed to load %s\n", fp->name);
-            for (; fpd->name != NULL; fpd++) {
-                fpd->ptr = NULL;
-            }
-            close_library(lib_handle);
-            return NULL;
+        if (openssl_11 && fp->legacy_only) {
+            fp->ptr = NULL;
+            continue;
         }
-        fp->ptr = u.fp;
+        symbol.p = get_function(lib, fp->name);
+        if (symbol.fp == NULL) {
+            fprintf(stderr, "init_ssl(): failed to load %s\n", fp->name);
+            return AM_FALSE;
+        }
+        fp->ptr = symbol.fp;
     }
-    return lib_handle;
+    return AM_TRUE;
+}
+
+static am_bool_t load_ssl_symbols(void *ssl, void *crypto) {
+    unsigned long (*version_num)(void);
+    unsigned long version;
+#ifdef __linux__
+    /* The unversioned libcrypto symlink must identify libssl's dependency. */
+    if (get_function(ssl, "ERR_get_error") != get_function(crypto, "ERR_get_error")) {
+        return AM_FALSE;
+    }
+#endif
+    version_num = (unsigned long (*)(void)) get_function(crypto, "OpenSSL_version_num");
+    version = version_num != NULL ? version_num() : 0;
+    openssl_11 = version >= 0x10100000L && version < 0x10200000L;
+    if (!load_symbols(ssl, ssl_sw) || !load_symbols(crypto, crypto_sw)) {
+        return AM_FALSE;
+    }
+    return !openssl_11 || (load_symbols(ssl, ssl_11_sw) && OPENSSL_init_ssl(0, NULL));
+}
+
+static am_bool_t load_ssl_libraries(void) {
+    size_t i;
+    for (i = 0; i < ARRAY_SIZE(library_pairs); i++) {
+        void *ssl = open_library(library_pairs[i].ssl);
+        void *crypto;
+        if (ssl == NULL) continue;
+        crypto = open_library(library_pairs[i].crypto);
+        if (crypto != NULL) {
+            if (load_ssl_symbols(ssl, crypto)) {
+                ssl_lib = ssl;
+                crypto_lib = crypto;
+                return AM_TRUE;
+            }
+            close_library(crypto);
+        }
+        close_library(ssl);
+    }
+    fprintf(stderr, "init_ssl(): no compatible %s and %s pair available\n", AM_SSL_LIB, AM_CRYPTO_LIB);
+    return AM_FALSE;
 }
 
 static void show_server_cert(am_net_t *net) {
@@ -472,11 +494,8 @@ init_ssl(
     }
 #endif
 
-    ssl_lib = load_library(AM_SSL_LIB, ssl_sw);
-    crypto_lib = load_library(AM_CRYPTO_LIB, crypto_sw);
-    if (ssl_lib != NULL && crypto_lib != NULL &&
-            CRYPTO_set_mem_functions && SSL_library_init && SSL_load_error_strings && CRYPTO_num_locks &&
-            CRYPTO_set_id_callback && CRYPTO_set_locking_callback && OPENSSL_add_all_algorithms_noconf) {
+    if (load_ssl_libraries() && !openssl_11) {
+        /* OpenSSL 1.1 manages its own locks and allocators. */
         CRYPTO_set_mem_functions(malloc, realloc, free);
         SSL_load_error_strings();
         SSL_library_init();
@@ -496,11 +515,6 @@ init_ssl(
         CRYPTO_set_id_callback(ssl_id_callback);
         CRYPTO_set_locking_callback(ssl_locking_callback);
         OPENSSL_add_all_algorithms_noconf();
-    } else {
-        if (ssl_lib != NULL) close_library(ssl_lib);
-        if (crypto_lib != NULL) close_library(crypto_lib);
-        ssl_lib = NULL;
-        crypto_lib = NULL;
     }
 #ifdef _WIN32
     return TRUE;
@@ -529,8 +543,7 @@ void am_net_init_ssl_reset() {
 
 void net_shutdown_ssl() {
     int i;
-    if (SSL_library_init && CRYPTO_set_locking_callback
-            && CRYPTO_set_id_callback && CRYPTO_num_locks) {
+    if (ssl_lib != NULL && !openssl_11) {
         CRYPTO_set_locking_callback(NULL);
         CRYPTO_set_id_callback(NULL);
         if (ssl_mutexes != NULL) {
@@ -639,25 +652,40 @@ static void net_ssl_msg_callback(int writep, int version, int content_type,
     }
 }
 
+static int handshake_status(am_net_t *n, int result) {
+    int status = AM_SUCCESS;
+    if (result != 1) {
+        /* SSL_get_error must inspect the handshake before any other BIO/SSL call. */
+        int err = SSL_get_error(n->ssl.ssl_handle, result);
+        status = ssl_is_fatal_error(n, err) ? AM_EPROTO : AM_EAGAIN;
+    }
+    write_bio_to_socket(n);
+    return status;
+}
+
+static void disable_protocol(SSL_CTX *ctx, unsigned long option) {
+    if (openssl_11) {
+        SSL_CTX_set_options(ctx, option);
+    } else {
+        SSL_CTX_ctrl(ctx, SSL_CTRL_OPTIONS, option, NULL);
+    }
+}
+
 void net_connect_ssl(am_net_t *n) {
     static const char *thisfunc = "net_connect_ssl():";
-    int status = -1, err = 0;
+    int status;
     am_bool_t cert_ca_file_loaded = AM_FALSE;
     if (n != NULL) {
         n->ssl.on = AM_FALSE;
         n->ssl.error = AM_SUCCESS;
 
-        /*check whether we have ssl library loaded and symbols are available*/
-        if (SSL_CTX_new == NULL || SSLv23_client_method == NULL || SSL_CTX_set_msg_callback == NULL ||
-                SSL_CTX_ctrl == NULL || BIO_new == NULL || BIO_s_mem == NULL ||
-                SSL_set_bio == NULL || SSL_set_connect_state == NULL ||
-                SSL_do_handshake == NULL || SSL_new == NULL || SSL_get_error == NULL) {
+        if (ssl_lib == NULL) {
             AM_LOG_WARNING(n->instance_id, "%s no SSL support is available", thisfunc);
             n->ssl.error = AM_ENOSSL;
             return;
         }
 
-        n->ssl.ssl_context = SSL_CTX_new(SSLv23_client_method());
+        n->ssl.ssl_context = SSL_CTX_new(openssl_11 ? TLS_client_method() : SSLv23_client_method());
         if (n->ssl.ssl_context == NULL) {
             AM_LOG_ERROR(n->instance_id, "%s failed to create a new SSL context, error: %s",
                     thisfunc, read_ssl_error());
@@ -665,7 +693,10 @@ void net_connect_ssl(am_net_t *n) {
             return;
         }
 
-        SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_OPTIONS, SSL_OP_NO_SSLv2, NULL);
+        /* OpenSSL 1.1 removed SSLv2. Its legacy option bit has other uses. */
+        if (!openssl_11) {
+            disable_protocol(n->ssl.ssl_context, SSL_OP_NO_SSLv2);
+        }
         SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_MODE,
                 SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, NULL);
         SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_SET_SESS_CACHE_MODE, SSL_SESS_CACHE_OFF, NULL);
@@ -680,19 +711,23 @@ void net_connect_ssl(am_net_t *n) {
             if (c != NULL) {
                 for ((v = strtok_r(c, AM_SPACE_CHAR, &t)); v; (v = strtok_r(NULL, AM_SPACE_CHAR, &t))) {
                     if (strcasecmp(v, "-SSLv3") == 0) {
-                        SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_OPTIONS, SSL_OP_NO_SSLv3, NULL);
+                        disable_protocol(n->ssl.ssl_context, SSL_OP_NO_SSLv3);
                         continue;
                     }
                     if (strcasecmp(v, "-TLSv1") == 0) {
-                        SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_OPTIONS, SSL_OP_NO_TLSv1, NULL);
+                        disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1);
                         continue;
                     }
                     if (strcasecmp(v, "-TLSv1.1") == 0) {
-                        SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_OPTIONS, SSL_OP_NO_TLSv1_1, NULL);
+                        disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_1);
                         continue;
                     }
                     if (strcasecmp(v, "-TLSv1.2") == 0) {
-                        SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_OPTIONS, SSL_OP_NO_TLSv1_2, NULL);
+                        disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_2);
+                        continue;
+                    }
+                    if (openssl_11 && strcasecmp(v, "-TLSv1.3") == 0) {
+                        disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_3);
                     }
                 }
                 free(c);
@@ -700,6 +735,11 @@ void net_connect_ssl(am_net_t *n) {
         }
 
         if (n->options != NULL && ISVALID(n->options->ciphers)) {
+            /* The configured cipher list applies through TLS 1.2. TLS 1.3
+             * has separate cipher suites and would bypass that list. */
+            if (openssl_11) {
+                disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_3);
+            }
             if (!SSL_CTX_set_cipher_list(n->ssl.ssl_context, n->options->ciphers)) {
                 AM_LOG_WARNING(n->instance_id,
                         "%s failed to set cipher list \"%s\"",
@@ -765,14 +805,10 @@ void net_connect_ssl(am_net_t *n) {
                 BIO_ctrl(n->ssl.write_bio, BIO_C_SET_BUF_MEM_EOF_RETURN, -1, NULL);
                 SSL_set_bio(n->ssl.ssl_handle, n->ssl.read_bio, n->ssl.write_bio);
                 SSL_set_connect_state(n->ssl.ssl_handle);
-                /* do the handshake */
-                status = SSL_do_handshake(n->ssl.ssl_handle);
-                write_bio_to_socket(n);
-                if (status != 1) {
-                    err = SSL_get_error(n->ssl.ssl_handle, status);
-                    if (!ssl_is_fatal_error(n, err)) {
-                        write_bio_to_socket(n);
-                    }
+                status = handshake_status(n, SSL_do_handshake(n->ssl.ssl_handle));
+                if (status == AM_EPROTO) {
+                    n->ssl.error = status;
+                    return;
                 }
                 n->ssl.on = AM_TRUE;
             }
@@ -840,27 +876,23 @@ void net_write_ssl(am_net_t *n) {
 }
 
 int net_read_ssl(am_net_t *n, const char *buf, int sz) {
-    int ret, err, status = AM_SUCCESS;
+    int status, handshake_finished;
     if (sz == 0) {
         read_data_after_handshake(n);
         return AM_EOF;
     }
 
     BIO_write(n->ssl.read_bio, buf, sz);
-    if (SSL_state(n->ssl.ssl_handle) != SSL_ST_OK) {
-        ret = SSL_connect(n->ssl.ssl_handle);
-        write_bio_to_socket(n);
-        if (ret != 1) {
-            err = SSL_get_error(n->ssl.ssl_handle, ret);
-            if (!ssl_is_fatal_error(n, err)) {
-                write_bio_to_socket(n);
-            }
-        } else {
-            net_write_ssl(n);
-        }
-    } else {
-        status = read_data_after_handshake(n);
+    handshake_finished = openssl_11 ? SSL_is_init_finished(n->ssl.ssl_handle)
+                                    : SSL_state(n->ssl.ssl_handle) == SSL_ST_OK;
+    if (handshake_finished) {
+        return read_data_after_handshake(n);
     }
-
+    status = handshake_status(n, SSL_connect(n->ssl.ssl_handle));
+    if (status == AM_SUCCESS) {
+        net_write_ssl(n);
+    } else if (status == AM_EPROTO) {
+        n->ssl.error = status;
+    }
     return status;
 }

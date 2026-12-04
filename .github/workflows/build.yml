@@ -63,6 +63,9 @@ jobs:
         run: |
           docker build --platform "$PLATFORM" -t agent-builder -f ci/Dockerfile.apache ci
           docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" agent-builder ci/build-apache.sh "$TARGET" "$ARCH"
+      - name: Test the packaged Apache module with OpenSSL 1.0.2u, 1.1.0l and 1.1.1
+        if: runner.os == 'Linux' && matrix.platform.arch == 'x64' && matrix.target == 'apache24'
+        run: ci/linux/test-package-https.sh build/Apache_v24_Linux_64bit_*.zip
       - name: Build ZIP, run unit tests and load the Apache module on macOS
         if: runner.os == 'macOS'
         env:
