@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze (${{ matrix.language }}, ${{ matrix.runner }})
+    name: Analyze (${{ matrix.language }}, ${{ matrix.runner }}${{ matrix.arch && format(', {0}', matrix.arch) || '' }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     permissions:
@@ -53,10 +53,15 @@ jobs:
                 - source
               paths-ignore:
                 - source/iis
-          # MSVC compiles source/iis/agent.c as C++ with the Windows SDK.
+          # Keep Win32 and x64 type sizes in separate CodeQL databases.
           - language: c-cpp
             runner: windows-latest
             build-mode: manual
+            arch: x86
+          - language: c-cpp
+            runner: windows-latest
+            build-mode: manual
+            arch: x64
           - language: actions
             runner: ubuntu-latest
             build-mode: none
@@ -82,9 +87,9 @@ jobs:
 
       - name: Build the IIS agent with MSVC
         if: matrix.build-mode == 'manual'
-        run: python ci/windows/build.py --target iis --arch x64
+        run: python ci/windows/build.py --target iis --arch ${{ matrix.arch }} --iis-analysis
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
-          category: "/language:${{ matrix.language }}/os:${{ runner.os }}"
+          category: "/language:${{ matrix.language }}/os:${{ runner.os }}${{ matrix.arch && format('/arch:{0}', matrix.arch) || '' }}"

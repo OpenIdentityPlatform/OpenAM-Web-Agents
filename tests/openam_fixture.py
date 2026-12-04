@@ -18,7 +18,6 @@
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
-import secrets
 import subprocess
 import sys
 import threading
@@ -90,7 +89,7 @@ class OpenAMHandler(BaseHTTPRequestHandler):
 def main(command):
     if not command:
         sys.exit("usage: python3 openam_fixture.py TEST_BINARY [ARG ...]")
-    password = secrets.token_hex(16)
+    password = os.urandom(16).hex()
     with HTTPServer(("127.0.0.1", 0), OpenAMHandler) as server:
         server.exchange = login_exchange(password)
         server.step = 0

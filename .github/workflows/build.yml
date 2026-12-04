@@ -36,7 +36,31 @@ concurrency:
   cancel-in-progress: ${{ !inputs.ref }}
 
 jobs:
+  prepare-apache-sources:
+    runs-on: ubuntu-latest
+    steps:
+      # Use the workflow event's revision for the downloader and manifest.
+      # The release commit supplied in inputs.ref is for the package jobs.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/apache-sources
+          key: apache-sources-${{ hashFiles('ci/apache-sources.txt') }}
+      - name: Fetch and verify the pinned Apache sources
+        run: python3 ci/apache_sources.py "$RUNNER_TEMP/apache-sources"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apache-sources
+          path: ${{ runner.temp }}/apache-sources/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
+
   apache:
+    needs: prepare-apache-sources
     name: ${{ matrix.target }} / ${{ matrix.platform.runner }} / ${{ matrix.platform.arch }}
     strategy:
       fail-fast: false
@@ -54,6 +78,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: apache-sources
+          path: apache-sources
       - name: Build Apache ZIP, run unit tests and verify glibc compatibility
         if: runner.os == 'Linux'
         env:
@@ -62,12 +90,16 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           docker build --platform "$PLATFORM" -t agent-builder -f ci/Dockerfile.apache ci
-          docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" agent-builder ci/build-apache.sh "$TARGET" "$ARCH"
+          docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" -e WEB_AGENT_PREPARED_SOURCES=/src/apache-sources agent-builder ci/build-apache.sh "$TARGET" "$ARCH"
+      - name: Test the packaged Apache module with OpenSSL 1.0.2u, 1.1.0l and 1.1.1
+        if: runner.os == 'Linux' && matrix.platform.arch == 'x64' && matrix.target == 'apache24'
+        run: ci/linux/test-package-https.sh build/Apache_v24_Linux_64bit_*.zip
       - name: Build ZIP, run unit tests and load the Apache module on macOS
         if: runner.os == 'macOS'
         env:
           # Keep the packaged binaries compatible with macOS 15.
           MACOSX_DEPLOYMENT_TARGET: '15.0'
+          WEB_AGENT_PREPARED_SOURCES: ${{ github.workspace }}/apache-sources
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.platform.arch }}
         run: |
@@ -107,21 +139,30 @@ jobs:
           retention-days: 5
 
   windows:
-    name: ${{ matrix.target }} (Windows ${{ matrix.target == 'iis' && 'x86+x64' || matrix.arch }})
+    needs: prepare-apache-sources
+    name: ${{ matrix.target }} (Windows ${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         target: [apache22, apache24]
         arch: [x86, x64, arm64]
-        include:
-          - {target: iis, arch: x64}
     uses: ./.github/workflows/windows.yml
     with:
       ref: ${{ inputs.ref }}
       target: ${{ matrix.target }}
       arch: ${{ matrix.arch }}
+      sources-artifact: apache-sources
+
+  iis:
+    name: iis (Windows x86+x64)
+    uses: ./.github/workflows/windows.yml
+    with:
+      ref: ${{ inputs.ref }}
+      target: iis
+      arch: x64
 
   solaris:
+    needs: prepare-apache-sources
     name: ${{ matrix.target }} (Solaris 11.4 ${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -133,3 +174,4 @@ jobs:
       ref: ${{ inputs.ref }}
       target: ${{ matrix.target }}
       arch: ${{ matrix.arch }}
+      sources-artifact: apache-sources

@@ -21,6 +21,8 @@ on:
     inputs:
       ref:
         type: string
+      sources-artifact:
+        type: string
       target:
         type: string
         required: true
@@ -40,15 +42,21 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: inputs.sources-artifact != ''
+        with:
+          name: ${{ inputs.sources-artifact }}
+          path: apache-sources
       - name: Build ZIP, run unit tests and load the Apache module on Solaris 11.4
         # v1.4.2 pins the GCC 14 image to solaris-builder v2.0.8 (CBE 11.4.90).
         uses: vmactions/solaris-vm@1c166978f5a2c1f87f1c9d4d8dd85ae3d1eff6f7
         env:
+          SOURCES_ARTIFACT: ${{ inputs.sources-artifact }}
           TARGET: ${{ inputs.target }}
           ARCH: ${{ inputs.arch }}
         with:
           release: '11.4-gcc-14'
-          envs: TARGET ARCH
+          envs: TARGET ARCH SOURCES_ARTIFACT
           prepare: |
             set -eu
             pkg install --no-backup-be --accept developer/build/gnu-make \
@@ -68,6 +76,9 @@ jobs:
             uname -a
             pkg list entire developer/gcc-14
             "$CC" --version
+            if [ -n "${SOURCES_ARTIFACT:-}" ]; then
+              export WEB_AGENT_PREPARED_SOURCES="$PWD/apache-sources"
+            fi
             sh ci/build-apache.sh "$TARGET" "$ARCH"
             sha256sum build/*.zip > build/solaris.sha256
       - name: Check the ZIP copied from the guest
