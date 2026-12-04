@@ -41,7 +41,8 @@ struct am_audit_transfer {
 static int proc = 0;
 
 am_status_t extract_audit_entries(unsigned long instance_id,
-        am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch));
+        am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch),
+        int ratio, double (*elapsed_seconds)(am_timer_t *));
 
 static am_status_t write_entries_to_server(const char *openam, int count, struct am_audit_transfer *batch) {
     int msg_size, i;
@@ -68,14 +69,13 @@ static am_status_t write_entries_to_server(const char *openam, int count, struct
 static void drain_audit_entries(int expected) {
     while (proc < expected) {
         int before = proc;
-        assert_int_equal(extract_audit_entries(INSTANCE_ID, write_entries_to_server), AM_SUCCESS);
+        assert_int_equal(extract_audit_entries(INSTANCE_ID, write_entries_to_server, 50, am_timer_elapsed), AM_SUCCESS);
         assert_true(proc > before);
     }
     assert_int_equal(proc, expected);
 }
 
-void test_audit_shm(void **state) {
-    int i;
+static void init_audit(void) {
     am_config_t conf;
     char *am[] = {"http://localhost/am"};
     memset(&conf, 0, sizeof (am_config_t));
@@ -84,9 +84,14 @@ void test_audit_shm(void **state) {
     conf.naming_url_sz = 1;
     conf.naming_url = am;
 
-    proc = 0;
     assert_int_equal(am_audit_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
     assert_int_equal(am_audit_register_instance(&conf), AM_SUCCESS);
+    proc = 0;
+}
+
+void test_audit_shm(void **state) {
+    int i;
+    init_audit();
 
     printf("adding %d entries\n", NUM_ENTRIES);
 
@@ -110,5 +115,37 @@ void test_audit_shm(void **state) {
 
     assert_int_equal(proc, NUM_ENTRIES);
 
+    am_audit_shutdown();
+}
+
+static am_status_t check_delivered_entries(const char *openam, int count, struct am_audit_transfer *batch) {
+    int i;
+    for (i = 0; i < count; i++) {
+        const char *server_id = batch[i].server_id;
+        check_expected_ptr(server_id);
+    }
+    proc += count;
+    return AM_SUCCESS;
+}
+
+static double two_seconds_elapsed(am_timer_t *timer) {
+    return 2.0;
+}
+
+void test_audit_throttle_delivers_partial_batch(void **state) {
+    const char *ids[] = {"a", "b", "c", "d", "e"};
+    size_t i;
+    init_audit();
+    for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        assert_int_equal(am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", ids[i],
+                "remote-file.log", "USER_TOKEN", "audit message"), AM_SUCCESS);
+        expect_string(check_delivered_entries, server_id, ids[i]);
+    }
+
+    /* At one entry per second, the third entry in two seconds exceeds the limit. */
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_delivered_entries, 1, two_seconds_elapsed), AM_SUCCESS);
+    assert_int_equal(proc, 3);
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_delivered_entries, 1, two_seconds_elapsed), AM_SUCCESS);
+    assert_int_equal(proc, 5);
     am_audit_shutdown();
 }

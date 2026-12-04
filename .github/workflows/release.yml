@@ -62,6 +62,13 @@ jobs:
     with:
       ref: ${{ needs.prepare.outputs.sha }}
 
+  # Use "Re-run failed jobs" on this run while the original ZIPs are available
+  # (five days from upload). Rebuilding can change ZIP timestamps and SHA-256 digests.
+  # If the artifacts expired after GitHub published the release, check the tag against
+  # the commit used by the build jobs. Run `gh release view <tag> --json isDraft,assets`
+  # and verify that the release is public and contains exactly the 23 ZIPs listed by
+  # expected_assets() in ci/release.py, all in the uploaded state. Download them with
+  # `gh release download <tag> --pattern '*.zip'` and compare each SHA-256 to its digest.
   publish:
     needs: [prepare, build]
     runs-on: ubuntu-latest
@@ -84,6 +91,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/release.py publish
 
+  # If the release is verified but this job was skipped or master advanced, check
+  # VERSION in the current master Makefile. If it still equals the release version,
+  # update it manually to the developmentVersion from the original run.
   develop:
     needs: [prepare, publish]
     runs-on: ubuntu-latest
