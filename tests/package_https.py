@@ -239,7 +239,8 @@ def main():
             server.password = os.urandom(16).hex()
             # Apache logs in and subscribes to notifications. Logout belongs to the unit fixture.
             server.exchange = login_exchange(server.password)[:-1]
-            thread = threading.Thread(target=server.serve_forever)
+            # SIGTERM can interrupt start() before the shutdown finally block.
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 check(args, server, "trusted", expected_protocol="TLSv1.3" if args.expect_tls13 else None)
