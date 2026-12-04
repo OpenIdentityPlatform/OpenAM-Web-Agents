@@ -86,6 +86,11 @@ if [ "$platform" = Darwin ]; then
         set -- "$@" --openssl-lib-dir "$OPENSSL_LIB_DIR"
     fi
     python3 tests/package_https.py "$@"
+
+    if [ "${WEB_AGENT_TEST_OPENSSL4_FALLBACK:-}" = true ]; then
+        python3 tests/package_https.py "$dir" 4 --httpd "$httpd" --expect-tls13 \
+            --hide-openssl3 "$(brew --prefix)/opt/openssl@3"
+    fi
 fi
 
 if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then

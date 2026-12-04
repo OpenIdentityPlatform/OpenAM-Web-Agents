@@ -17,7 +17,7 @@
 """Test the extracted Apache module against a loopback HTTPS OpenAM fixture."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 from http.client import HTTPConnection
 from http.server import HTTPServer
 import os
@@ -135,6 +135,9 @@ AmAgentConf "{root}/agent.conf"
 """.format(root=root, port=port, package=args.package, modules=args.modules, agent_id=os.getpid()))
     env = dict(os.environ, AM_MAX_SESSION_CACHE_SIZE=str(64 << 20),
                AM_MAX_SHARED_POOL_SIZE=str(128 << 20))
+    if args.hide_openssl3:
+        env.pop("DYLD_LIBRARY_PATH", None)
+        env.pop("DYLD_FALLBACK_LIBRARY_PATH", None)
     with (root / "apache.log").open("ab") as stream:
         apache = subprocess.Popen([str(args.httpd), "-X", "-f", str(root / "httpd.conf")],
                                   stderr=stream, env=env)
@@ -176,9 +179,15 @@ def main():
     parser.add_argument("--modules-dir", type=Path, default=Path("/usr/lib/apache2/modules"),
                         help="Directory containing the distribution's Apache modules")
     parser.add_argument("--openssl-lib-dir", type=Path, help="Directory containing the expected runtime libraries")
+    parser.add_argument("--hide-openssl3", type=Path,
+                        help="Temporarily hide the Homebrew OpenSSL 3 opt symlink from Apache")
     args = parser.parse_args()
     args.package = args.package.resolve()
     args.httpd = args.httpd.resolve()
+    if args.hide_openssl3:
+        args.hide_openssl3 = args.hide_openssl3.absolute()
+        if sys.platform != "darwin" or args.abi != "4" or not args.hide_openssl3.is_symlink():
+            parser.error("--hide-openssl3 requires macOS, ABI 4 and a Homebrew opt symlink")
     args.modules = ""
     if sys.platform == "darwin":
         lib_dir = args.openssl_lib_dir
@@ -194,10 +203,15 @@ def main():
         suffix = ".so." + args.abi
     # Some distributions map the full patch version behind the ABI symlink.
     args.expected_libraries = {(lib_dir / (name + suffix)).resolve() for name in ("libssl", "libcrypto")}
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory() as work, ExitStack() as cleanup:
         os.chdir(work)
         os.environ["RANDFILE"] = str(Path(work) / ".rnd")
         certificates()
+        # Python and the certificate generator can depend on OpenSSL 3.
+        if args.hide_openssl3:
+            backup = Path(work) / args.hide_openssl3.name
+            args.hide_openssl3.rename(backup)
+            cleanup.callback(backup.rename, args.hide_openssl3)
         server = OpenAMServer(("127.0.0.1", 0), OpenAMHandler)
         try:
             protocol = ssl.PROTOCOL_TLS_SERVER if hasattr(ssl, "PROTOCOL_TLS_SERVER") else ssl.PROTOCOL_SSLv23
