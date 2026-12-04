@@ -29,7 +29,9 @@ The table lists the current build targets. To download a published ZIP, find you
 
 **glibc 2.17 is the minimum supported version** for Linux packages on x86, x86-64, and ARM64.
 
-For outbound HTTPS on Linux, the agent loads the installed OpenSSL libraries at runtime. On Debian 9, the `libssl1.1` runtime package provides both required libraries. With OpenSSL 1.1.1, the agent can negotiate TLS 1.3 by default. An explicit `com.forgerock.agents.config.ciphers` list restricts negotiation to TLS 1.2 and earlier, where OpenSSL can apply that list.
+For outbound HTTPS, the agent loads the installed OpenSSL libraries at runtime. Linux packages use the distribution's `libssl.so.3` and `libcrypto.so.3` for OpenSSL 3.x. On Debian 9, `libssl1.1` provides both OpenSSL 1.1 libraries. On macOS, install Homebrew `openssl@3` for the architecture of Apache.
+
+With OpenSSL 1.1.1 and 3.x, the agent can negotiate TLS 1.3 by default. An explicit `com.forgerock.agents.config.ciphers` list restricts negotiation to TLS 1.2 and earlier, where OpenSSL can apply that list.
 
 ## How to build
 
@@ -46,7 +48,7 @@ sudo apt-get update
 sudo apt-get install build-essential ca-certificates curl file git libexpat1-dev libpcre2-dev perl python3 unzip
 ```
 
-On macOS, install the Xcode Command Line Tools and Python 3, then run `brew install pcre2 openssl@3`.
+On macOS, install the Xcode Command Line Tools and a Python 3 runtime with TLS 1.3 support for the HTTPS test, then run `brew install pcre2 openssl@3`.
 
 To build the Apache 2.4 agent for x86-64, run the command below. Use `apache22` for Apache 2.2. For the architecture argument, use `arm64` on an ARM64 host or `x86` in a 32-bit Linux environment.
 

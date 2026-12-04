@@ -43,12 +43,15 @@ static pthread_mutex_t *ssl_mutexes = NULL;
 #endif
 static void *crypto_lib = NULL;
 static void *ssl_lib = NULL;
-static am_bool_t openssl_11;
+static enum {
+    OPENSSL_LEGACY, OPENSSL_1_1, OPENSSL_3
+} openssl_abi;
 
 struct ssl_func {
     const char *name;
     void (*ptr)(void);
     am_bool_t legacy_only;
+    const char *openssl_3_name;
 };
 
 static struct ssl_func ssl_sw[] = {
@@ -76,7 +79,7 @@ static struct ssl_func ssl_sw[] = {
     {"SSL_shutdown", NULL},
     {"SSL_CTX_free", NULL},
     {"SSL_free", NULL},
-    {"SSL_get_peer_certificate", NULL},
+    {"SSL_get_peer_certificate", NULL, AM_FALSE, "SSL_get1_peer_certificate"},
     {"SSL_alert_type_string", NULL},
     {"SSL_alert_desc_string", NULL},
     {"SSL_alert_desc_string_long", NULL},
@@ -97,7 +100,7 @@ static struct ssl_func ssl_sw[] = {
     {NULL, NULL}
 };
 
-static struct ssl_func ssl_11_sw[] = {
+static struct ssl_func ssl_modern_sw[] = {
     {"OPENSSL_init_ssl", NULL},
     {"TLS_client_method", NULL},
     {"SSL_is_init_finished", NULL},
@@ -212,10 +215,12 @@ typedef struct bio_method_st BIO_METHOD;
 #define BIO_ctrl (* (long (*)(BIO *, int, long, void *)) ssl_sw[39].ptr)
 #endif
 
-#define OPENSSL_init_ssl (* (int (*)(uint64_t, const void *)) ssl_11_sw[0].ptr)
-#define TLS_client_method (* (SSL_METHOD * (*)(void)) ssl_11_sw[1].ptr)
-#define SSL_is_init_finished (* (int (*)(SSL *)) ssl_11_sw[2].ptr)
-#define SSL_CTX_set_options (* (unsigned long (*)(SSL_CTX *, unsigned long)) ssl_11_sw[3].ptr)
+#define OPENSSL_init_ssl (* (int (*)(uint64_t, const void *)) ssl_modern_sw[0].ptr)
+#define TLS_client_method (* (SSL_METHOD * (*)(void)) ssl_modern_sw[1].ptr)
+#define SSL_is_init_finished (* (int (*)(SSL *)) ssl_modern_sw[2].ptr)
+/* OpenSSL 3 widened the options argument and result to uint64_t. */
+#define SSL_CTX_set_options_11 (* (unsigned long (*)(SSL_CTX *, unsigned long)) ssl_modern_sw[3].ptr)
+#define SSL_CTX_set_options_3 (* (uint64_t (*)(SSL_CTX *, uint64_t)) ssl_modern_sw[3].ptr)
 
 #define CRYPTO_num_locks (* (int (*)(void)) crypto_sw[0].ptr)
 #define CRYPTO_set_locking_callback (* (void (*)(void (*)(int, int, const char *, int))) crypto_sw[1].ptr)
@@ -252,8 +257,7 @@ static void close_library(void *lib) {
 #endif
 }
 
-/* Each candidate names both halves of a single ABI. Keep the existing
- * platform search order, including the unversioned fallback. */
+/* Try a matching runtime pair before falling back to unversioned names. */
 #define LIBRARY_PAIR(suffix) {AM_SSL_LIB suffix, AM_CRYPTO_LIB suffix}
 static const struct {
     const char *ssl;
@@ -262,6 +266,10 @@ static const struct {
 #ifdef _WIN32
     LIBRARY_PAIR(".dll")
 #elif defined(__APPLE__)
+    {AM_OPENSSL3_LIB_DIR "/libssl.3.dylib", AM_OPENSSL3_LIB_DIR "/libcrypto.3.dylib"},
+    LIBRARY_PAIR(".3.dylib"),
+    LIBRARY_PAIR(".1.1.dylib"),
+    LIBRARY_PAIR(".1.0.0.dylib"),
     LIBRARY_PAIR(".dylib")
 #else
 #ifdef AIX
@@ -271,6 +279,9 @@ static const struct {
     { "libssl.a(libssl.so.1.0.0)", "libcrypto.a(libcrypto.so.1.0.0)" },
 #endif
 #else
+#ifdef __linux__
+    LIBRARY_PAIR(".so.3"),
+#endif
     LIBRARY_PAIR(".so.10"),
 #endif
     LIBRARY_PAIR(".so.1.1"),
@@ -310,13 +321,15 @@ static am_bool_t load_symbols(void *lib, struct ssl_func *sw) {
         void (*fp)(void);
     } symbol;
     for (fp = sw; fp->name != NULL; fp++) {
-        if (openssl_11 && fp->legacy_only) {
+        const char *name = openssl_abi == OPENSSL_3 && fp->openssl_3_name != NULL
+                ? fp->openssl_3_name : fp->name;
+        if (openssl_abi != OPENSSL_LEGACY && fp->legacy_only) {
             fp->ptr = NULL;
             continue;
         }
-        symbol.p = get_function(lib, fp->name);
+        symbol.p = get_function(lib, name);
         if (symbol.fp == NULL) {
-            fprintf(stderr, "init_ssl(): failed to load %s\n", fp->name);
+            fprintf(stderr, "init_ssl(): failed to load %s\n", name);
             return AM_FALSE;
         }
         fp->ptr = symbol.fp;
@@ -327,7 +340,7 @@ static am_bool_t load_symbols(void *lib, struct ssl_func *sw) {
 static am_bool_t load_ssl_symbols(void *ssl, void *crypto) {
     unsigned long (*version_num)(void);
     unsigned long version;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     /* The unversioned libcrypto symlink must identify libssl's dependency. */
     if (get_function(ssl, "ERR_get_error") != get_function(crypto, "ERR_get_error")) {
         return AM_FALSE;
@@ -335,11 +348,19 @@ static am_bool_t load_ssl_symbols(void *ssl, void *crypto) {
 #endif
     version_num = (unsigned long (*)(void)) get_function(crypto, "OpenSSL_version_num");
     version = version_num != NULL ? version_num() : 0;
-    openssl_11 = version >= 0x10100000L && version < 0x10200000L;
+    if (version >= 0x30000000L && version < 0x40000000L) {
+        openssl_abi = OPENSSL_3;
+    } else if (version >= 0x10100000L && version < 0x10200000L) {
+        openssl_abi = OPENSSL_1_1;
+    } else if (version < 0x30000000L) {
+        openssl_abi = OPENSSL_LEGACY;
+    } else {
+        return AM_FALSE;
+    }
     if (!load_symbols(ssl, ssl_sw) || !load_symbols(crypto, crypto_sw)) {
         return AM_FALSE;
     }
-    return !openssl_11 || (load_symbols(ssl, ssl_11_sw) && OPENSSL_init_ssl(0, NULL));
+    return openssl_abi == OPENSSL_LEGACY || (load_symbols(ssl, ssl_modern_sw) && OPENSSL_init_ssl(0, NULL));
 }
 
 static am_bool_t load_ssl_libraries(void) {
@@ -494,8 +515,8 @@ init_ssl(
     }
 #endif
 
-    if (load_ssl_libraries() && !openssl_11) {
-        /* OpenSSL 1.1 manages its own locks and allocators. */
+    if (load_ssl_libraries() && openssl_abi == OPENSSL_LEGACY) {
+        /* Modern OpenSSL manages its own locks and allocators. */
         CRYPTO_set_mem_functions(malloc, realloc, free);
         SSL_load_error_strings();
         SSL_library_init();
@@ -543,7 +564,7 @@ void am_net_init_ssl_reset() {
 
 void net_shutdown_ssl() {
     int i;
-    if (ssl_lib != NULL && !openssl_11) {
+    if (ssl_lib != NULL && openssl_abi == OPENSSL_LEGACY) {
         CRYPTO_set_locking_callback(NULL);
         CRYPTO_set_id_callback(NULL);
         if (ssl_mutexes != NULL) {
@@ -664,8 +685,10 @@ static int handshake_status(am_net_t *n, int result) {
 }
 
 static void disable_protocol(SSL_CTX *ctx, unsigned long option) {
-    if (openssl_11) {
-        SSL_CTX_set_options(ctx, option);
+    if (openssl_abi == OPENSSL_3) {
+        SSL_CTX_set_options_3(ctx, option);
+    } else if (openssl_abi == OPENSSL_1_1) {
+        SSL_CTX_set_options_11(ctx, option);
     } else {
         SSL_CTX_ctrl(ctx, SSL_CTRL_OPTIONS, option, NULL);
     }
@@ -685,7 +708,7 @@ void net_connect_ssl(am_net_t *n) {
             return;
         }
 
-        n->ssl.ssl_context = SSL_CTX_new(openssl_11 ? TLS_client_method() : SSLv23_client_method());
+        n->ssl.ssl_context = SSL_CTX_new(openssl_abi != OPENSSL_LEGACY ? TLS_client_method() : SSLv23_client_method());
         if (n->ssl.ssl_context == NULL) {
             AM_LOG_ERROR(n->instance_id, "%s failed to create a new SSL context, error: %s",
                     thisfunc, read_ssl_error());
@@ -693,8 +716,8 @@ void net_connect_ssl(am_net_t *n) {
             return;
         }
 
-        /* OpenSSL 1.1 removed SSLv2. Its legacy option bit has other uses. */
-        if (!openssl_11) {
+        /* Modern OpenSSL removed SSLv2. Its legacy option bit has other uses. */
+        if (openssl_abi == OPENSSL_LEGACY) {
             disable_protocol(n->ssl.ssl_context, SSL_OP_NO_SSLv2);
         }
         SSL_CTX_ctrl(n->ssl.ssl_context, SSL_CTRL_MODE,
@@ -726,7 +749,7 @@ void net_connect_ssl(am_net_t *n) {
                         disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_2);
                         continue;
                     }
-                    if (openssl_11 && strcasecmp(v, "-TLSv1.3") == 0) {
+                    if (openssl_abi != OPENSSL_LEGACY && strcasecmp(v, "-TLSv1.3") == 0) {
                         disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_3);
                     }
                 }
@@ -737,7 +760,7 @@ void net_connect_ssl(am_net_t *n) {
         if (n->options != NULL && ISVALID(n->options->ciphers)) {
             /* The configured cipher list applies through TLS 1.2. TLS 1.3
              * has separate cipher suites and would bypass that list. */
-            if (openssl_11) {
+            if (openssl_abi != OPENSSL_LEGACY) {
                 disable_protocol(n->ssl.ssl_context, SSL_OP_NO_TLSv1_3);
             }
             if (!SSL_CTX_set_cipher_list(n->ssl.ssl_context, n->options->ciphers)) {
@@ -883,8 +906,8 @@ int net_read_ssl(am_net_t *n, const char *buf, int sz) {
     }
 
     BIO_write(n->ssl.read_bio, buf, sz);
-    handshake_finished = openssl_11 ? SSL_is_init_finished(n->ssl.ssl_handle)
-                                    : SSL_state(n->ssl.ssl_handle) == SSL_ST_OK;
+    handshake_finished = openssl_abi != OPENSSL_LEGACY
+            ? SSL_is_init_finished(n->ssl.ssl_handle) : SSL_state(n->ssl.ssl_handle) == SSL_ST_OK;
     if (handshake_finished) {
         return read_data_after_handshake(n);
     }

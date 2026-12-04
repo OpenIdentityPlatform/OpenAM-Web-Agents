@@ -80,6 +80,14 @@ EOF
 "$httpd" -f "$scratch/httpd.conf" -M > "$scratch/modules"
 grep -E 'amagent_module[[:space:]]+\(shared\)' "$scratch/modules"
 
+if [ "$platform" = Darwin ]; then
+    set -- "$dir" 3 --httpd "$httpd" --expect-tls13
+    if [ -n "${OPENSSL_LIB_DIR:-}" ]; then
+        set -- "$@" --openssl-lib-dir "$OPENSSL_LIB_DIR"
+    fi
+    python3 tests/package_https.py "$@"
+fi
+
 if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
     python3 ci/linux/check-package.py "$arch" "$dir" "$httpd" \
         --version "$version" --apache-config "$scratch/httpd.conf"

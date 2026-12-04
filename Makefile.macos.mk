@@ -36,9 +36,9 @@ endif
 
 LDFLAGS += -arch $(OS_MARCH) -lpthread -ldl
 
-# macOS aborts programs that load its unversioned system libcrypto.
+# Embed the stable Homebrew opt path so installed modules can find the runtime.
 OPENSSL_LIB_DIR ?= $(shell brew --prefix openssl@3)/lib
-UNIT_TEST_ENV = env DYLD_LIBRARY_PATH="$(OPENSSL_LIB_DIR)"
+CFLAGS += -DAM_OPENSSL3_LIB_DIR='"$(OPENSSL_LIB_DIR)"'
 
 ifeq ($(OS_MARCH),arm64)
  OS_ARCH_EXT := _arm64

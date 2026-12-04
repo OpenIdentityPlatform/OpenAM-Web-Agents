@@ -121,6 +121,10 @@ unpack "$target"
 set -- --with-apr="$prefix/bin/apr-1-config" \
     --with-apr-util="$prefix/bin/apu-1-config" --with-mpm=prefork --enable-so \
     --disable-ssl --disable-http2 --enable-modules=none --enable-mods-shared=none
+# The macOS package test serves requests with this httpd.
+if [ "$(uname -s)" = Darwin ] && [ "$target" = apache24 ]; then
+    set -- "$@" --enable-unixd=static --enable-authz-core=static
+fi
 if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
     set -- "$@" --with-pcre="$deps/bin/pcre-config"
 fi
