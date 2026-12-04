@@ -38,16 +38,11 @@ PLATFORMS = {"x86": "Win32", "x64": "x64", "arm64": "ARM64"}
 
 
 def unpack(name, work):
-    pins = (ROOT / "ci/apache-sources.txt").read_text().splitlines()
-    path, expected = next(row.split()[1:] for row in pins if row.split()[:1] == [name])
-    archive = work / (path.rsplit("/", 1)[1] + ".tar.gz")
-    subprocess.run(["curl.exe", "--fail", "--location", "--retry", "3", "--silent", "--show-error",
-                    "--output", archive, f"https://archive.apache.org/dist/{path}.tar.gz"], check=True)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-        raise ValueError(f"Invalid SHA-256 for {archive.name}")
+    archive = Path(subprocess.check_output(
+        [sys.executable, ROOT / "ci/apache_sources.py", work, name], text=True).strip())
     with tarfile.open(archive) as source:
         source.extractall(work, filter="data")
-    return work / path.rsplit("/", 1)[1]
+    return work / archive.name.removesuffix(".tar.gz")
 
 
 def cmake(source, build, arch, prefix, *options, config="Release", target="install"):

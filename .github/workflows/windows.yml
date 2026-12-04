@@ -20,6 +20,8 @@ on:
     inputs:
       ref:
         type: string
+      sources-artifact:
+        type: string
       target:
         required: true
         type: string
@@ -41,10 +43,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+      - uses: actions/download-artifact@v8
+        if: inputs.sources-artifact != ''
+        with:
+          name: ${{ inputs.sources-artifact }}
+          path: apache-sources
       - name: Build ZIP, run unit tests and load the Windows module
         id: package
         shell: pwsh
         env:
+          WEB_AGENT_PREPARED_SOURCES: ${{ inputs.sources-artifact && format('{0}/apache-sources', github.workspace) || '' }}
           AGENT_TARGET: ${{ inputs.target }}
           AGENT_ARCH: ${{ inputs.arch }}
           AGENT_VERSION: ${{ inputs.version }}

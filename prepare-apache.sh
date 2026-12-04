@@ -53,7 +53,6 @@ prefix=$2
 bits=$3
 case "$prefix" in /*) ;; *) echo "Absolute prefix required" >&2; exit 2 ;; esac
 case "$target" in apache22|apache24) ;; *) echo "Unsupported Apache target: $target" >&2; exit 2 ;; esac
-sources=$recipes/ci/apache-sources.txt
 case "$(uname -m):$bits" in
     x86_64:32|amd64:32|i?86:32|i86pc:32|sun4*:32) abi=-m32 ;;
     x86_64:64|amd64:64|i86pc:64|sun4*:64) abi=-m64 ;;
@@ -83,30 +82,11 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/webagent-httpd.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
-valid_archive() {
-    [ -f "$1" ] || return 1
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum "$1") || return 1
-    else
-        actual=$(shasum -a 256 "$1") || return 1
-    fi
-    [ "${actual%% *}" = "$expected" ]
-}
-
 unpack() {
-    record=$(awk -v key="$1" '$1 == key { print $2, $3 }' "$sources")
-    [ -n "$record" ] || { echo "Missing dependency: $1" >&2; exit 1; }
-    dist=${record% *}
-    expected=${record##* }
-    package=${dist##*/}
-    name=$package.tar.gz
-    if ! valid_archive "$cache/$name"; then
-        curl -fLsS --retry 3 "https://archive.apache.org/dist/$dist.tar.gz" -o "$work/$name"
-        valid_archive "$work/$name" || { echo "Invalid SHA-256 for $name" >&2; exit 1; }
-        cp "$work/$name" "$cache/$name.$$.tmp"
-        mv "$cache/$name.$$.tmp" "$cache/$name"
-    fi
-    tar -xzf "$cache/$name"
+    archive=$("${PYTHON:-python3}" "$recipes/ci/apache_sources.py" "$cache" "$1")
+    package=${archive##*/}
+    package=${package%.tar.gz}
+    tar -xzf "$archive"
 }
 
 build() (
