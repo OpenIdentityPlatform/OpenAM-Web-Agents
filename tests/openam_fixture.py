@@ -66,10 +66,10 @@ class OpenAMHandler(BaseHTTPRequestHandler):
                 self.rfile.read(1)
             except socket.timeout:
                 self.server.failed = True
-        elif outcome in ("complete", "close-delimited"):
+        elif outcome in ("complete", "close-delimited", "unavailable"):
             body = b"<Response/>"
-            self.send_response(200)
-            if outcome == "complete":
+            self.send_response(503 if outcome == "unavailable" else 200)
+            if outcome != "close-delimited":
                 self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()

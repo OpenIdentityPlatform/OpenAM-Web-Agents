@@ -59,7 +59,36 @@ jobs:
         run: |
           $argsList = @('--target', $env:AGENT_TARGET, '--arch', $env:AGENT_ARCH)
           if ($env:AGENT_VERSION) { $argsList += @('--version', $env:AGENT_VERSION) }
-          python ci/windows/build.py @argsList
+          $PSNativeCommandUseErrorActionPreference = $true
+          $testRoot = $null
+          try {
+            if ($env:AGENT_TARGET -eq 'iis') {
+              $tls = Join-Path $env:RUNNER_TEMP 'openam-schannel-test'
+              New-Item -ItemType Directory -Path $tls | Out-Null
+              openssl req -new -x509 -newkey rsa:2048 -nodes -days 1 -sha256 -subj '/CN=OpenAM Web Agent Test CA' `
+                -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign,cRLSign' `
+                -keyout "$tls/ca.key" -out "$tls/ca.pem"
+              openssl req -new -newkey rsa:2048 -nodes -sha256 -subj '/CN=127.0.0.1' `
+                -keyout "$tls/server.key" -out "$tls/server.csr"
+              @(
+                'basicConstraints=critical,CA:FALSE'
+                'keyUsage=critical,digitalSignature,keyEncipherment'
+                'extendedKeyUsage=serverAuth'
+                'subjectAltName=IP:127.0.0.1'
+              ) | Set-Content -Encoding ascii "$tls/server.ext"
+              openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" `
+                -CAcreateserial -days 1 -sha256 -extfile "$tls/server.ext" -out "$tls/server.pem"
+              openssl x509 -in "$tls/ca.pem" -outform DER -out "$tls/ca.cer"
+              $testRoot = Import-Certificate -FilePath "$tls/ca.cer" -CertStoreLocation 'Cert:\CurrentUser\Root'
+              $env:AM_SSL_SCHANNEL = 'on'
+              $env:AM_TEST_TLS_CERT = "$tls/server.pem"
+              $env:AM_TEST_TLS_KEY = "$tls/server.key"
+              Write-Host 'Running IIS unit tests over HTTPS with Schannel'
+            }
+            python ci/windows/build.py @argsList
+          } finally {
+            if ($testRoot) { Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($testRoot.Thumbprint)" }
+          }
       - name: Show Windows unit test crash details
         if: failure() && steps.package.outcome == 'failure'
         shell: pwsh

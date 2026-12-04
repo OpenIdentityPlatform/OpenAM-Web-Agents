@@ -151,7 +151,7 @@ void test_logout_removes_cached_session_after_response(void **state) {
     am_config_t config = { .token_cache_valid = 60 };
     am_request_t request = { .conf = &config };
     uint64_t timestamp;
-    int after_failure, after_success;
+    int after_eof, after_server_error, after_success;
 
     if (receive_url == NULL) skip();
     am_cache_destroy();
@@ -160,7 +160,13 @@ void test_logout_removes_cached_session_after_response(void **state) {
 
     am_net_init();
     run_logout_worker(receive_url, "eof", token);
-    after_failure = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
+    after_eof = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
+    delete_am_namevalue_list(&session);
+    delete_am_policy_result_list(&policy);
+    session = NULL;
+    policy = NULL;
+    run_logout_worker(receive_url, "unavailable", token);
+    after_server_error = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
     delete_am_namevalue_list(&session);
     delete_am_policy_result_list(&policy);
     session = NULL;
@@ -173,6 +179,7 @@ void test_logout_removes_cached_session_after_response(void **state) {
     am_net_init_ssl_reset();
     am_cache_destroy();
 
-    assert_int_equal(after_failure, AM_SUCCESS);
+    assert_int_equal(after_eof, AM_SUCCESS);
+    assert_int_equal(after_server_error, AM_SUCCESS);
     assert_int_equal(after_success, AM_NOT_FOUND);
 }
