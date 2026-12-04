@@ -105,6 +105,16 @@ def run_unit_tests(work, cpu, prefix, config):
                    cwd=build, stdin=subprocess.DEVNULL, check=True)
 
 
+def build_agent(target, cpu, version, work, config):
+    build = work / f"agent-{cpu}"
+    prefix = work / "sdk"
+    server = "IIS 7.5, 8.x" if target == "iis" else f"Apache 2.{target[-1]}"
+    version_header(build, version, f"{server} WINNT {cpu}")
+    cmake(SCRIPTS, build, cpu, prefix, f"-DAGENT_TARGET={target}", f"-DHTTPD_PREFIX={prefix.as_posix()}",
+          config=config, target="ALL_BUILD")
+    return build / config
+
+
 def build_package(target, arch, version, work, debug=False):
     prefix = work / "sdk"
     if target != "iis":
@@ -120,12 +130,7 @@ def build_package(target, arch, version, work, debug=False):
     config = "Debug" if debug else "RelWithDebInfo"
     architectures = ("x86", "x64") if target == "iis" else (arch,)
     for cpu in architectures:
-        build = work / f"agent-{cpu}"
-        server = "IIS 7.5, 8.x" if target == "iis" else f"Apache 2.{target[-1]}"
-        version_header(build, version, f"{server} WINNT {cpu}")
-        cmake(SCRIPTS, build, cpu, prefix, f"-DAGENT_TARGET={target}", f"-DHTTPD_PREFIX={prefix.as_posix()}",
-              config=config, target="ALL_BUILD")
-        output = build / config
+        output = build_agent(target, cpu, version, work, config)
         if target != "iis" or cpu == "x86":
             for ext in ("exe", "pdb"):
                 shutil.copy2(output / f"agentadmin.{ext}", agent / "bin")
@@ -155,17 +160,28 @@ def main():
     parser.add_argument("--target", choices=("apache22", "apache24", "iis"), required=True)
     parser.add_argument("--arch", choices=PLATFORMS, required=True)
     parser.add_argument("--version")
+    parser.add_argument("--iis-analysis", action="store_true",
+                        help="Build and test one IIS architecture for static analysis")
     parser.add_argument("--debug", action="store_true", help="Build agent binaries with the debug CRT and DEBUG defined")
     args = parser.parse_args()
-    if args.target == "iis" and args.arch != "x64":
+    if args.iis_analysis:
+        if args.target != "iis" or args.arch not in ("x86", "x64"):
+            parser.error("--iis-analysis requires --target iis and --arch x86 or x64")
+    elif args.target == "iis" and args.arch != "x64":
         parser.error("The combined x86/x64 IIS package requires --arch x64")
     version = args.version or re.search(r"(?m)^VERSION\s*[:?]?=\s*(\S+)", (ROOT / "Makefile").read_text())[1]
     if not re.fullmatch(r"\d+(?:\.\d+){0,3}(?:[-+][\w.-]+)?", version, re.ASCII):
         parser.error(f"Invalid version {version!r}")
-    output = ROOT / "build"
-    output.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory() as work:
-        archive = build_package(args.target, args.arch, version, Path(work), args.debug)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        if args.iis_analysis:
+            config = "Debug" if args.debug else "RelWithDebInfo"
+            build_agent("iis", args.arch, version, work, config)
+            run_unit_tests(work, args.arch, work / "sdk", config)
+            return
+        output = ROOT / "build"
+        output.mkdir(exist_ok=True)
+        archive = build_package(args.target, args.arch, version, work, args.debug)
         dest = output / archive.name
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         with tempfile.TemporaryDirectory(dir=output) as publish:
