@@ -62,6 +62,10 @@ def wait_until_listening(port, daemon):
             time.sleep(0.1)
 
 
+def replay_url(headers):
+    return urlsplit(parse_qs(urlsplit(headers["Location"]).query)["goto"][0])
+
+
 def check_preservation(port, storage):
     status, headers, _ = request(port, "POST", "/resource", BODY)
     if status != HTTPStatus.FOUND:
@@ -75,7 +79,7 @@ def check_preservation(port, storage):
     if mode != 0o600:
         failures.append(f"POST preservation file has mode {mode:04o}, expected 0600")
 
-    redirect = urlsplit(parse_qs(urlsplit(headers["Location"]).query)["goto"][0])
+    redirect = replay_url(headers)
     if redirect.query != path.name:
         failures.append("replay URL key differs from the preserved POST filename")
     status, _, body = request(port, "GET", f"{redirect.path}?{path.name}")
@@ -86,6 +90,17 @@ def check_preservation(port, storage):
         failures.append("successful readback left a POST preservation file")
         path.unlink()
     return failures
+
+
+def check_empty_post(port, storage):
+    status, headers, _ = request(port, "POST", "/resource", b"")
+    if status != HTTPStatus.FOUND:
+        raise AssertionError(f"expected a login redirect for an empty POST, got HTTP {status}")
+    redirect = replay_url(headers)
+    status, _, body = request(port, "GET", f"{redirect.path}?{redirect.query}")
+    if status != HTTPStatus.OK or body or list(storage.iterdir()):
+        raise AssertionError(f"empty POST replay returned HTTP {status} and {len(body)} bytes "
+                             "or left a preservation file")
 
 
 def check_write_errors(port, storage, manager_pid):
@@ -114,7 +129,7 @@ def check_write_errors(port, storage, manager_pid):
     return failures
 
 
-def check(daemon_path, package, fixture, password, root):
+def check(daemon_path, package, fixture, password, root, cdsso):
     with closing(socket.socket()) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -130,6 +145,8 @@ com.sun.identity.agents.config.username = fixture-agent
 com.sun.identity.agents.config.password = {password}
 com.sun.identity.agents.config.cookie.name = iPlanetDirectoryPro
 com.sun.identity.agents.config.login.url[0] = {openam}/UI/Login
+com.sun.identity.agents.config.cdsso.enable = {str(cdsso).lower()}
+com.sun.identity.agents.config.cdsso.cdcservlet.url[0] = {openam}/cdcservlet
 com.sun.identity.agents.config.local.logfile = {root}/debug.log
 com.sun.identity.agents.config.local.audit.logfile = {root}/audit.log
 com.sun.identity.agents.config.debug.level = error
@@ -156,11 +173,13 @@ org.forgerock.agents.config.keepalive.disable = true
             try:
                 wait_until_listening(port, daemon)
                 failures = check_preservation(port, storage)
+                if cdsso:
+                    check_empty_post(port, storage)
                 failures.extend(check_write_errors(port, storage, daemon.pid))
                 if fixture.failed or fixture.step != len(fixture.exchange):
                     failures.append(f"OpenAM fixture stopped after {fixture.step} requests")
                 if failures:
-                    raise AssertionError("\n".join(failures))
+                    raise AssertionError(f"CDSSO enabled: {cdsso}\n" + "\n".join(failures))
             except Exception:
                 for path in (log, root / "debug.log"):
                     if path.exists():
@@ -175,7 +194,7 @@ org.forgerock.agents.config.keepalive.disable = true
                     daemon.wait()
 
 
-def main(daemon_path, package):
+def check_mode(daemon_path, package, cdsso):
     password = secrets.token_hex(16)
     with tempfile.TemporaryDirectory(prefix="varnish-pdp-") as work, \
             HTTPServer(("127.0.0.1", 0), OpenAMHandler) as fixture:
@@ -186,11 +205,18 @@ def main(daemon_path, package):
         worker = threading.Thread(target=fixture.serve_forever)
         worker.start()
         try:
-            check(Path(daemon_path).resolve(), Path(package).resolve(), fixture, password, Path(work))
+            check(daemon_path, package, fixture, password, Path(work), cdsso)
         finally:
             fixture.shutdown()
             worker.join()
-    print("Varnish POST preservation passed: owner-only permissions, readback and write failure cleanup")
+
+
+def main(daemon_path, package):
+    daemon_path = Path(daemon_path).resolve()
+    package = Path(package).resolve()
+    for cdsso in (False, True):
+        check_mode(daemon_path, package, cdsso)
+    print("Varnish POST preservation passed with and without CDSSO")
 
 
 if __name__ == "__main__":

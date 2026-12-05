@@ -42,6 +42,8 @@ server=$work/install/sbin/varnishd
 
 uname -srm
 gcc --version
+gcc -std=gnu99 -Wall -Wextra -Werror -Isource tests/varnish/post_file.c -o "$work/post-file-test"
+"$work/post-file-test" "$work/post-file"
 # Build the daemon and generated VMOD ABI header from the same upstream release.
 (
     cd "$work"
