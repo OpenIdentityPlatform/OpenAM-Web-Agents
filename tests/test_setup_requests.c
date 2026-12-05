@@ -378,3 +378,33 @@ void test_setup_with_resolve_host(void **state) {
     am_net_shutdown();
     am_net_init_ssl_reset();
 }
+
+static am_status_t read_post_data(am_request_t *request) {
+    request->post_data_sz = 3;
+    return AM_SUCCESS;
+}
+
+static am_status_t fail_to_restore_post_data(am_request_t *request) {
+    (void)request;
+    return AM_FILE_ERROR;
+}
+
+void test_validate_token_stops_on_post_restore_failure(void **state) {
+    am_state_func_t const *func_array = NULL;
+    int array_len = 0;
+    am_config_t config = {
+        .cdsso_enable = AM_TRUE,
+        .cookie_name = TOKEN_NAME,
+    };
+    am_request_t request = {
+        .conf = &config,
+        .method = AM_REQUEST_POST,
+        .am_get_post_data_f = read_post_data,
+        .am_set_post_data_f = fail_to_restore_post_data,
+    };
+
+    (void)state;
+    am_test_get_state_funcs(&func_array, &array_len);
+    assert_int_equal(func_array[3](&request), AM_FAIL);
+    assert_int_equal(request.status, AM_FILE_ERROR);
+}

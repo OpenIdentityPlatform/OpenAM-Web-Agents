@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -2347,7 +2348,13 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         closedir(dir);
         return AM_ENOMEM;
     }
-    dirbuf = malloc(sizeof (struct dirent) + 255 + 1);
+#ifdef _WIN32
+    /* The Windows readdir_r copies one fixed-size entry with an inline name. */
+    dirbuf = malloc(sizeof (*dirbuf));
+#else
+    /* Reserve space for the name on systems with a variable-length d_name. */
+    dirbuf = malloc(sizeof (*dirbuf) + 255 + 1);
+#endif
     if (dirbuf == NULL) {
         free(namelist);
         closedir(dir);

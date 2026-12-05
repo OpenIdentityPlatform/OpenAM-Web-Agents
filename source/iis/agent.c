@@ -25,6 +25,7 @@ extern "C" {
 }
 #endif
 #include <httpserv.h>
+#include <new>
 
 #define AM_MOD_SECTION                 L"system.webServer/OpenAmModule"
 #define AM_MOD_SECTION_ENABLED         L"enabled"
@@ -160,7 +161,7 @@ class OpenAMStoredConfig : public IHttpStoredContext{
             return S_OK;
         }
 
-        pModuleConfig = new OpenAMStoredConfig();
+        pModuleConfig = new (std::nothrow) OpenAMStoredConfig();
         if (pModuleConfig == NULL) {
             return E_OUTOFMEMORY;
         }
@@ -168,8 +169,7 @@ class OpenAMStoredConfig : public IHttpStoredContext{
         hr = pModuleConfig->Initialize(pContext, &pException);
         if (FAILED(hr) || pException != NULL) {
             pModuleConfig->CleanupStoredContext();
-            pModuleConfig = NULL;
-            return E_UNEXPECTED;
+            return FAILED(hr) ? hr : E_UNEXPECTED;
         }
 
         hr = pMetadataContainer->SetModuleContext(pModuleConfig, modctx);
@@ -328,7 +328,7 @@ private:
             }
 
             dwLength = SysStringLen(vPropertyValue.bstrVal);
-            *ppszValue = new WCHAR[dwLength + 1];
+            *ppszValue = new (std::nothrow) WCHAR[dwLength + 1];
             if (*ppszValue == NULL) {
                 hr = E_OUTOFMEMORY;
                 break;
@@ -959,6 +959,11 @@ static void send_custom_data(IHttpResponse *res, const char *payload, int payloa
     struct http_status *ht = get_http_status(status);
 
     if (res == NULL) return;
+    if (payload == NULL || payload_sz < 0) {
+        payload = "";
+        payload_sz = 0;
+        ht = get_http_status(AM_HTTP_STATUS_500);
+    }
     res->SetStatus(ht->code, ht->reason, 0, S_OK);
     res->SetHeader("Content-Type", cont_type,
             (USHORT) strlen(cont_type), TRUE);
@@ -966,8 +971,8 @@ static void send_custom_data(IHttpResponse *res, const char *payload, int payloa
     res->SetHeader("Content-Length", payload_sz_text, (USHORT) strlen(payload_sz_text), TRUE);
 
     dc.DataChunkType = HttpDataChunkFromMemory;
-    dc.FromMemory.pBuffer = (PVOID) NOTNULL(payload);
-    dc.FromMemory.BufferLength = (USHORT) payload_sz;
+    dc.FromMemory.pBuffer = (PVOID) payload;
+    dc.FromMemory.BufferLength = (ULONG) payload_sz;
     res->WriteEntityChunks(&dc, 1, FALSE, TRUE, &sent);
     res->Flush(FALSE, FALSE, &sent, &cmpl);
 }
@@ -1020,6 +1025,10 @@ class OpenAMHttpModule : public CHttpModule{
          * server/site - we are not handling this request
          **/
         hr = OpenAMStoredConfig::GetConfig(ctx, &conf);
+        if (hr == E_OUTOFMEMORY) {
+            res->SetStatus(AM_HTTP_STATUS_500, "Internal Server Error");
+            return RQ_NOTIFICATION_FINISH_REQUEST;
+        }
         if (FAILED(hr) || conf->IsEnabled() == FALSE) {
             return RQ_NOTIFICATION_CONTINUE;
         }
@@ -1119,7 +1128,7 @@ class OpenAMHttpModule : public CHttpModule{
         res->GetStatus(&status_code, NULL, NULL, NULL, &hr, NULL, NULL, NULL);
 
         /* json handler for the rest of the unsuccessful exit statuses not processed by set_custom_response */
-        if (d.is_json_url && status_code > AM_HTTP_STATUS_302) {
+        if (d.is_json_url && d.status != AM_DONE && status_code > AM_HTTP_STATUS_302) {
             char *payload = NULL;
             int payload_sz = am_asprintf(&payload, AM_JSON_TEMPLATE_DATA,
                     am_strerror(d.status), "\"\"", status_code);
@@ -1144,11 +1153,11 @@ class OpenAMHttpModule : public CHttpModule{
         if (currentUser == NULL) {
             if (userName != NULL) {
                 PCWSTR user = utf8_decode(ctx, userName, NULL);
-                OpenAMHttpUser *httpUser = new OpenAMHttpUser(user, userPassword,
+                OpenAMHttpUser *httpUser = new (std::nothrow) OpenAMHttpUser(user, userPassword,
                         userPasswordCrypted, showPassword, doLogOn);
                 if (httpUser == NULL || !httpUser->GetStatus()) {
                     AM_LOG_ERROR(site->GetSiteId(), "OpenAMHttpModule(): failed (invalid Windows/AD user credentials). "
-                            "Responding with HTTP403 error (%d)", httpUser == NULL ? ERROR_OUTOFMEMORY : httpUser->GetError());
+                            "Responding with HTTP403 error (%lu)", httpUser == NULL ? ERROR_OUTOFMEMORY : httpUser->GetError());
                     res->SetStatus(AM_HTTP_STATUS_403, "Forbidden");
                     return RQ_NOTIFICATION_FINISH_REQUEST;
                 } else {
@@ -1213,47 +1222,54 @@ static am_status_t set_request_body(am_request_t *rq) {
 
     if (ISVALID(rq->post_data_fn) && rq->post_data_sz > 0) {
 
-#define CONTENT_LENGTH_CSZ 128
-        char *value = (char *) alloc_request(r, CONTENT_LENGTH_CSZ + 1);
-        snprintf(value, CONTENT_LENGTH_CSZ, "%ld", rq->post_data_sz);
+        if (m == NULL) {
+            return AM_EINVAL;
+        }
+        /* OnEndRequest removes the file even when restoration fails. */
+        m->pdp_file_name = strndup_request(r, rq->post_data_fn, strlen(rq->post_data_fn));
+        if (m->pdp_file_name == NULL) {
+            DeleteFileA(rq->post_data_fn);
+            return AM_ENOMEM;
+        }
+        if (rq->post_data_sz > MAXDWORD) {
+            return AM_EINVAL;
+        }
+        DWORD body_length = (DWORD) rq->post_data_sz;
+        char value[sizeof ("4294967295")];
+        snprintf(value, sizeof (value), "%lu", body_length);
 
         m->pdp_file = CreateFileA(rq->post_data_fn, GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
         if (m->pdp_file == INVALID_HANDLE_VALUE) {
-            AM_LOG_ERROR(rq->instance_id, "%s unable to open POST preservation file: %s (%d)",
+            AM_LOG_ERROR(rq->instance_id, "%s unable to open POST preservation file: %s (%lu)",
                     thisfunc, rq->post_data_fn, GetLastError());
-            DeleteFileA(rq->post_data_fn);
             return AM_FILE_ERROR;
         }
-        /* when pdp_file_name is set (default), remove temp file in OnEndRequest */
-        m->pdp_file_name = strndup_request(r, rq->post_data_fn, strlen(rq->post_data_fn));
 
-        m->pdp_file_map = CreateFileMappingA(m->pdp_file, NULL, PAGE_READWRITE, 0, (DWORD) rq->post_data_sz, NULL);
+        m->pdp_file_map = CreateFileMappingA(m->pdp_file, NULL, PAGE_READWRITE, 0, body_length, NULL);
         if (!m->pdp_file_map) {
-            CloseHandle(m->pdp_file);
-            AM_LOG_ERROR(rq->instance_id, "%s unable to map POST preservation file: %s (%d)",
+            AM_LOG_ERROR(rq->instance_id, "%s unable to map POST preservation file: %s (%lu)",
                     thisfunc, rq->post_data_fn, GetLastError());
             return AM_FILE_ERROR;
         }
 
         m->pdp_file_data = MapViewOfFile(m->pdp_file_map, FILE_MAP_ALL_ACCESS, 0, 0, 0);
         if (!m->pdp_file_data) {
-            CloseHandle(m->pdp_file_map);
-            CloseHandle(m->pdp_file);
-            AM_LOG_ERROR(rq->instance_id, "%s unable to map-view POST preservation file: %s (%d)",
+            AM_LOG_ERROR(rq->instance_id, "%s unable to map-view POST preservation file: %s (%lu)",
                     thisfunc, rq->post_data_fn, GetLastError());
             return AM_FILE_ERROR;
         }
 
-        hr = r->GetRequest()->InsertEntityBody(m->pdp_file_data, (DWORD) rq->post_data_sz);
-        if (hr != S_OK) {
+        hr = r->GetRequest()->InsertEntityBody(m->pdp_file_data, body_length);
+        if (SUCCEEDED(hr)) {
+            hr = r->GetRequest()->SetHeader(HttpHeaderContentLength, value, (USHORT) strlen(value), TRUE);
+        }
+        if (FAILED(hr)) {
             status = AM_ERROR;
-        } else {
-            r->GetRequest()->SetHeader("CONTENT_LENGTH", value, (USHORT) strlen(value), TRUE);
         }
     }
     if (status != AM_SUCCESS) {
-        AM_LOG_WARNING(rq->instance_id, "%s status %s (%d)", thisfunc,
+        AM_LOG_WARNING(rq->instance_id, "%s status %s (%lu)", thisfunc,
                 am_strerror(status), hr_to_winerror(hr));
     }
     return status;
@@ -1508,8 +1524,13 @@ static am_status_t set_custom_response(am_request_t *rq, const char *text, const
             HTTP_DATA_CHUNK dc;
             DWORD sent;
             char tls[64];
-            size_t tl = strlen(text);
-            snprintf(tls, sizeof (tls), "%d", tl);
+            size_t text_length = strlen(text);
+            if (text_length > MAXDWORD) {
+                rq->status = AM_ERROR;
+                return AM_EINVAL;
+            }
+            ULONG body_length = (ULONG) text_length;
+            snprintf(tls, sizeof (tls), "%lu", body_length);
             if (rq->status == AM_SUCCESS || rq->status == AM_DONE) {
                 hr = r->GetResponse()->SetStatus(AM_HTTP_STATUS_200, "OK", 0, S_OK);
             } else {
@@ -1523,7 +1544,7 @@ static am_status_t set_custom_response(am_request_t *rq, const char *text, const
             hr = r->GetResponse()->SetHeader("Content-Length", tls, (USHORT) strlen(tls), TRUE);
             dc.DataChunkType = HttpDataChunkFromMemory;
             dc.FromMemory.pBuffer = (PVOID) text;
-            dc.FromMemory.BufferLength = (USHORT) tl;
+            dc.FromMemory.BufferLength = body_length;
             hr = r->GetResponse()->WriteEntityChunks(&dc, 1, FALSE, TRUE, &sent);
             rq->status = AM_DONE;
             break;
@@ -1548,7 +1569,7 @@ class OpenAMHttpModuleFactory : public IHttpModuleFactory{
             return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
         }
 
-        mod = new OpenAMHttpModule(status);
+        mod = new (std::nothrow) OpenAMHttpModule(status);
         if (mod == NULL) {
             return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY);
         }
@@ -1584,7 +1605,7 @@ extern "C" HRESULT __stdcall RegisterModule(DWORD dwServerVersion,
         modctx = pModuleInfo->GetId();
         server = pHttpServer;
 
-        modf = new OpenAMHttpModuleFactory();
+        modf = new (std::nothrow) OpenAMHttpModuleFactory();
         if (modf == NULL) {
             status = HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY);
             break;

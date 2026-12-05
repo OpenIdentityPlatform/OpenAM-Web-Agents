@@ -212,7 +212,7 @@ static int parse_exception(const char *data, const char *apptoken, const char *u
 
 static int send_authcontext_request(am_net_t *conn, const char *realm, char **token) {
     static const char *thisfunc = "send_authcontext_request():";
-    size_t post_sz, post_data_sz;
+    int post_sz, post_data_sz;
     char *post = NULL, *post_data = NULL;
     int status = AM_ERROR;
     struct request_data *req_data;
@@ -304,7 +304,8 @@ static int send_authcontext_request(am_net_t *conn, const char *realm, char **to
 
 static int send_login_request(am_net_t *conn, char **token, const char *user, const char *password) {
     static const char *thisfunc = "send_login_request():";
-    size_t post_sz, post_data_sz, xml_esc_sz;
+    int post_sz, post_data_sz;
+    size_t xml_esc_sz;
     char *post = NULL, *post_data = NULL;
     int status = AM_ERROR;
     struct request_data *req_data;
@@ -435,7 +436,7 @@ static int send_login_request(am_net_t *conn, char **token, const char *user, co
 static int send_attribute_request(am_net_t *conn, char **token, char **pxml, size_t *pxsz,
         const char *user, const char *realm) {
     static const char *thisfunc = "send_attribute_request():";
-    size_t post_sz;
+    int post_sz;
     char *post = NULL;
     int status = AM_ERROR;
     struct request_data *req_data;
@@ -524,7 +525,8 @@ static int send_attribute_request(am_net_t *conn, char **token, char **pxml, siz
 static int send_session_request(am_net_t *conn, char **token, const char *user_token,
         struct am_namevalue **session_list) {
     static const char *thisfunc = "send_session_request():";
-    size_t post_sz, post_data_sz, token_sz;
+    int post_sz, post_data_sz;
+    size_t token_sz;
     char *post = NULL, *post_data = NULL, *token_in = NULL, *token_b64;
     int status = AM_ERROR;
     struct request_data *req_data;
@@ -658,7 +660,7 @@ static int send_session_request(am_net_t *conn, char **token, const char *user_t
 
 static int send_policychange_request(am_net_t *conn, char **token, const char *eval_app) {
     static const char *thisfunc = "send_policychange_request():";
-    size_t post_sz, post_data_sz;
+    int post_sz, post_data_sz;
     char *post = NULL, *post_data = NULL;
     int status = AM_ERROR;
     struct request_data *req_data;
@@ -744,7 +746,7 @@ static int send_policy_request(am_net_t *conn, const char *token, const char *us
         const char *req_url, const char *scope, const char *cip, const char *pattr, const char *eval_app,
         struct am_policy_result **policy_list) {
     static const char *thisfunc = "send_policy_request():";
-    size_t post_sz, post_data_sz;
+    int post_sz, post_data_sz;
     char *post = NULL, *post_data = NULL;
     int status = AM_ERROR;
     struct request_data *req_data;
@@ -1130,7 +1132,7 @@ int am_agent_logout(unsigned long instance_id, const char *openam, const char *t
     static const char *thisfunc = "am_agent_logout():";
     am_net_t *conn = NULL;
     int status = AM_ERROR;
-    size_t post_sz, post_data_sz;
+    int post_sz, post_data_sz;
     char *post = NULL, *post_data = NULL;
     struct request_data *req_data = NULL;
 
@@ -1423,7 +1425,7 @@ int am_agent_audit_request(unsigned long instance_id, const char *openam, const 
     static const char *thisfunc = "am_agent_audit_request():";
     am_net_t *conn = NULL;
     int status = AM_ERROR;
-    size_t post_sz, post_data_sz;
+    int post_sz, post_data_sz;
     char *post = NULL, *post_data = NULL;
     struct request_data *req_data = NULL;
 
