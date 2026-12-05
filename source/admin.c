@@ -931,9 +931,9 @@ static int create_agent_instance(int status,
             }
             
             if (rv == AM_SUCCESS) {
-                /* add read/write ACL to the agent instances directory */
-                rv = add_directory_acl((char *) web_conf_path, (char *) instance_path, NULL, AM_FALSE);
-                install_log("agent instance directory %s ACL (site %s) update status: %s", instance_path,
+                /* Grant the site's pools access to this agent instance. */
+                rv = add_directory_acl((char *) web_conf_path, created_name_path, NULL, AM_FALSE);
+                install_log("agent instance directory %s ACL (site %s) update status: %s", created_name_path,
                         web_conf_path, am_strerror(rv));
             }
 
