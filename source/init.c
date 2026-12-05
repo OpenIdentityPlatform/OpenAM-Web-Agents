@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -58,13 +59,13 @@ int am_init(int id) {
     return rv;
 }
 
-int am_init_worker(int id) {
+static int init_worker(int id, am_bool_t iis) {
     int rv = AM_SUCCESS;
     do {
 #ifdef _WIN32
         am_net_init();
         am_worker_pool_init();
-        rv = am_log_init(id);
+        rv = iis ? am_log_init_iis(id) : am_log_init(id);
         if (rv != 0)
             break;
         rv = am_configuration_init(id);
@@ -77,23 +78,45 @@ int am_init_worker(int id) {
         if (rv != 0)
             break;
         rv = am_cache_worker_init();
+        if (rv != AM_SUCCESS || !iis)
+            break;
+        rv = am_audit_processor_init();
+        if (rv != AM_SUCCESS)
+            break;
+        rv = am_url_validator_init();
 #else
+        (void) iis;
         am_worker_pool_init();
 #endif
     } while (0);
     return rv;
 }
 
+int am_init_worker(int id) {
+    return init_worker(id, AM_FALSE);
+}
+
+#ifdef _WIN32
+int am_init_iis_worker(int id) {
+    return init_worker(id, AM_TRUE);
+}
+#endif
+
 int am_shutdown(int id) {
+#ifdef _WIN32
+    am_url_validator_stop();
+    am_audit_processor_shutdown();
+    am_cache_worker_shutdown();
+    am_worker_pool_shutdown();
+    am_url_validator_shutdown();
+    am_audit_shutdown();
+#else
     am_url_validator_shutdown();
     am_audit_processor_shutdown();
     am_audit_shutdown();
-#ifdef _WIN32
-    am_worker_pool_shutdown();
-#else
     am_worker_pool_shutdown_main();
-#endif
     am_cache_worker_shutdown();
+#endif
     am_cache_shutdown();
     am_configuration_shutdown();
     am_log_shutdown(id);

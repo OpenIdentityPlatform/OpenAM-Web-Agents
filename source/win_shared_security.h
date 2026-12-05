@@ -40,6 +40,7 @@ typedef struct {
     PACL dacl;
 } am_win_security_t;
 
+BOOL am_win_file_readable(const char *path);
 DWORD am_win_access_init(am_win_access_t *access);
 void am_win_access_destroy(am_win_access_t *access);
 DWORD am_win_security_init(am_win_security_t *security, const am_win_access_t *access, DWORD worker_rights);

@@ -1586,7 +1586,7 @@ class OpenAMHttpModuleFactory : public IHttpModuleFactory{
     public :
 
     OpenAMHttpModuleFactory() {
-        status = am_init_worker(AM_DEFAULT_AGENT_ID);
+        status = am_init_iis_worker(AM_DEFAULT_AGENT_ID);
     }
 
     virtual HRESULT GetHttpModule(CHttpModule **mm, IModuleAllocator * ma) {

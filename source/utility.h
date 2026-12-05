@@ -165,7 +165,6 @@ struct url_validator_worker_data {
     unsigned long instance_id;
     uint64_t last;
     int url_index;
-    int running;
     char *config_path;
 };
 
@@ -304,6 +303,10 @@ int am_add_remote_audit_entry(unsigned long instance_id, const char *agent_token
         const char *user_token, const char *format, ...);
 
 int am_url_validator_init();
+#ifdef _WIN32
+void am_url_validator_stop(void);
+void am_url_validator_release_instances(void);
+#endif
 void am_url_validator_shutdown();
 
 int am_scope_to_num(const char *scope);

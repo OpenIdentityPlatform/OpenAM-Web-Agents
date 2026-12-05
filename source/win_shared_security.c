@@ -99,6 +99,14 @@ static DWORD read_pool_access(am_win_access_t *access, PSID own_pool) {
     return own_pool_found ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
 }
 
+BOOL am_win_file_readable(const char *path) {
+    HANDLE file = CreateFileA(path, FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    CloseHandle(file);
+    return TRUE;
+}
+
 DWORD am_win_access_init(am_win_access_t *access) {
     HANDLE token;
     TOKEN_GROUPS *groups = NULL;
