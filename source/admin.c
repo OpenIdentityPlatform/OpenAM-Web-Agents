@@ -588,7 +588,6 @@ static int create_agent_instance(int status,
 
             uuid(key, sizeof(key));
             encoded = base64_encode(key, &sz);
-            install_log("updating %s with %s", AM_INSTALL_KEY, encoded);
             rv = string_replace(&agent_conf_template, AM_INSTALL_KEY, encoded, &agent_conf_template_sz);
             if (rv != AM_SUCCESS) {
                 install_log("failed to update %s, %s", AM_INSTALL_KEY, am_strerror(rv));
@@ -604,7 +603,6 @@ static int create_agent_instance(int status,
             }
 
             if (encrypt_password(encoded, &password) > 0) {
-                install_log("updating %s with %s", AM_INSTALL_PASSWORD, password);
                 rv = string_replace(&agent_conf_template, AM_INSTALL_PASSWORD, password, &agent_conf_template_sz);
                 if (rv != AM_SUCCESS) {
                     install_log("failed to update %s, %s", AM_INSTALL_PASSWORD, am_strerror(rv));
@@ -724,7 +722,6 @@ static int create_agent_instance(int status,
                 }
 
                 if (encrypt_password(encoded, &password) > 0) {
-                    install_log("updating %s with %s", AM_INSTALL_SSL_KEY_PASSWORD, password);
                     rv = string_replace(&agent_conf_template, AM_INSTALL_SSL_KEY_PASSWORD, password, &agent_conf_template_sz);
                     if (rv != AM_SUCCESS) {
                         install_log("failed to update %s, %s", AM_INSTALL_SSL_KEY_PASSWORD, am_strerror(rv));
@@ -794,7 +791,6 @@ static int create_agent_instance(int status,
                 }
 
                 if (encrypt_password(encoded, &password) > 0) {
-                    install_log("updating %s with %s", AM_INSTALL_PROXY_PASSWORD, password);
                     rv = string_replace(&agent_conf_template, AM_INSTALL_PROXY_PASSWORD, password, &agent_conf_template_sz);
                     if (rv != AM_SUCCESS) {
                         install_log("failed to update %s, %s", AM_INSTALL_PROXY_PASSWORD, am_strerror(rv));
@@ -826,7 +822,7 @@ static int create_agent_instance(int status,
             /* generate file content from resulting map */
             agent_conf_content = property_map_write_to_buffer(property_map, &agent_conf_sz);
             if (!ISVALID(agent_conf_content)) {
-                install_log("failed to build agent configuration file content %s (%s)");
+                install_log("failed to build agent configuration file content");
                 rv = AM_ENOMEM;
                 break;
             }
