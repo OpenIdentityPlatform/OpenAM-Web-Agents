@@ -772,15 +772,19 @@ static am_status_t get_request_body(am_request_t *rq) {
 
     while (r->GetRemainingEntityBytes() != 0) {
         hr = r->ReadEntityBody(data, rc, FALSE, &rc, NULL);
+        const bool at_eof = FAILED(hr) && (ERROR_HANDLE_EOF == (hr & 0x0000FFFF));
         if (FAILED(hr)) {
-            if (ERROR_HANDLE_EOF != (hr & 0x0000FFFF)) {
+            if (!at_eof) {
                 am_free(out);
                 if (fd != INVALID_HANDLE_VALUE) {
                     CloseHandle(fd);
                 }
                 return AM_ERROR;
             }
-            break;
+            if (tmp_sz == 0) {
+                break;
+            }
+            rc = 0;
         }
 
         if (tmp_writes && (tmp_sz + rc) <= TEMP_BUFFER_SZ) {
@@ -793,17 +797,17 @@ static am_status_t get_request_body(am_request_t *rq) {
                 thisfunc, rc, tmp_sz);
 
         if (tmp_writes) {
-            /* try to analyze temp buffer data - see if we can spot our key */
-            if (tmp_sz > 5) {
-                /* we've got enough data - check if that's 
-                 * LARES POST or should it be stored into a file */
-                tmp_writes = FALSE;
-                to_file = memcmp(tmp, "LARES=", 6) != 0;
-            } else {
-                /* too little was read in */
+            /* Wait for the full LARES= prefix or the end of the body. */
+            if (tmp_sz < 6 && !at_eof && r->GetRemainingEntityBytes() != 0) {
                 rc = REQ_DATA_BUFF_SZ;
                 continue;
             }
+            if (tmp_sz == 0) {
+                status = AM_SUCCESS;
+                break;
+            }
+            tmp_writes = FALSE;
+            to_file = tmp_sz < 6 || memcmp(tmp, "LARES=", 6) != 0;
         }
 
         AM_LOG_DEBUG(rq->instance_id, "%s storing into: %s, temp writes: %s",
@@ -822,12 +826,13 @@ static am_status_t get_request_body(am_request_t *rq) {
                         return AM_EINVAL;
                     }
 
-                    file_name = (char *) alloc_request(ctx, strlen(rq->conf->pdp_dir) + strlen(key) + 2);
+                    const size_t file_name_size = strlen(rq->conf->pdp_dir) + sizeof (key) + 1;
+                    file_name = (char *) alloc_request(ctx, file_name_size);
                     if (file_name == NULL) {
                         return AM_ENOMEM;
                     }
                     uuid(key, sizeof (key));
-                    sprintf(file_name, "%s/%s", rq->conf->pdp_dir, key);
+                    snprintf(file_name, file_name_size, "%s/%s", rq->conf->pdp_dir, key);
 
                     fd = CreateFileA(file_name, FILE_GENERIC_WRITE,
                             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -879,6 +884,9 @@ static am_status_t get_request_body(am_request_t *rq) {
         }
 
         status = AM_SUCCESS;
+        if (at_eof) {
+            break;
+        }
         rc = REQ_DATA_BUFF_SZ;
     }
 
