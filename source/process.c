@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -2454,7 +2455,7 @@ static am_return_t handle_exit(am_request_t *r) {
                     /* get post data identifier out of pdp file name */
                     const char *fs = ISVALID(r->post_data_fn) ? strrchr(r->post_data_fn, '/') : NULL;
                     if (fs != NULL) {
-                        strncpy(key, fs + 1, sizeof (key) - 1);
+                        snprintf(key, sizeof (key), "%s", fs + 1);
                     } else {
                         /* empty post has no pdp file - key needs to be created */
                         uuid(key, sizeof (key));
