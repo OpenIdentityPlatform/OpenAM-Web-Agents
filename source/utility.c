@@ -2321,8 +2321,8 @@ int am_make_path(const char *path, void (*log)(const char *, ...)) {
     return make_path_logged(path, 0770, log);
 }
 
-int am_make_instance_path(const char *path, void (*log)(const char *, ...)) {
-    return make_path_logged(path, 0750, log);
+int am_make_instance_path(const char *path, am_bool_t change_owner, void (*log)(const char *, ...)) {
+    return make_path_logged(path, change_owner ? 0750 : 0770, log);
 }
 
 #ifdef _WIN32 
@@ -2541,10 +2541,10 @@ int am_create_agent_dir(const char *sep, const char *path,
     if (sep == NULL || path == NULL || *path == '\0' || (uid != NULL && gid == NULL)) return AM_EINVAL;
 
 #ifdef _WIN32
-    if (am_make_instance_path(path, log) != 0) return AM_FILE_ERROR;
+    if (am_make_instance_path(path, AM_FALSE, log) != 0) return AM_FILE_ERROR;
     dir = opendir(path);
 #else
-    path_fd = make_path(path, 0750);
+    path_fd = make_path(path, uid != NULL ? 0750 : 0770);
     if (path_fd == -1) return AM_FILE_ERROR;
     parent = openat(path_fd, ".", DIRECTORY_OPEN_FLAGS);
     close(path_fd);
