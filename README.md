@@ -92,6 +92,12 @@ python ci/windows/build.py --target iis --arch x64
 
 For Apache, choose `apache22` or `apache24` and an architecture the host can run (`x86`, `x64`, or `arm64`). Both commands write the verified ZIP to `build/`.
 
+#### Upgrading the Windows shared objects
+
+Stop all IIS application pools using the agent, or stop the Apache service, before replacing the module. This releases the previous shared objects so the agent can recreate them with the current permissions. Keep the installation and its `log` directory under administrator control on a volume that supports Windows ACLs. On IIS, install the agent for each participating site with `agentadmin` so each of its application pools has an explicit inheritable grant on `log`. If you add a pool to an already installed site, grant access to `log` and the site's instance directory with `agentadmin --o` and the `IIS APPPOOL\PoolName` account. When upgrading an existing IIS installation, reapply each participating pool's grant on `log` using the updated `agentadmin --o`. This replaces the earlier full-control grant with the file access required by the worker. Stop and start all participating pools together after changing those grants.
+
+When the agent starts, it discards leftover shared-memory files under `log` after obtaining the initialization mutex. If a leftover file cannot be removed and its permissions differ from the current policy, stop the participating pools or service and have an administrator remove that file before restarting.
+
 ### Apache on Oracle Solaris 11.4
 
 Install GCC 14 and the packages listed in the [Solaris build workflow](.github/workflows/solaris.yml). Use GNU make and the Solaris linker. For x86-64, run the following commands in a fresh shell.

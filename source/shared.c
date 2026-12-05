@@ -20,6 +20,7 @@
 #include "utility.h"
 #include "list.h"
 #include "alloc.h"
+#include "win_shared_security.h"
 #ifndef _WIN32
 #if defined(__APPLE__)
 #include <sys/param.h>
@@ -229,63 +230,55 @@ uint64_t get_disk_free_space(const char *vol, uint64_t *total_sz) {
 #endif
 }
 
-int am_shm_lock(am_shm_t *am) {
-    int rv = AM_SUCCESS;
 #ifdef _WIN32
-    uint64_t global_size;
-    SECURITY_DESCRIPTOR sec_descr;
-    SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
+/* Remappings are private handles. The secured backing file provides interprocess sharing. */
+static int lock_windows_pool(am_shm_t *am, DWORD timeout) {
+    DWORD wait = WaitForSingleObject(am->h[0], timeout);
+    if (wait == WAIT_TIMEOUT) {
+        am->error = wait;
+        return AM_ETIMEDOUT;
+    }
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        am->error = GetLastError();
+        return AM_ERROR;
+    }
+
+    uint64_t size = *am->global_size;
+    if (am->local_size != size) {
+        HANDLE mapping = CreateFileMappingA(am->h[1], NULL, PAGE_READWRITE,
+                (DWORD) (size >> 32), (DWORD) size, NULL);
+        void *area;
+        if (mapping == NULL) {
+            am->error = GetLastError();
+            ReleaseMutex(am->h[0]);
+            return AM_EFAULT;
+        }
+        area = MapViewOfFile(mapping, AM_WIN_MAPPING_ACCESS, 0, 0, 0);
+        if (area == NULL || !UnmapViewOfFile(am->pool)) {
+            am->error = GetLastError();
+            if (area != NULL) UnmapViewOfFile(area);
+            CloseHandle(mapping);
+            ReleaseMutex(am->h[0]);
+            return AM_EFAULT;
+        }
+        CloseHandle(am->h[2]);
+        am->h[2] = mapping;
+        am->pool = area;
+        am->base_ptr = (char *) area + SIZEOF_mem_pool;
+        am->local_size = size;
+    }
+    am->error = ERROR_SUCCESS;
+    return AM_SUCCESS;
+}
 #endif
 
-    /* once we enter the critical section, check if any other process hasn't 
-     * re-mapped our segment somewhere else (compare local_size to global_size which
-     * will differ after successful am_shm_resize)
-     */
-    
+int am_shm_lock(am_shm_t *am) {
     if (am == NULL) return AM_EINVAL;
 
 #ifdef _WIN32
-    do {
-        am->error = WaitForSingleObject(am->h[0], INFINITE);
-    } while (am->error == WAIT_ABANDONED);
-
-    if (am->error == WAIT_FAILED) return AM_ERROR;
-
-    if (am->local_size != *(am->global_size)) {
-
-        if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-                SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-            sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-            sec_attr.lpSecurityDescriptor = &sec_descr;
-            sec_attr.bInheritHandle = TRUE;
-            sec = &sec_attr;
-        }
-
-        if (UnmapViewOfFile(am->pool) == 0) {
-            am->error = GetLastError();
-            return AM_EFAULT;
-        }
-        if (CloseHandle(am->h[2]) == 0) {
-            am->error = GetLastError();
-            return AM_EFAULT;
-        }
-        global_size = *(am->global_size);
-        am->h[2] = CreateFileMappingA(am->h[1], sec, PAGE_READWRITE,
-                (DWORD) ((global_size >> 32) & 0xFFFFFFFFul), (DWORD) (global_size & 0xFFFFFFFFul), NULL);
-        am->error = GetLastError();
-        if (am->h[2] == NULL) {
-            return AM_EFAULT;
-        }
-        am->pool = (struct mem_pool *) MapViewOfFile(am->h[2], FILE_MAP_ALL_ACCESS, 0, 0, 0);
-        am->error = GetLastError();
-        if (am->pool == NULL || (am->error != 0 && am->error != ERROR_ALREADY_EXISTS)) {
-            return AM_EFAULT;
-        }
-
-        am->local_size = *(am->global_size);
-    }
-
+    return lock_windows_pool(am, INFINITE);
 #else
+    int rv = AM_SUCCESS;
     pthread_mutex_t *lock = (pthread_mutex_t *) am->lock;
     am->error = pthread_mutex_lock(lock);
 #if !defined(__APPLE__) && !defined(AIX)
@@ -309,8 +302,8 @@ int am_shm_lock(am_shm_t *am) {
 
         am->local_size = *(am->global_size);
     }
-#endif
     return rv;
+#endif
 }
 
 #ifdef __APPLE__
@@ -339,63 +332,12 @@ int pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *abs_t
 #endif
 
 int am_shm_lock_timeout(am_shm_t *am, int timeout_msec) {
-    int rv = AM_SUCCESS;
-#ifdef _WIN32
-    uint64_t global_size;
-    SECURITY_DESCRIPTOR sec_descr;
-    SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
-#endif
-
-    /* once we enter the critical section, check if any other process hasn't 
-     * re-mapped our segment somewhere else (compare local_size to global_size which
-     * will differ after successful am_shm_resize)
-     */
-    
     if (am == NULL) return AM_EINVAL;
 
 #ifdef _WIN32
-    do {
-        am->error = WaitForSingleObject(am->h[0], timeout_msec);
-    } while (am->error == WAIT_ABANDONED);
-
-    if (am->error == WAIT_TIMEOUT) return AM_ETIMEDOUT;
-    if (am->error == WAIT_FAILED) return AM_ERROR;
-
-    if (am->local_size != *(am->global_size)) {
-
-        if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-                SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-            sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-            sec_attr.lpSecurityDescriptor = &sec_descr;
-            sec_attr.bInheritHandle = TRUE;
-            sec = &sec_attr;
-        }
-
-        if (UnmapViewOfFile(am->pool) == 0) {
-            am->error = GetLastError();
-            return AM_EFAULT;
-        }
-        if (CloseHandle(am->h[2]) == 0) {
-            am->error = GetLastError();
-            return AM_EFAULT;
-        }
-        global_size = *(am->global_size);
-        am->h[2] = CreateFileMappingA(am->h[1], sec, PAGE_READWRITE,
-                (DWORD) ((global_size >> 32) & 0xFFFFFFFFul), (DWORD) (global_size & 0xFFFFFFFFul), NULL);
-        am->error = GetLastError();
-        if (am->h[2] == NULL) {
-            return AM_EFAULT;
-        }
-        am->pool = (struct mem_pool *) MapViewOfFile(am->h[2], FILE_MAP_ALL_ACCESS, 0, 0, 0);
-        am->error = GetLastError();
-        if (am->pool == NULL || (am->error != 0 && am->error != ERROR_ALREADY_EXISTS)) {
-            return AM_EFAULT;
-        }
-
-        am->local_size = *(am->global_size);
-    }
-
+    return lock_windows_pool(am, timeout_msec);
 #else
+    int rv = AM_SUCCESS;
     struct timespec ts;
     pthread_mutex_t *lock = (pthread_mutex_t *) am->lock;
     am_clock_gettime(&ts);
@@ -426,8 +368,8 @@ int am_shm_lock_timeout(am_shm_t *am, int timeout_msec) {
 
         am->local_size = *(am->global_size);
     }
-#endif
     return rv;
+#endif
 }
 
 void am_shm_unlock(am_shm_t *am) {
@@ -474,32 +416,19 @@ void am_shm_shutdown(am_shm_t *am) {
 
     size = ((struct mem_pool *) am->pool)->size;
     open = --(((struct mem_pool *) am->pool)->open);
-    am_shm_unlock(am);
 #ifdef _WIN32
-    if (am->pool != NULL) {
-        UnmapViewOfFile(am->pool);
-    }
-    if (am->h[2] != NULL) {
-        CloseHandle(am->h[2]);
-    }
-    if (am->h[0] != NULL) {
-        ReleaseMutex(am->h[0]);
-        CloseHandle(am->h[0]);
-    }
-    if (am->h[1] != INVALID_HANDLE_VALUE) {
-        CloseHandle(am->h[1]);
-    }
-
-    if (am->global_size != NULL) {
-        UnmapViewOfFile(am->global_size);
-    }
-    if (am->h[3] != NULL) {
-        CloseHandle(am->h[3]);
-    }
+    UnmapViewOfFile(am->pool);
+    CloseHandle(am->h[2]);
+    CloseHandle(am->h[1]);
+    UnmapViewOfFile(am->global_size);
+    CloseHandle(am->h[3]);
     if (open == 0) {
-        DeleteFile(am->name[2]);
+        DeleteFileA(am->name[2]);
     }
+    am_shm_unlock(am);
+    CloseHandle(am->h[0]);
 #else
+    am_shm_unlock(am);
     if (am->pool != NULL) {
         munmap(am->pool, size);
     }
@@ -595,6 +524,133 @@ static uint64_t am_shm_max_pool_size() {
     return AM_SHARED_MAX_SIZE;
 }
 
+#ifdef _WIN32
+static DWORD open_windows_pool(am_shm_t *shm, uint64_t *size, char *opened, void **area) {
+    am_win_access_t access;
+    am_win_security_t mutex_security = {0};
+    am_win_security_t file_security = {0};
+    am_win_security_t mapping_security = {0};
+    BOOL file_created = FALSE, mutex_created, mapping_opened;
+    const DWORD file_access = GENERIC_READ | GENERIC_WRITE;
+    const DWORD file_share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD file_flags = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OPEN_REPARSE_POINT;
+    BY_HANDLE_FILE_INFORMATION file_info;
+    LARGE_INTEGER file_size;
+    DWORD error = am_win_access_init(&access);
+
+    shm->h[1] = INVALID_HANDLE_VALUE;
+    if (error == ERROR_SUCCESS) error = am_win_security_init(&mutex_security, &access, SYNCHRONIZE);
+    if (error == ERROR_SUCCESS) error = am_win_security_init(&file_security, &access, AM_WIN_FILE_ACCESS);
+    if (error == ERROR_SUCCESS) error = am_win_security_init(&mapping_security, &access, AM_WIN_MAPPING_ACCESS);
+    if (error != ERROR_SUCCESS) goto done;
+
+    shm->h[0] = am_win_shared_mutex(shm->name[0], &mutex_security, &mutex_created);
+    if (shm->h[0] == NULL) {
+        error = GetLastError();
+        goto done;
+    }
+    if (mutex_created) {
+        /* No old workers hold the mutex. Discard the previous backing file under the lock. */
+        DeleteFileA(shm->name[2]);
+    }
+
+    shm->h[1] = CreateFileA(shm->name[2], file_access, file_share, &file_security.attributes,
+            CREATE_NEW, file_flags, NULL);
+    file_created = shm->h[1] != INVALID_HANDLE_VALUE;
+    if (!file_created) {
+        error = GetLastError();
+        if (error != ERROR_FILE_EXISTS) goto done;
+        shm->h[1] = CreateFileA(shm->name[2], file_access, file_share, NULL,
+                OPEN_EXISTING, file_flags, NULL);
+        if (shm->h[1] == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+            goto done;
+        }
+        if (!GetFileInformationByHandle(shm->h[1], &file_info) || !GetFileSizeEx(shm->h[1], &file_size)) {
+            error = GetLastError();
+            goto done;
+        }
+        if ((file_info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+            error = ERROR_ACCESS_DENIED;
+            goto done;
+        }
+        if (file_size.QuadPart < SIZEOF_mem_pool || (uint64_t) file_size.QuadPart > page_size(AM_SHARED_MAX_SIZE + SIZEOF_mem_pool)) {
+            error = ERROR_INVALID_DATA;
+            goto done;
+        }
+        *opened = AM_TRUE;
+        *size = (uint64_t) file_size.QuadPart;
+    }
+
+    error = am_win_security_check(shm->h[1], SE_FILE_OBJECT, &file_security);
+    if (error != ERROR_SUCCESS) goto done;
+
+    shm->h[2] = am_win_shared_mapping(shm->h[1], *size, shm->name[1], &mapping_security, &mapping_opened);
+    if (shm->h[2] == NULL) {
+        error = GetLastError();
+        goto done;
+    }
+    if (!*opened && mapping_opened) {
+        error = ERROR_INVALID_DATA;
+        goto done;
+    }
+    *area = MapViewOfFile(shm->h[2], AM_WIN_MAPPING_ACCESS, 0, 0, (SIZE_T) *size);
+    if (*area == NULL && mapping_opened) {
+        /* A previous worker may still hold the original section after a resize. */
+        HANDLE current = CreateFileMappingA(shm->h[1], NULL, PAGE_READWRITE,
+                (DWORD) (*size >> 32), (DWORD) *size, NULL);
+        if (current != NULL) {
+            CloseHandle(shm->h[2]);
+            shm->h[2] = current;
+            *area = MapViewOfFile(current, AM_WIN_MAPPING_ACCESS, 0, 0, (SIZE_T) *size);
+        }
+    }
+    if (*area == NULL) {
+        error = GetLastError();
+        goto done;
+    }
+    if (*opened) {
+        struct mem_pool *pool = *area;
+        if (pool->open < 1 || pool->size != *size || pool->max_size < *size) {
+            error = ERROR_INVALID_DATA;
+            goto done;
+        }
+    }
+
+    shm->h[3] = am_win_shared_mapping(INVALID_HANDLE_VALUE, sizeof(uint64_t), shm->name[3],
+            &mapping_security, &mapping_opened);
+    if (shm->h[3] == NULL) {
+        error = GetLastError();
+        goto done;
+    }
+    shm->global_size = MapViewOfFile(shm->h[3], AM_WIN_MAPPING_ACCESS, 0, 0, sizeof(uint64_t));
+    if (shm->global_size == NULL) {
+        error = GetLastError();
+        goto done;
+    }
+    *shm->global_size = shm->local_size = *size;
+    error = ERROR_SUCCESS;
+
+done:
+    am_win_security_destroy(&mapping_security);
+    am_win_security_destroy(&file_security);
+    am_win_security_destroy(&mutex_security);
+    am_win_access_destroy(&access);
+    if (error != ERROR_SUCCESS) {
+        if (*area != NULL) UnmapViewOfFile(*area);
+        if (shm->h[3] != NULL) CloseHandle(shm->h[3]);
+        if (shm->h[2] != NULL) CloseHandle(shm->h[2]);
+        if (shm->h[1] != INVALID_HANDLE_VALUE) CloseHandle(shm->h[1]);
+        if (file_created) DeleteFileA(shm->name[2]);
+        if (shm->h[0] != NULL) {
+            ReleaseMutex(shm->h[0]);
+            CloseHandle(shm->h[0]);
+        }
+    }
+    return error;
+}
+#endif
+
 am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialiser, uint64_t *limit, int *ret_status) {
     static const char *thisfunc = "am_shm_create():";
     struct mem_pool *pool = NULL;
@@ -607,8 +663,6 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
     DWORD error = 0;
     HMODULE hm = NULL;
     void *caller = _ReturnAddress();
-    SECURITY_DESCRIPTOR sec_descr;
-    SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
 #else
     int fdflags;
     int error = 0;
@@ -714,140 +768,13 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
     }
 
 #ifdef _WIN32
-    if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-            SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-        sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-        sec_attr.lpSecurityDescriptor = &sec_descr;
-        sec_attr.bInheritHandle = TRUE;
-        sec = &sec_attr;
+    error = open_windows_pool(ret, &size, &opened, &area);
+    if (error != ERROR_SUCCESS) {
+        AM_LOG_ERROR(0, "%s cannot open secured shared memory (%lu)", thisfunc, error);
+        free(ret);
+        if (ret_status != NULL) *ret_status = error;
+        return NULL;
     }
-    
-    char init_sync_name[MAX_PATH];
-    snprintf(init_sync_name, sizeof (init_sync_name), "Global\\%s_x", name);
-    HANDLE first = CreateSemaphoreA(sec, 0, 1, init_sync_name);
-    snprintf(init_sync_name, sizeof (init_sync_name), "Global\\%s_y", name);
-    HANDLE second = CreateSemaphoreA(sec, 0, 1, init_sync_name);
-    if (first != NULL && second != NULL) {
-        LONG ival = -1;
-        /* release semaphore immediately, storing its initial value */
-        ReleaseSemaphore(first, 1, &ival);
-        if (ival == 0) {
-            /* if value is 0 - we (process) were the first one here,
-             * delete shared memory file prior creating/opening it below.
-             */
-            DeleteFileA(ret->name[2]);
-
-            /* release anything waiting at the WaitForSingleObject call on the second
-             * semaphore below
-             */
-            ReleaseSemaphore(second, 1, NULL);
-        }
-        /* The system closes the handle automatically when the process terminates. 
-         * The semaphore object is destroyed when its last handle has been closed. 
-         */
-    }
-
-    if (second != NULL) {
-        /* Everything will wait here until the semaphore is released by the first process
-         * in the release call above. This will happen once the file has been deleted - thus
-         * ensuring synchronisation.
-         */
-        WaitForSingleObject(second, INFINITE);
-        ReleaseSemaphore(second, 1, NULL);
-    }
-
-    ret->h[0] = CreateMutexA(sec, TRUE, ret->name[0]);
-    error = GetLastError();
-    if (ret->h[0] != NULL && error == ERROR_ALREADY_EXISTS) {
-        do {
-            error = WaitForSingleObject(ret->h[0], INFINITE);
-        } while (error == WAIT_ABANDONED);
-    } else {
-        if (error == ERROR_ACCESS_DENIED) {
-            ret->h[0] = OpenMutexA(SYNCHRONIZE, TRUE, ret->name[0]);
-        }
-        if (ret->h[0] == NULL) {
-            ret->error = error;
-            return ret;
-        }
-    }
-
-    ret->h[1] = CreateFileA(ret->name[2], GENERIC_WRITE | GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            sec, CREATE_NEW, FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING, NULL);
-    error = GetLastError();
-    if (ret->h[1] == INVALID_HANDLE_VALUE && error == ERROR_FILE_EXISTS) {
-        ret->h[1] = CreateFileA(ret->name[2], GENERIC_WRITE | GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                sec, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING, NULL);
-        error = GetLastError();
-        if (ret->h[1] != INVALID_HANDLE_VALUE) {
-            opened = AM_TRUE;
-            size = GetFileSize(ret->h[1], NULL);
-        }
-    }
-
-    if (ret->h[1] == INVALID_HANDLE_VALUE || error != 0) {
-        CloseHandle(ret->h[0]);
-        ret->error = error;
-        am_shm_unlock(ret);
-        return ret;
-    }
-
-    if (!opened) {
-        ret->h[2] = CreateFileMappingA(ret->h[1], sec, PAGE_READWRITE,
-                (DWORD) ((size >> 32) & 0xFFFFFFFFul), (DWORD) (size & 0xFFFFFFFFul), ret->name[1]);
-        error = GetLastError();
-    } else {
-        ret->h[2] = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, TRUE, ret->name[1]);
-        error = GetLastError();
-        if (ret->h[2] == NULL && error == ERROR_FILE_NOT_FOUND) {
-            ret->h[2] = CreateFileMappingA(ret->h[1], sec, PAGE_READWRITE,
-                    (DWORD) ((size >> 32) & 0xFFFFFFFFul), (DWORD) (size & 0xFFFFFFFFul), ret->name[1]);
-            error = GetLastError();
-        }
-    }
-
-    if (ret->h[2] == NULL || (error != 0 && error != ERROR_ALREADY_EXISTS)) {
-        CloseHandle(ret->h[0]);
-        CloseHandle(ret->h[1]);
-        ret->error = error;
-        am_shm_unlock(ret);
-        return ret;
-    }
-
-    area = MapViewOfFile(ret->h[2], FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    error = GetLastError();
-    if (area == NULL || (error != 0 && error != ERROR_ALREADY_EXISTS)) {
-        CloseHandle(ret->h[0]);
-        CloseHandle(ret->h[1]);
-        CloseHandle(ret->h[2]);
-        ret->error = error;
-        am_shm_unlock(ret);
-        return ret;
-    }
-
-    ret->h[3] = CreateFileMappingA(INVALID_HANDLE_VALUE, sec, PAGE_READWRITE,
-            0, (DWORD) sizeof (uint64_t), ret->name[3]);
-    if (ret->h[3] == NULL) {
-        ret->error = GetLastError();
-        CloseHandle(ret->h[0]);
-        CloseHandle(ret->h[1]);
-        CloseHandle(ret->h[2]);
-        am_shm_unlock(ret);
-        return ret;
-    }
-    ret->global_size = MapViewOfFile(ret->h[3], FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    if (ret->global_size == NULL) {
-        ret->error = GetLastError();
-        CloseHandle(ret->h[0]);
-        CloseHandle(ret->h[1]);
-        CloseHandle(ret->h[2]);
-        CloseHandle(ret->h[3]);
-        am_shm_unlock(ret);
-        return ret;
-    }
-    *(ret->global_size) = ret->local_size = size;
 
 #else
 
@@ -954,8 +881,6 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
         pool->size = size;
         pool->max_size = max_size;
         pool->user_offset = 0;
-        pool->open = 1;
-
         initialise_freelist(pool);
         if (use_new_initialiser) {
             pool->lh.next = pool->lh.prev = 0;
@@ -972,7 +897,7 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
 
             add_to_freelist(pool, e);
         }
-
+        pool->open = 1;
     } else {
         pool->open++;
     }
@@ -999,10 +924,6 @@ static int am_shm_extend(am_shm_t *am, uint64_t usize) {
     uint64_t size, osize;
     struct mem_pool *pool;
     int rv = AM_SUCCESS;
-#ifdef _WIN32
-    SECURITY_DESCRIPTOR sec_descr;
-    SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
-#endif
 
     if (usize == 0 || am == NULL || am->pool == NULL) {
         return AM_EINVAL;
@@ -1021,14 +942,6 @@ static int am_shm_extend(am_shm_t *am, uint64_t usize) {
 
 #ifdef _WIN32
 
-    if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-            SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-        sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-        sec_attr.lpSecurityDescriptor = &sec_descr;
-        sec_attr.bInheritHandle = TRUE;
-        sec = &sec_attr;
-    }
-
     if (UnmapViewOfFile(am->pool) == 0) {
         am->error = GetLastError();
         return AM_ERROR;
@@ -1040,7 +953,7 @@ static int am_shm_extend(am_shm_t *am, uint64_t usize) {
     if (resize_file(am->h[1], size) == FALSE) {
         return AM_ERROR;
     }
-    am->h[2] = CreateFileMappingA(am->h[1], sec, PAGE_READWRITE,
+    am->h[2] = CreateFileMappingA(am->h[1], NULL, PAGE_READWRITE,
             (DWORD) ((size >> 32) & 0xFFFFFFFFul), (DWORD) (size & 0xFFFFFFFFul), NULL);
     am->error = GetLastError();
     if (am->h[2] == NULL) {

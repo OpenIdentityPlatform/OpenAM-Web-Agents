@@ -26,6 +26,10 @@
 #include "thread.h"
 #include "cmocka.h"
 
+#ifdef _WIN32
+#include <aclapi.h>
+#endif
+
 void am_net_init_ssl_reset(void);
 #ifdef _WIN32
 void am_worker_pool_init_reset(void);
@@ -49,6 +53,54 @@ static am_shm_t *open_config_segment(int instance, int new_segment) {
 }
 #endif
 
+#ifdef _WIN32
+static void assert_shared_access(HANDLE handle, SE_OBJECT_TYPE type, DWORD access) {
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PACL acl = NULL;
+    ACL_SIZE_INFORMATION info;
+    DWORD flags;
+    BYTE world_sid[SECURITY_MAX_SID_SIZE];
+    BYTE authenticated_sid[SECURITY_MAX_SID_SIZE];
+    DWORD world_size = sizeof(world_sid), authenticated_size = sizeof(authenticated_sid);
+    BOOL found = FALSE;
+
+    assert_true(CreateWellKnownSid(WinWorldSid, NULL, world_sid, &world_size));
+    assert_true(CreateWellKnownSid(WinAuthenticatedUserSid, NULL, authenticated_sid, &authenticated_size));
+    assert_true(GetHandleInformation(handle, &flags));
+    assert_int_equal(flags & HANDLE_FLAG_INHERIT, 0);
+    assert_int_equal(GetSecurityInfo(handle, type, DACL_SECURITY_INFORMATION,
+            NULL, NULL, &acl, NULL, &descriptor), ERROR_SUCCESS);
+    assert_non_null(acl);
+    assert_true(GetAclInformation(acl, &info, sizeof(info), AclSizeInformation));
+    for (DWORD i = 0; i < info.AceCount; i++) {
+        ACCESS_ALLOWED_ACE *ace;
+        assert_true(GetAce(acl, i, (void **) &ace));
+        assert_int_equal(ace->Header.AceType, ACCESS_ALLOWED_ACE_TYPE);
+        assert_false(EqualSid(&ace->SidStart, world_sid));
+        assert_false(EqualSid(&ace->SidStart, authenticated_sid));
+        if (ace->Mask == (access | READ_CONTROL)) {
+            found = TRUE;
+        }
+    }
+    assert_true(found);
+    LocalFree(descriptor);
+}
+
+static void check_windows_shared_access(int instance) {
+    int status;
+    am_shm_t *shm = am_shm_create(get_global_name(AM_CONFIG_SHM_NAME, instance),
+            4096, AM_FALSE, NULL, &status);
+    assert_non_null(shm);
+    assert_int_equal(shm->error, AM_SUCCESS);
+    assert_int_equal(shm->init, AM_FALSE);
+    assert_shared_access(shm->h[0], SE_KERNEL_OBJECT, SYNCHRONIZE);
+    assert_shared_access(shm->h[1], SE_FILE_OBJECT, FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE);
+    assert_shared_access(shm->h[2], SE_KERNEL_OBJECT, FILE_MAP_READ | FILE_MAP_WRITE);
+    assert_shared_access(shm->h[3], SE_KERNEL_OBJECT, FILE_MAP_READ | FILE_MAP_WRITE);
+    am_shm_shutdown(shm);
+}
+#endif
+
 void test_init_cleanup(void **state) {
     int instance = AM_DEFAULT_AGENT_ID;
     int clearup_count;
@@ -62,6 +114,7 @@ void test_init_cleanup(void **state) {
 
 #ifdef _WIN32
     assert_int_equal(am_init_worker(instance), AM_SUCCESS);
+    check_windows_shared_access(instance);
 #else
     assert_int_equal(am_init(instance), AM_SUCCESS);
     /* Keep a mapping open to test cleanup after the agent has stopped. */

@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -547,28 +548,31 @@ am_event_t *create_event() {
     return e;
 }
 
+#ifdef _WIN32
+am_event_t *create_named_event(const char *name, am_win_security_t *security) {
+    am_event_t *event = malloc(sizeof(*event));
+    DWORD error;
+    if (event == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    event->event = CreateEventExA(&security->attributes, name, CREATE_EVENT_MANUAL_RESET,
+            AM_WIN_EVENT_ACCESS | READ_CONTROL);
+    error = GetLastError();
+    if (event->event != NULL) {
+        if (error != ERROR_ALREADY_EXISTS) return event;
+        error = am_win_security_check(event->event, SE_KERNEL_OBJECT, security);
+        if (error == ERROR_SUCCESS) return event;
+        CloseHandle(event->event);
+    }
+    free(event);
+    SetLastError(error);
+    return NULL;
+}
+#else
 am_event_t *create_named_event(const char *name, void *sem) {
     am_event_t *e = malloc(sizeof (am_event_t));
     if (e != NULL) {
-#ifdef _WIN32
-        SECURITY_DESCRIPTOR sec_descr;
-        SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
-        if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-                SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-            sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-            sec_attr.lpSecurityDescriptor = &sec_descr;
-            sec_attr.bInheritHandle = TRUE;
-            sec = &sec_attr;
-        }
-        e->event = CreateEventA(sec, TRUE, FALSE, name);
-        if (e->event == NULL && GetLastError() == ERROR_ACCESS_DENIED) {
-            e->event = OpenEventA(SYNCHRONIZE, FALSE, name);
-        }
-        if (e->event == NULL) {
-            free(e);
-            e = NULL;
-        }
-#else
 #ifdef __APPLE__
         e->sem = (semaphore_t *) sem;
 #else
@@ -589,10 +593,10 @@ am_event_t *create_named_event(const char *name, void *sem) {
             return NULL;
         }
         e->allocated = AM_FALSE;
-#endif
     }
     return e;
 }
+#endif
 
 void set_event(am_event_t *e) {
     if (e != NULL) {
