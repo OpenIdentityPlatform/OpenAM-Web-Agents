@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdlib.h>
@@ -30,6 +31,7 @@
 #include "version.h"
 #include "am.h"
 #include "list.h"
+#include "varnish_post_file.h"
 
 #define THREAD_ID                 (void *)(uintptr_t)pthread_self()
 #define HTTP_HDR_CLEAR            1
@@ -598,12 +600,13 @@ static am_status_t set_custom_response(am_request_t *ar, const char *text, const
 static am_status_t get_request_body(am_request_t *ar) {
     static const char *thisfunc = "get_request_body():";
     struct request *req = (struct request *) ar->ctx;
-    size_t content_length, wrote, total_read = 0, tmp_sz = 0;
+    size_t content_length, total_read = 0, tmp_sz = 0;
     const char *content_length_s;
     char *body = NULL, *tmp_body, *tmp, *file_name = NULL;
     int bytes_read;
-    char *buf;
+    char *buf, *saved_file_name = NULL;
     FILE *fd = NULL;
+    am_status_t status;
     am_bool_t to_file = AM_FALSE, tmp_writes = AM_TRUE;
 
     if (req == NULL || req->ctx == NULL) return AM_EINVAL;
@@ -647,7 +650,8 @@ static am_status_t get_request_body(am_request_t *ar) {
                 content_length > REQ_DATA_BUFF_SZ ? REQ_DATA_BUFF_SZ : content_length);
         if (bytes_read <= 0) {
             AM_LOG_ERROR(ar->instance_id, "%s HTC_Read failure", thisfunc);
-            return AM_ERROR;
+            status = AM_ERROR;
+            goto discard;
         }
 
         content_length -= bytes_read;
@@ -680,6 +684,8 @@ static am_status_t get_request_body(am_request_t *ar) {
         if (!tmp_writes) {
             /* no more temp buffer screening - write data directly into a file (heap buffer) */
             if (to_file) {
+                const char *data = buf;
+                size_t size = bytes_read;
 
                 if (fd == NULL) {
                     char key[37];
@@ -696,7 +702,7 @@ static am_status_t get_request_body(am_request_t *ar) {
                         return AM_ENOMEM;
                     }
 
-                    fd = fopen(file_name, "a");
+                    fd = open_post_preservation_file(file_name);
                     if (fd == NULL) {
                         AM_LOG_ERROR(ar->instance_id, "%s unable to open POST preservation file: %s (%d)",
                                 thisfunc, file_name, errno);
@@ -706,20 +712,17 @@ static am_status_t get_request_body(am_request_t *ar) {
 
                 if (tmp_sz > 0) {
                     /* write down whatever we have stored in the temp buffer */
-                    wrote = fwrite(tmp, 1, tmp_sz, fd);
-                    total_read += tmp_sz;
+                    data = tmp;
+                    size = tmp_sz;
                     tmp_sz = 0;
-                } else {
-                    wrote = fwrite(buf, 1, bytes_read, fd);
-                    total_read += bytes_read;
                 }
-                if (ferror(fd)) {
-                    fclose(fd);
-                    unlink(file_name);
+                if (fwrite(data, 1, size, fd) != size || ferror(fd)) {
                     AM_LOG_ERROR(ar->instance_id, "%s unable to write to POST preservation file: %s",
                             thisfunc, file_name);
-                    return AM_FILE_ERROR;
+                    status = AM_FILE_ERROR;
+                    goto discard;
                 }
+                total_read += size;
 
             } else {
 
@@ -747,15 +750,38 @@ static am_status_t get_request_body(am_request_t *ar) {
     }
 
     if (fd != NULL) {
-        fclose(fd);
+        int close_status = fclose(fd);
+        fd = NULL;
+        if (close_status != 0) {
+            AM_LOG_ERROR(ar->instance_id, "%s unable to close POST preservation file: %s (%d)",
+                    thisfunc, file_name, errno);
+            status = AM_FILE_ERROR;
+            goto discard;
+        }
+        saved_file_name = strdup(file_name);
+        if (saved_file_name == NULL) {
+            AM_LOG_ERROR(ar->instance_id, "%s memory allocation failure", thisfunc);
+            status = AM_ENOMEM;
+            goto discard;
+        }
     }
 
     ar->post_data = body;
-    ar->post_data_fn = ISVALID(file_name) ? strdup(file_name) : NULL;
+    ar->post_data_fn = saved_file_name;
     ar->post_data_sz = total_read;
     AM_LOG_DEBUG(ar->instance_id, "%s processed %ld bytes\n%s",
             thisfunc, total_read, ISVALID(body) ? body : LOGEMPTY(file_name));
     return AM_SUCCESS;
+
+discard:
+    if (fd != NULL) {
+        fclose(fd);
+    }
+    if (file_name != NULL) {
+        unlink(file_name);
+    }
+    am_free(body);
+    return status;
 }
 
 static am_status_t set_request_body(am_request_t *ar) {

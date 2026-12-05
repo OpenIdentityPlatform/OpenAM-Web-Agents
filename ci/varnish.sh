@@ -85,6 +85,7 @@ if ! "$server" -C -n "$work/instance" -p "vmod_dir=$package/lib" \
     exit 1
 fi
 grep -F "\"$package/lib/libvmod_am.so\"" "$work/vcl.log"
+python3 tests/package_varnish_pdp.py "$server" "$package"
 if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
     python3 ci/linux/check-package.py x64 "$package" "$server" --version "$version" \
         --library-dir "$work/install/lib/varnish" --varnish-vcl "$package/config/agent.vcl.template"
