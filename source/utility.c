@@ -2413,7 +2413,11 @@ static int next_agent_id(DIR *dir) {
         if (strncasecmp(entry->d_name, "agent_", 6) != 0 ||
                 !isdigit((unsigned char) entry->d_name[6])) continue;
         id = strtol(entry->d_name + 6, &end, 10);
-        if (*end == '\0' && errno != ERANGE && id <= INT_MAX && id > highest) highest = id;
+        if (*end != '\0' || errno == ERANGE) continue;
+#if LONG_MAX > INT_MAX
+        if (id > INT_MAX) continue;
+#endif
+        if (id > highest) highest = id;
     }
     if (highest == INT_MAX) {
         errno = EOVERFLOW;
