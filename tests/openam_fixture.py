@@ -147,6 +147,7 @@ def main(command):
         url = "%s://127.0.0.1:%d/am" % (scheme, server.server_port)
         env = dict(os.environ, AM_TEST_OPENAM_URL=url, AM_TEST_RECEIVE_URL=url + "/receive",
                    AM_TEST_AGENT_USER="fixture-agent", AM_TEST_AGENT_PASSWORD=password, AM_TEST_AGENT_REALM="/")
+        env["AM_TEST_OPENAM_FIXTURE"] = "1"
         env.setdefault("AM_MAX_SESSION_CACHE_SIZE", str(64 * 1024 * 1024))
         env.setdefault("AM_MAX_SHARED_POOL_SIZE", str(128 * 1024 * 1024))
         thread = threading.Thread(target=server.serve_forever)

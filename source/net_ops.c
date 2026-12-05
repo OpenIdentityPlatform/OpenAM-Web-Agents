@@ -1196,7 +1196,7 @@ int am_agent_logout(unsigned long instance_id, const char *openam, const char *t
         if (post != NULL) {
             AM_LOG_DEBUG(instance_id, "%s sending request:\n%s", thisfunc, post);
             if (options != NULL && options->log != NULL) {
-                options->log("%s sending %d bytes to %s/authservice", thisfunc, post_sz, conn->url);
+                options->log("%s sending %d bytes to authservice", thisfunc, (int) post_sz);
             }
             status = am_net_write(conn, post, post_sz);
             free(post);
@@ -1383,7 +1383,7 @@ int am_url_validate(unsigned long instance_id, const char* url, am_net_options_t
     if (get != NULL) {
         AM_LOG_DEBUG(instance_id, "%s sending request:\n%s", thisfunc, get);
         if (options != NULL && options->log != NULL) {
-            options->log("%s sending %d bytes (HEAD)", thisfunc, get_sz);
+            options->log("%s sending %d bytes (HEAD)", thisfunc, (int) get_sz);
         }
         status = am_net_write(conn, get, get_sz);
         free(get);

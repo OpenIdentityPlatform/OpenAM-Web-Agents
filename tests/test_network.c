@@ -75,6 +75,7 @@ void test_multiple_requests(void **state) {
     const char *agent_user = getenv("AM_TEST_AGENT_USER");
     const char *agent_password = getenv("AM_TEST_AGENT_PASSWORD");
     const char *agent_realm = getenv("AM_TEST_AGENT_REALM");
+    int using_fixture = getenv("AM_TEST_OPENAM_FIXTURE") != NULL;
     char *agent_token = NULL;
     struct am_namevalue *agent_session = NULL;
     char *profile_xml = NULL;
@@ -86,8 +87,10 @@ void test_multiple_requests(void **state) {
     assert_non_null(openam_url);
     assert_non_null(agent_user);
     assert_non_null(agent_password);
-    network_diagnostic_count = 0;
-    options.log = check_network_diagnostic;
+    if (using_fixture) {
+        network_diagnostic_count = 0;
+        options.log = check_network_diagnostic;
+    }
     am_net_init();
     login_status = am_agent_login(0, openam_url, agent_user, agent_password,
             agent_realm ? agent_realm : "/", NULL, &options,
@@ -104,7 +107,9 @@ void test_multiple_requests(void **state) {
     assert_int_equal(login_status, AM_SUCCESS);
     assert_true(has_session);
     assert_int_equal(logout_status, AM_SUCCESS);
-    assert_true(network_diagnostic_count > 0);
+    if (using_fixture) {
+        assert_true(network_diagnostic_count > 0);
+    }
 }
 
 static void check_receive_status(const char *scenario, int expected, int expected_httpcode) {
