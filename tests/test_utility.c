@@ -882,6 +882,97 @@ void test_copy_empty_file(void **state) {
     assert_int_equal(loaded_sz, 0);
 }
 
+void test_load_file_binary(void **state) {
+    char name[64];
+    const unsigned char expected[] = {'a', 0, 'b'};
+    size_t size = 0;
+    char *data;
+
+    uuid(name, sizeof (name));
+    assert_int_equal(write_file(name, expected, sizeof (expected)), sizeof (expected));
+    data = load_file(name, &size);
+    assert_non_null(data);
+    assert_int_equal(size, sizeof (expected));
+    assert_memory_equal(data, expected, sizeof (expected));
+    assert_int_equal(data[size], '\0');
+    free(data);
+    assert_int_equal(am_delete_file(name), 0);
+    assert_null(load_file(name, &size));
+    assert_int_equal(size, sizeof (expected));
+}
+
+void test_make_path_reports_failure(void **state) {
+    char root[64], file[128], child[128];
+
+    uuid(root, sizeof (root));
+    snprintf(file, sizeof (file), "%s/file", root);
+    snprintf(child, sizeof (child), "%s/file/child", root);
+    assert_int_equal(am_make_path(root, NULL), 0);
+    assert_int_equal(write_file(file, "x", 1), 1);
+    assert_int_not_equal(am_make_path(file, NULL), 0);
+    assert_int_not_equal(am_make_path(child, NULL), 0);
+    assert_int_equal(am_make_path(root, NULL), 0);
+    assert_int_equal(am_delete_directory(root), 0);
+}
+
+void test_delete_file_keeps_directories(void **state) {
+    char root[64], child[128], file[192];
+
+    uuid(root, sizeof (root));
+    snprintf(child, sizeof (child), "%s/child", root);
+    snprintf(file, sizeof (file), "%s/child/file", root);
+    assert_int_equal(am_make_path(child, NULL), 0);
+    assert_int_equal(write_file(file, "x", 1), 1);
+    assert_int_not_equal(am_delete_file(child), 0);
+    assert_int_equal(am_delete_file(file), 0);
+    assert_int_equal(write_file(file, "x", 1), 1);
+    assert_int_equal(am_delete_directory(root), 0);
+    assert_false(file_exists(file));
+}
+
+void test_create_agent_dir_layout(void **state) {
+    char root[64], child[192];
+    char *path = NULL, *name = NULL;
+    struct stat st;
+    const char *parts[] = {"config", "logs", "logs/debug", "logs/audit"};
+    size_t i;
+    int status;
+#ifndef _WIN32
+    uid_t uid = geteuid();
+    gid_t gid = getegid();
+    mode_t mask;
+#endif
+
+    uuid(root, sizeof (root));
+    assert_int_equal(am_make_path(root, NULL), 0);
+#ifdef _WIN32
+    status = am_create_agent_dir(FILE_PATH_SEP, root, &path, &name, NULL, NULL, NULL);
+#else
+    assert_int_equal(chmod(root, 0700), 0);
+    mask = umask(0);
+    status = am_create_agent_dir(FILE_PATH_SEP, root, &path, &name, &uid, &gid, NULL);
+    umask(mask);
+#endif
+    assert_int_equal(status, AM_SUCCESS);
+    assert_string_equal(name, "agent_1");
+    for (i = 0; i < sizeof (parts) / sizeof (parts[0]); i++) {
+        snprintf(child, sizeof (child), "%s/%s", path, parts[i]);
+        assert_int_equal(stat(child, &st), 0);
+        assert_true(S_ISDIR(st.st_mode));
+#ifndef _WIN32
+        assert_int_equal(st.st_uid, uid);
+        assert_int_equal(st.st_gid, gid);
+        assert_int_equal(st.st_mode & (0777 | S_ISVTX), 0750);
+#endif
+    }
+    AM_FREE(path, name);
+
+    assert_int_equal(am_create_agent_dir(FILE_PATH_SEP, root, NULL, &name, NULL, NULL, NULL), AM_SUCCESS);
+    assert_string_equal(name, "agent_2");
+    free(name);
+    assert_int_equal(am_delete_directory(root), 0);
+}
+
 void test_url_encoding(void **state) {
     char agent3_input1[] = "~a!a@a#a$a%a^a&";
     char agent3_output1[] = "%7Ea%21a%40a%23a%24a%25a%5Ea%26";
