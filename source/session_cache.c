@@ -444,10 +444,10 @@ int am_cache_shutdown() {
 }
 
 void am_cache_destroy() {
-    #ifdef UNIT_TEST
-    cache_initialise(AM_DEFAULT_AGENT_ID);
-    #endif
     cache_shutdown(AM_TRUE);
+#ifdef UNIT_TEST
+    cache_cleanup(AM_DEFAULT_AGENT_ID);
+#endif
 }
 
 int am_cache_cleanup(int instance) {
