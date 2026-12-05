@@ -27,6 +27,9 @@
 #ifndef _WIN32
 #include <libgen.h>
 #endif
+#ifdef SOLARIS
+#include <sys/acl.h>
+#endif
 #if defined(AIX)
 #include <sys/ldr.h>
 
@@ -354,6 +357,7 @@ static am_bool_t should_rotate_time(uint64_t ct) {
 #define file_open(name) open(name, O_CREAT | O_WRONLY | O_APPEND, S_IWUSR | S_IRUSR | S_IRGRP)
 #define file_close close
 #define file_fstat fstat
+#define file_seek lseek
 #define file_stat_struct struct stat
 #define LOG_LINE_END "\n"
 #endif
@@ -469,7 +473,7 @@ static int log_write_all(int fd, const char *data, unsigned int size) {
     return 0;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(SOLARIS) || defined(UNIT_TEST)
 static int log_copy_snapshot(int source, int archive, uint64_t remaining) {
     char buffer[8192];
 
@@ -495,7 +499,9 @@ static int log_copy_snapshot(int source, int archive, uint64_t remaining) {
     }
     return 0;
 }
+#endif
 
+#ifdef _WIN32
 static int log_single_link(int fd) {
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle((HANDLE) _get_osfhandle(fd), &info)) {
@@ -607,11 +613,11 @@ static void log_close_source(int *file_handle) {
     errno = error;
 }
 
-static int log_open_staging(int parent, const char *name) {
+static int log_open_staging(int parent, const char *name, am_bool_t create) {
     struct stat st;
     int fd, error;
 
-    if (mkdirat(parent, name, 0700) != 0 && errno != EEXIST) {
+    if (create && mkdirat(parent, name, 0700) != 0 && errno != EEXIST) {
         return -1;
     }
     fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -638,34 +644,277 @@ static int log_open_staging(int parent, const char *name) {
 #define LOG_DIRECTORY_SEARCH O_RDONLY
 #endif
 
+struct log_rotation {
+    int parent;
+    int staging;
+    int lock;
+    char *path;
+    const char *name;
+};
+
 static am_bool_t log_same_file(const struct stat *first, const struct stat *second) {
     return first->st_dev == second->st_dev && first->st_ino == second->st_ino;
 }
 
-static int log_rotate_staged(const char *file_name, int *file_handle, const struct stat *snapshot) {
-    char archive_name[LOG_ARCHIVE_NAME_SIZE];
-    char staging_name[64], pending[64], probe[sizeof (pending) + sizeof (".link")];
-    char *path = strdup(file_name), *name;
-    const char *directory = ".";
-    struct stat entry, target, staged;
-    int parent = -1, staging = -1, placeholder;
-    int result = -1, error;
+static void log_close_rotation(struct log_rotation *rotation) {
+    int error = errno;
+    if (rotation->lock != -1) close(rotation->lock);
+    if (rotation->staging != -1) close(rotation->staging);
+    if (rotation->parent != -1) close(rotation->parent);
+    free(rotation->path);
+    errno = error;
+}
 
-    if (path == NULL) {
-        return -1;
-    }
-    name = strrchr(path, '/');
+static int log_open_rotation(struct log_rotation *rotation, const char *file_name, am_bool_t create) {
+    char staging_name[64], *name;
+    const char *directory = ".";
+    struct flock lock = {0};
+    int staging_root, error;
+
+    rotation->path = strdup(file_name);
+    if (rotation->path == NULL) return -1;
+    name = strrchr(rotation->path, '/');
     if (name == NULL) {
-        name = path;
+        name = rotation->path;
     } else {
-        directory = name == path ? "/" : path;
+        directory = name == rotation->path ? "/" : rotation->path;
         *name++ = '\0';
     }
-    parent = open(directory, LOG_DIRECTORY_SEARCH | O_DIRECTORY | O_CLOEXEC);
-    if (parent == -1) goto done;
+    if (*name == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    rotation->name = name;
+    rotation->parent = open(directory, LOG_DIRECTORY_SEARCH | O_DIRECTORY | O_CLOEXEC);
+    if (rotation->parent == -1) return -1;
 
-    if (fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) != 0 ||
-            fstatat(parent, name, &target, 0) != 0) {
+    snprintf(staging_name, sizeof (staging_name), ".openam-rotation-%lu", (unsigned long) geteuid());
+    staging_root = log_open_staging(rotation->parent, staging_name, create);
+    if (staging_root == -1) return -1;
+    rotation->staging = log_open_staging(staging_root, name, create);
+    error = errno;
+    close(staging_root);
+    errno = error;
+    if (rotation->staging == -1) return -1;
+
+    /* The lock is released on process exit. Never remove its directory entry. */
+    rotation->lock = openat(rotation->staging, "lock", O_CREAT | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
+    if (rotation->lock == -1) return -1;
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    return fcntl(rotation->lock, F_SETLK, &lock);
+}
+
+static int log_publish_staged(const struct log_rotation *rotation, const char *staged_name,
+        const struct stat *staged) {
+    char archive_name[LOG_ARCHIVE_NAME_SIZE];
+    struct stat archive;
+
+    for (unsigned int idx = 1; idx != 0; ++idx) {
+        if (log_archive_name(archive_name, sizeof (archive_name), rotation->name, idx) != 0) return -1;
+        if (linkat(rotation->staging, staged_name, rotation->parent, archive_name, 0) == 0) return 0;
+        if (errno != EEXIST) return -1;
+        /* A process may have published this inode before it could remove the pending name. */
+        if (staged != NULL && fstatat(rotation->parent, archive_name, &archive, AT_SYMLINK_NOFOLLOW) == 0 &&
+                log_same_file(staged, &archive)) return 0;
+    }
+    errno = EOVERFLOW;
+    return -1;
+}
+
+static int log_restore_pending(const struct log_rotation *rotation) {
+    if (linkat(rotation->staging, "pending", rotation->parent, rotation->name, 0) != 0) return -1;
+    return unlinkat(rotation->staging, "pending", 0);
+}
+
+static am_bool_t log_pending_is_archived(const struct log_rotation *rotation, const struct stat *pending) {
+    const size_t length = strlen(rotation->name);
+    struct dirent *entry;
+    struct stat archive;
+    am_bool_t found = AM_FALSE;
+    int fd;
+    DIR *dir;
+
+    if (pending->st_nlink <= 1) return AM_FALSE;
+    fd = openat(rotation->parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd == -1) return AM_FALSE;
+    dir = fdopendir(fd);
+    if (dir == NULL) {
+        close(fd);
+        return AM_FALSE;
+    }
+    while ((entry = readdir(dir)) != NULL) {
+        const char *suffix;
+
+        if (strncmp(entry->d_name, rotation->name, length) != 0 || entry->d_name[length] != '.') continue;
+        suffix = entry->d_name + length + 1;
+        if (*suffix < '1' || *suffix > '9' || suffix[strspn(suffix, "0123456789")] != '\0') continue;
+        if (fstatat(rotation->parent, entry->d_name, &archive, AT_SYMLINK_NOFOLLOW) == 0 &&
+                log_same_file(&archive, pending)) {
+            found = AM_TRUE;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static int log_remove_probe(const struct log_rotation *rotation) {
+    return unlinkat(rotation->staging, "probe", 0) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+/* Recognize the empty destination if a worker stopped before moving the active name. */
+static int log_remove_reservation(const struct log_rotation *rotation, const struct stat *pending) {
+    struct stat reserved;
+    am_bool_t placeholder;
+
+    if (fstatat(rotation->staging, "reservation", &reserved, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    placeholder = pending != NULL && log_same_file(&reserved, pending);
+    if (placeholder && unlinkat(rotation->staging, "pending", 0) != 0) return -1;
+    if (unlinkat(rotation->staging, "reservation", 0) != 0) return -1;
+    return placeholder;
+}
+
+/* A pending entry keeps the original inode or symlink reachable until publication. */
+static int log_recover_rotation(const struct log_rotation *rotation) {
+    struct stat pending, active, probe;
+    int reservation;
+
+    if (fstatat(rotation->staging, "pending", &pending, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT || log_remove_reservation(rotation, NULL) != 0) return -1;
+        return log_remove_probe(rotation);
+    }
+    reservation = log_remove_reservation(rotation, &pending);
+    if (reservation < 0) return -1;
+    if (reservation > 0) return log_remove_probe(rotation);
+    /* A previous worker may have restored the active name before it could remove pending. */
+    if (fstatat(rotation->parent, rotation->name, &active, AT_SYMLINK_NOFOLLOW) == 0 &&
+            log_same_file(&pending, &active)) {
+        return unlinkat(rotation->staging, "pending", 0);
+    }
+    /* A worker interrupted before validating its rename leaves the preflight inode here. */
+    if (fstatat(rotation->staging, "probe", &probe, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!log_same_file(&pending, &probe)) {
+            return log_restore_pending(rotation);
+        }
+        if (unlinkat(rotation->staging, "probe", 0) != 0) return -1;
+        --pending.st_nlink;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    if (log_pending_is_archived(rotation, &pending) || log_publish_staged(rotation, "pending", &pending) == 0) {
+        return unlinkat(rotation->staging, "pending", 0);
+    }
+    /* If the archive cannot be published, retry from the active name when it is still free. */
+    return log_restore_pending(rotation);
+}
+
+static void log_recover_pending(const char *file_name) {
+    struct log_rotation rotation = {-1, -1, -1, NULL, NULL};
+    int result = log_open_rotation(&rotation, file_name, AM_FALSE);
+
+    if ((result != 0 && errno != ENOENT) ||
+            (result == 0 && log_recover_rotation(&rotation) != 0)) {
+        fprintf(stderr, "log_file_write(): could not recover rotation for %s (error: %d)\n", file_name, errno);
+    }
+    log_close_rotation(&rotation);
+}
+
+#if defined(SOLARIS) || defined(UNIT_TEST)
+static int log_copy_permissions(int reader, int archive, const struct stat *snapshot) {
+    struct stat target;
+#ifdef SOLARIS
+    acl_t *acl = NULL;
+    int result, error;
+#else
+    (void) reader;
+#endif
+
+    if (fstat(archive, &target) != 0 ||
+            (target.st_gid != snapshot->st_gid && fchown(archive, (uid_t) -1, snapshot->st_gid) != 0)) {
+        return -1;
+    }
+#ifdef SOLARIS
+    /* Copy the Solaris ACL, including a trivial ACL that replaces inherited entries. */
+    if (facl_get(reader, 0, &acl) != 0) return -1;
+    if (acl != NULL) {
+        result = facl_set(archive, acl);
+        error = errno;
+        acl_free(acl);
+        errno = error;
+        return result;
+    }
+#endif
+    return fchmod(archive, snapshot->st_mode & 0777);
+}
+
+static int log_check_copy_source(const struct log_rotation *rotation, int source, const struct stat *snapshot) {
+    struct stat current, active;
+
+    if (fstat(source, &current) != 0 ||
+            fstatat(rotation->parent, rotation->name, &active, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    if (!log_same_file(&active, snapshot) || current.st_size != snapshot->st_size ||
+            current.st_nlink != 1 || current.st_mtime != snapshot->st_mtime ||
+            current.st_ctime != snapshot->st_ctime) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return 0;
+}
+
+/* Used only if linking the original is denied and it can be opened for reading. */
+static int log_rotate_copy(const struct log_rotation *rotation, int source, const struct stat *snapshot) {
+    struct stat current;
+    int reader, archive = -1, result = -1, error;
+
+    if (snapshot->st_nlink != 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    reader = openat(rotation->parent, rotation->name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (reader == -1) return -1;
+    if (fstat(reader, &current) != 0) goto done;
+    if (!log_same_file(&current, snapshot)) {
+        errno = EAGAIN;
+        goto done;
+    }
+
+    if (unlinkat(rotation->staging, "copy", 0) != 0 && errno != ENOENT) goto done;
+    archive = openat(rotation->staging, "copy", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (archive == -1) goto done;
+    if (log_copy_snapshot(reader, archive, snapshot->st_size) != 0 ||
+            log_copy_permissions(reader, archive, snapshot) != 0 || fsync(archive) != 0) goto done;
+    /* Copy and truncate requires one writer. Keep the active file if it changed during rotation. */
+    if (log_check_copy_source(rotation, source, snapshot) != 0 ||
+            log_publish_staged(rotation, "copy", NULL) != 0 ||
+            log_check_copy_source(rotation, source, snapshot) != 0) goto done;
+    result = ftruncate(source, 0);
+
+done:
+    error = errno;
+    if (archive != -1) {
+        close(archive);
+        if (unlinkat(rotation->staging, "copy", 0) != 0) {
+            fprintf(stderr, "log_file_rotate(): could not clean staged copy for %s (error: %d)\n",
+                    rotation->name, errno);
+        }
+    }
+    close(reader);
+    errno = error;
+    return result;
+}
+#endif
+
+static int log_rotate_staged(const char *file_name, int *file_handle, const struct stat *snapshot) {
+    struct log_rotation rotation = {-1, -1, -1, NULL, NULL};
+    struct stat entry, target, staged;
+    int result = -1, error, reserved;
+
+    if (log_open_rotation(&rotation, file_name, AM_TRUE) != 0 || log_recover_rotation(&rotation) != 0) goto done;
+    if (fstatat(rotation.parent, rotation.name, &entry, AT_SYMLINK_NOFOLLOW) != 0 ||
+            fstatat(rotation.parent, rotation.name, &target, 0) != 0) {
         if (errno == ENOENT) log_close_source(file_handle);
         goto done;
     }
@@ -676,78 +925,68 @@ static int log_rotate_staged(const char *file_name, int *file_handle, const stru
         goto done;
     }
 
-    /* Keep the staging directory for future rotations and for recovery after a failed rollback. */
-    snprintf(staging_name, sizeof (staging_name), ".openam-rotation-%lu", (unsigned long) geteuid());
-    staging = log_open_staging(parent, staging_name);
-    if (staging == -1) goto done;
-
-    uuid(pending, sizeof (pending));
-    placeholder = openat(staging, pending, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    if (placeholder == -1) goto done;
-    close(placeholder);
-
     /* Verify hard-link support and permissions before moving the active name. */
-    snprintf(probe, sizeof (probe), "%s.link", pending);
-    if (linkat(parent, name, staging, probe, 0) != 0) {
-        error = errno;
-        if (error == ENOENT) log_close_source(file_handle);
-        goto remove_pending;
+    if (linkat(rotation.parent, rotation.name, rotation.staging, "probe", 0) != 0) {
+#if defined(SOLARIS) || defined(UNIT_TEST)
+        if (S_ISREG(entry.st_mode) && (errno == EPERM || errno == EACCES)) {
+            result = log_rotate_copy(&rotation, *file_handle, snapshot);
+            goto done;
+        }
+#endif
+        if (errno == ENOENT) log_close_source(file_handle);
+        goto done;
     }
     error = 0;
-    if (fstatat(staging, probe, &staged, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (fstatat(rotation.staging, "probe", &staged, AT_SYMLINK_NOFOLLOW) != 0) {
         error = errno;
     } else if (!log_same_file(&staged, &entry)) {
         error = EAGAIN;
     }
-    if (unlinkat(staging, probe, 0) != 0 && error == 0) error = errno;
-    if (error != 0) goto remove_pending;
-
-    /* Move the directory entry, preserving the inode or symbolic link as rename does. */
-    if (renameat(parent, name, staging, pending) != 0) {
-        error = errno;
-        if (error == ENOENT) log_close_source(file_handle);
-        goto remove_pending;
-    }
-    log_close_source(file_handle);
-
-    if (fstatat(staging, pending, &staged, AT_SYMLINK_NOFOLLOW) != 0) {
-        error = errno;
-    } else if (!log_same_file(&staged, &entry)) {
-        error = EAGAIN;
-    } else {
-        for (unsigned int idx = 1; idx != 0; ++idx) {
-            if (log_archive_name(archive_name, sizeof (archive_name), name, idx) != 0) break;
-            if (linkat(staging, pending, parent, archive_name, 0) == 0) {
-                result = 0;
-                error = 0;
-                goto remove_pending;
-            }
-            if (errno != EEXIST) break;
-        }
-        error = errno;
-    }
-
-    /* Restore the active name only if no one has recreated it. Retain the inode on failure. */
-    if (linkat(staging, pending, parent, name, 0) != 0) {
-        fprintf(stderr, "log_file_rotate(): retained log in %s/%s/%s (restore error: %d)\n",
-                directory, staging_name, pending, errno);
+    if (error != 0) {
+        unlinkat(rotation.staging, "probe", 0);
         errno = error;
         goto done;
     }
 
-remove_pending:
-    if (unlinkat(staging, pending, 0) != 0) {
-        fprintf(stderr, "log_file_rotate(): could not clean up %s/%s/%s (error: %d)\n",
-                directory, staging_name, pending, errno);
+    /* A regular destination prevents a directory from being moved into staging. */
+    reserved = openat(rotation.staging, "reservation", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (reserved == -1) goto done;
+    close(reserved);
+    if (linkat(rotation.staging, "reservation", rotation.staging, "pending", 0) != 0) goto done;
+
+    /* Preserve the original inode or symlink, including for write-only logs. */
+    if (renameat(rotation.parent, rotation.name, rotation.staging, "pending") != 0) {
+        error = errno;
+        if (log_recover_rotation(&rotation) != 0) {
+            fprintf(stderr, "log_file_rotate(): retained pending rotation for %s (error: %d)\n", file_name, errno);
+        }
+        errno = error;
+        log_close_source(file_handle);
+        goto done;
+    }
+    log_close_source(file_handle);
+
+    if (fstatat(rotation.staging, "pending", &staged, AT_SYMLINK_NOFOLLOW) != 0) {
+        error = errno;
+    } else if (!log_same_file(&staged, &entry)) {
+        error = EAGAIN;
+    } else if (unlinkat(rotation.staging, "reservation", 0) != 0 ||
+            unlinkat(rotation.staging, "probe", 0) != 0) {
+        error = errno;
+    } else if (log_publish_staged(&rotation, "pending", NULL) == 0) {
+        result = 0;
+        error = 0;
+    } else {
+        error = errno;
+    }
+    /* Restore the active name only if it is free. Otherwise recover on the next open. */
+    if ((result == 0 ? unlinkat(rotation.staging, "pending", 0) : log_restore_pending(&rotation)) != 0) {
+        fprintf(stderr, "log_file_rotate(): retained pending rotation for %s (error: %d)\n", file_name, errno);
     }
     errno = error;
 
 done:
-    error = errno;
-    if (staging != -1) close(staging);
-    if (parent != -1) close(parent);
-    free(path);
-    errno = error;
+    log_close_rotation(&rotation);
     return result;
 }
 
@@ -842,6 +1081,7 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
             file_created = time(NULL);
         }
 #else
+        log_recover_pending(file_name);
         file_handle = file_open(file_name);
 #endif
         status = errno;

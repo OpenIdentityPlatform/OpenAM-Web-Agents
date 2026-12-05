@@ -1269,10 +1269,10 @@ static am_bool_t license_already_accepted(void) {
 #endif
 }
 
-static am_bool_t record_license_acceptance(void) {
+static am_bool_t record_license_acceptance(am_bool_t change_owner) {
     int fd;
 
-    if (am_make_instance_path(instance_path, install_log) != 0) return AM_FALSE;
+    if (am_make_instance_path(instance_path, change_owner, install_log) != 0) return AM_FALSE;
     /* Acceptance is recorded by the existence of the marker. */
 #ifdef _WIN32
     fd = _open(license_tracker_path, _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE);
@@ -1288,7 +1288,8 @@ static am_bool_t record_license_acceptance(void) {
 static void install_interactive(int argc, char **argv) {
     int rv;
     int iis_status = 0;
-    am_bool_t lic_accepted = AM_FALSE, validated = AM_FALSE, am_validation_skipped = AM_FALSE;
+    am_bool_t lic_accepted = AM_FALSE, record_license = AM_FALSE;
+    am_bool_t validated = AM_FALSE, am_validation_skipped = AM_FALSE;
     char* input = NULL;
     char* agent_token = NULL;
     char lic_file_path[AM_URI_SIZE];
@@ -1353,10 +1354,8 @@ static void install_interactive(int argc, char **argv) {
         }
         input = prompt_and_read("Do you completely agree with all the terms and conditions \n"
                 "of this License Agreement (yes/no): [no]:");
-        if (ISVALID(input) && strcasecmp(input, "yes") == 0 &&
-                record_license_acceptance()) {
-            install_log("license accepted");
-            lic_accepted = AM_TRUE;
+        if (ISVALID(input) && strcasecmp(input, "yes") == 0) {
+            record_license = lic_accepted = AM_TRUE;
         }
         am_free(input);
     } else {
@@ -1551,6 +1550,17 @@ static void install_interactive(int argc, char **argv) {
             }
         }
     } while (error == AM_TRUE);
+
+    if (record_license) {
+        if (!record_license_acceptance(uid != NULL)) {
+            fprintf(stderr, "\nFailed to record license acceptance.\n");
+            exit_status = EXIT_FAILURE;
+            AM_FREE(uid, gid);
+            am_net_options_delete(&net_options);
+            return;
+        }
+        install_log("license accepted");
+    }
 
     am_bool_t outer_loop = AM_TRUE;
 
@@ -1998,7 +2008,7 @@ static void install_interactive(int argc, char **argv) {
  */
 static void install_silent(int argc, char** argv) {
     char lic_file_path[AM_URI_SIZE];
-    am_bool_t lic_accepted = AM_FALSE, am_validation_skipped = AM_FALSE;
+    am_bool_t lic_accepted = AM_FALSE, record_license = AM_FALSE, am_validation_skipped = AM_FALSE;
 
     install_log("%s for %s server silent installation", DESCRIPTION,
             am_container_str(instance_type));
@@ -2020,13 +2030,7 @@ static void install_silent(int argc, char** argv) {
     } else if ((argc > 8 && strcasecmp(argv[8], "--acceptLicence") == 0) ||
             (argc > 9 && strcasecmp(argv[9], "--acceptLicence") == 0) ||
             (argc > 10 && strcasecmp(argv[10], "--acceptLicence") == 0)) {
-        if (!record_license_acceptance()) {
-            fprintf(stderr, "\nFailed to record license acceptance.\n");
-            exit_status = EXIT_FAILURE;
-            return;
-        }
-        lic_accepted = AM_TRUE;
-        install_log("license accepted with --acceptLicence option");
+        record_license = lic_accepted = AM_TRUE;
     } else {
         /* display a license */
         char *input, *lic_data = load_file(lic_file_path, NULL);
@@ -2036,10 +2040,8 @@ static void install_silent(int argc, char** argv) {
         }
         input = prompt_and_read("Do you completely agree with all the terms and conditions \n"
                 "of this License Agreement (yes/no): [no]:");
-        if (ISVALID(input) && strcasecmp(input, "yes") == 0 &&
-                record_license_acceptance()) {
-            install_log("license accepted");
-            lic_accepted = AM_TRUE;
+        if (ISVALID(input) && strcasecmp(input, "yes") == 0) {
+            record_license = lic_accepted = AM_TRUE;
         }
         am_free(input);
     }
@@ -2089,6 +2091,16 @@ static void install_silent(int argc, char** argv) {
                 uid = NULL;
                 gid = NULL;
             }
+        }
+
+        if (record_license) {
+            if (!record_license_acceptance(uid != NULL)) {
+                fprintf(stderr, "\nFailed to record license acceptance.\n");
+                exit_status = EXIT_FAILURE;
+                AM_FREE(uid, gid);
+                return;
+            }
+            install_log("license accepted");
         }
 
         agent_password = load_file(argv[7], NULL);

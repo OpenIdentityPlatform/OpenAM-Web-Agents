@@ -973,6 +973,17 @@ void test_create_agent_dir_layout(void **state) {
     assert_string_equal(name, "agent_2");
     free(name);
     assert_int_equal(am_delete_directory(root), 0);
+
+#ifndef _WIN32
+    uuid(root, sizeof (root));
+    mask = umask(0002);
+    status = am_create_agent_dir(FILE_PATH_SEP, root, NULL, NULL, NULL, NULL, NULL);
+    umask(mask);
+    assert_int_equal(status, AM_SUCCESS);
+    assert_int_equal(stat(root, &st), 0);
+    assert_int_equal(st.st_mode & 0777, 0770);
+    assert_int_equal(am_delete_directory(root), 0);
+#endif
 }
 
 void test_url_encoding(void **state) {
