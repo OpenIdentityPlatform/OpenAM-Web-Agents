@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifndef THREAD_H
@@ -86,7 +87,12 @@ void am_clock_gettime(struct timespec *ts);
 #endif
 
 am_event_t *create_event();
+#ifdef _WIN32
+#include "win_shared_security.h"
+am_event_t *create_named_event(const char *name, am_win_security_t *security);
+#else
 am_event_t *create_named_event(const char *name, void *sm);
+#endif
 int wait_for_event(am_event_t *e, int timeout);
 void set_event(am_event_t *e);
 void close_event(am_event_t **e);

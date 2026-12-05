@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -122,6 +123,8 @@ struct log_buffer {
 
 #ifndef _WIN32
     sem_t sem[2];
+#else
+    BOOL initialized; /* protected by the named log initialization mutex */
 #endif
 
     struct log_files {
@@ -637,10 +640,10 @@ static void log_mutex_init(am_mutex_t *mutex) {
 
 int am_log_init(int id) {
     am_bool_t opened = AM_FALSE;
-    uint64_t disk_size;
 
 #define AM_LOG_EVENT_AVAILABLE      AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_avlb_ev"
 #define AM_LOG_EVENT_FILL           AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_fill_ev"
+#define AM_LOG_INIT_MUTEX           AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_init"
 #ifdef __sun
 #define AM_LOG_SHM_NAME_INT         "/" AM_LOG_SHM_NAME "_s"
 #else
@@ -651,20 +654,9 @@ int am_log_init(int id) {
 
     memset(&default_log_path[0], 0, sizeof(default_log_path));
 
-#ifdef _WIN32
-    SECURITY_DESCRIPTOR sec_descr;
-    SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
+#ifndef _WIN32
 
-    if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-            SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-        sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-        sec_attr.lpSecurityDescriptor = &sec_descr;
-        sec_attr.bInheritHandle = TRUE;
-        sec = &sec_attr;
-    }
-#else
-
-    disk_size = get_disk_free_space(
+    uint64_t disk_size = get_disk_free_space(
 #if defined(LINUX)
             "/dev/shm/"
 #elif defined(__sun)   
@@ -751,29 +743,61 @@ int am_log_init(int id) {
 
 #ifdef _WIN32
 
-    log_handle->mapping = CreateFileMappingA(
-            INVALID_HANDLE_VALUE, sec, PAGE_READWRITE,
-            (DWORD) ((log_handle->area_size >> 32) & 0xFFFFFFFFul),
-            (DWORD) (log_handle->area_size & 0xFFFFFFFFul), get_global_name(AM_LOG_SHM_NAME_INT, id));
-    if (log_handle->mapping == NULL) {
-        fprintf(stderr, "am_log_init() CreateFileMapping failed (%d)\n", GetLastError());
-        AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);
-        AM_MUTEX_DESTROY(&log_handle->mutex[LOG_URL_MUTEX]->lock);
-        AM_MUTEX_DESTROY(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
-        AM_FREE(log_handle->mutex[LOG_MUTEX], log_handle->mutex[LOG_URL_MUTEX],
-                log_handle->mutex[LOG_INIT_MUTEX], log_handle);
-        log_handle = NULL;
-        return AM_SHM_ERROR;
+    am_win_access_t access;
+    am_win_security_t mapping_security = {0};
+    am_win_security_t event_security = {0};
+    am_win_security_t mutex_security = {0};
+    HANDLE init_mutex = NULL;
+    BOOL mapping_opened;
+    DWORD error = am_win_access_init(&access);
+
+    if (error == ERROR_SUCCESS) {
+        error = am_win_security_init(&mapping_security, &access, AM_WIN_MAPPING_ACCESS);
     }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        opened = AM_TRUE;
+    if (error == ERROR_SUCCESS) {
+        error = am_win_security_init(&event_security, &access, AM_WIN_EVENT_ACCESS);
+    }
+    if (error == ERROR_SUCCESS) {
+        error = am_win_security_init(&mutex_security, &access, SYNCHRONIZE);
+    }
+    if (error == ERROR_SUCCESS) {
+        init_mutex = am_win_shared_mutex(get_global_name(AM_LOG_INIT_MUTEX, id), &mutex_security, NULL);
+        if (init_mutex == NULL) error = GetLastError();
+    }
+    if (error == ERROR_SUCCESS) {
+        log_handle->mapping = am_win_shared_mapping(INVALID_HANDLE_VALUE, log_handle->area_size,
+                get_global_name(AM_LOG_SHM_NAME_INT, id), &mapping_security, &mapping_opened);
+        if (log_handle->mapping == NULL) error = GetLastError();
+    }
+    if (error == ERROR_SUCCESS) {
+        log_handle->area = (struct log_buffer *) MapViewOfFile(
+                log_handle->mapping, AM_WIN_MAPPING_ACCESS, 0, 0, sizeof(struct log_buffer));
+        if (log_handle->area == NULL) error = GetLastError();
+    }
+    if (error == ERROR_SUCCESS) {
+        log_handle->log_buffer_available = create_named_event(get_global_name(AM_LOG_EVENT_AVAILABLE, id),
+                &event_security);
+        if (log_handle->log_buffer_available == NULL) error = GetLastError();
+    }
+    if (error == ERROR_SUCCESS) {
+        log_handle->log_buffer_filled = create_named_event(get_global_name(AM_LOG_EVENT_FILL, id),
+                &event_security);
+        if (log_handle->log_buffer_filled == NULL) error = GetLastError();
     }
 
-    log_handle->area = (struct log_buffer *) MapViewOfFile(
-            log_handle->mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof (struct log_buffer));
-    if (log_handle->area == NULL) {
-        fprintf(stderr, "am_log_init() MapViewOfFile failed (%d)\n", GetLastError());
-        CloseHandle(log_handle->mapping);
+    am_win_security_destroy(&mutex_security);
+    am_win_security_destroy(&event_security);
+    am_win_security_destroy(&mapping_security);
+    am_win_access_destroy(&access);
+    if (error != ERROR_SUCCESS) {
+        fprintf(stderr, "am_log_init() cannot open secured log objects (%lu)\n", error);
+        close_event(&log_handle->log_buffer_available);
+        if (log_handle->area != NULL) UnmapViewOfFile(log_handle->area);
+        if (log_handle->mapping != NULL) CloseHandle(log_handle->mapping);
+        if (init_mutex != NULL) {
+            ReleaseMutex(init_mutex);
+            CloseHandle(init_mutex);
+        }
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_URL_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
@@ -782,6 +806,7 @@ int am_log_init(int id) {
         log_handle = NULL;
         return AM_SHM_ERROR;
     }
+    opened = mapping_opened && log_handle->area->initialized;
 
 #else
 
@@ -840,13 +865,6 @@ int am_log_init(int id) {
 
 #endif
 
-#ifdef _WIN32
-    log_handle->log_buffer_available = create_named_event(get_global_name(AM_LOG_EVENT_AVAILABLE, id),
-            NULL);
-    log_handle->log_buffer_filled = create_named_event(get_global_name(AM_LOG_EVENT_FILL, id),
-            NULL);
-#endif
-
     if (!opened) {
         memset(log_handle->area, 0, sizeof (struct log_buffer));
 
@@ -881,6 +899,12 @@ int am_log_init(int id) {
             f->max_size_debug = f->max_size_audit = 0;
         }
     }
+
+#ifdef _WIN32
+    log_handle->area->initialized = TRUE;
+    ReleaseMutex(init_mutex);
+    CloseHandle(init_mutex);
+#endif
 
     log_worker_register(AM_TRUE);
     return AM_SUCCESS;
