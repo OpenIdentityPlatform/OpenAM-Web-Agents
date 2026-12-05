@@ -44,14 +44,14 @@ static pthread_mutex_t *ssl_mutexes = NULL;
 static void *crypto_lib = NULL;
 static void *ssl_lib = NULL;
 static enum {
-    OPENSSL_LEGACY, OPENSSL_1_1, OPENSSL_3
+    OPENSSL_LEGACY, OPENSSL_1_1, OPENSSL_3_4
 } openssl_abi;
 
 struct ssl_func {
     const char *name;
     void (*ptr)(void);
     am_bool_t legacy_only;
-    const char *openssl_3_name;
+    const char *openssl_3_4_name;
 };
 
 static struct ssl_func ssl_sw[] = {
@@ -221,7 +221,7 @@ typedef struct bio_method_st BIO_METHOD;
 #define SSL_is_init_finished (* (int (*)(SSL *)) ssl_modern_sw[2].ptr)
 /* OpenSSL 3 widened the options argument and result to uint64_t. */
 #define SSL_CTX_set_options_11 (* (unsigned long (*)(SSL_CTX *, unsigned long)) ssl_modern_sw[3].ptr)
-#define SSL_CTX_set_options_3 (* (uint64_t (*)(SSL_CTX *, uint64_t)) ssl_modern_sw[3].ptr)
+#define SSL_CTX_set_options_64 (* (uint64_t (*)(SSL_CTX *, uint64_t)) ssl_modern_sw[3].ptr)
 
 #define CRYPTO_num_locks (* (int (*)(void)) crypto_sw[0].ptr)
 #define CRYPTO_set_locking_callback (* (void (*)(void (*)(int, int, const char *, int))) crypto_sw[1].ptr)
@@ -267,8 +267,13 @@ static const struct {
 #ifdef _WIN32
     LIBRARY_PAIR(".dll")
 #elif defined(__APPLE__)
-    {AM_OPENSSL3_LIB_DIR "/libssl.3.dylib", AM_OPENSSL3_LIB_DIR "/libcrypto.3.dylib"},
+    {AM_OPENSSL_LIB_DIR "/libssl.3.dylib", AM_OPENSSL_LIB_DIR "/libcrypto.3.dylib"},
+    {AM_OPENSSL_LIB_DIR "/libssl.4.dylib", AM_OPENSSL_LIB_DIR "/libcrypto.4.dylib"},
     LIBRARY_PAIR(".3.dylib"),
+#ifdef AM_OPENSSL4_LIB_DIR
+    {AM_OPENSSL4_LIB_DIR "/libssl.4.dylib", AM_OPENSSL4_LIB_DIR "/libcrypto.4.dylib"},
+#endif
+    LIBRARY_PAIR(".4.dylib"),
     LIBRARY_PAIR(".1.1.dylib"),
     LIBRARY_PAIR(".1.0.0.dylib"),
     LIBRARY_PAIR(".dylib")
@@ -281,6 +286,7 @@ static const struct {
 #endif
 #else
 #ifdef __linux__
+    LIBRARY_PAIR(".so.4"),
     LIBRARY_PAIR(".so.3"),
 #endif
     LIBRARY_PAIR(".so.10"),
@@ -322,8 +328,8 @@ static am_bool_t load_symbols(void *lib, struct ssl_func *sw) {
         void (*fp)(void);
     } symbol;
     for (fp = sw; fp->name != NULL; fp++) {
-        const char *name = openssl_abi == OPENSSL_3 && fp->openssl_3_name != NULL
-                ? fp->openssl_3_name : fp->name;
+        const char *name = openssl_abi == OPENSSL_3_4 && fp->openssl_3_4_name != NULL
+                ? fp->openssl_3_4_name : fp->name;
         if (openssl_abi != OPENSSL_LEGACY && fp->legacy_only) {
             fp->ptr = NULL;
             continue;
@@ -349,8 +355,8 @@ static am_bool_t load_ssl_symbols(void *ssl, void *crypto) {
 #endif
     version_num = (unsigned long (*)(void)) get_function(crypto, "OpenSSL_version_num");
     version = version_num != NULL ? version_num() : 0;
-    if (version >= 0x30000000L && version < 0x40000000L) {
-        openssl_abi = OPENSSL_3;
+    if (version >= 0x30000000L && version < 0x50000000L) {
+        openssl_abi = OPENSSL_3_4;
     } else if (version >= 0x10100000L && version < 0x10200000L) {
         openssl_abi = OPENSSL_1_1;
     } else if (version < 0x30000000L) {
@@ -686,8 +692,8 @@ static int handshake_status(am_net_t *n, int result) {
 }
 
 static void disable_protocol(SSL_CTX *ctx, unsigned long option) {
-    if (openssl_abi == OPENSSL_3) {
-        SSL_CTX_set_options_3(ctx, option);
+    if (openssl_abi == OPENSSL_3_4) {
+        SSL_CTX_set_options_64(ctx, option);
     } else if (openssl_abi == OPENSSL_1_1) {
         SSL_CTX_set_options_11(ctx, option);
     } else {

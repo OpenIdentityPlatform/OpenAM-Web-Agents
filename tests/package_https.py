@@ -17,11 +17,12 @@
 """Test the extracted Apache module against a loopback HTTPS OpenAM fixture."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, ExitStack
 from http.client import HTTPConnection
 from http.server import HTTPServer
 import os
 from pathlib import Path
+import signal
 import socket
 import ssl
 import subprocess
@@ -135,6 +136,9 @@ AmAgentConf "{root}/agent.conf"
 """.format(root=root, port=port, package=args.package, modules=args.modules, agent_id=os.getpid()))
     env = dict(os.environ, AM_MAX_SESSION_CACHE_SIZE=str(64 << 20),
                AM_MAX_SHARED_POOL_SIZE=str(128 << 20))
+    if args.hide_openssl3:
+        env.pop("DYLD_LIBRARY_PATH", None)
+        env.pop("DYLD_FALLBACK_LIBRARY_PATH", None)
     with (root / "apache.log").open("ab") as stream:
         apache = subprocess.Popen([str(args.httpd), "-X", "-f", str(root / "httpd.conf")],
                                   stderr=stream, env=env)
@@ -167,25 +171,51 @@ AmAgentConf "{root}/agent.conf"
           (ca, status, server.step, sorted(map(str, libraries)), sorted(server.protocols), sorted(server.ciphers)), flush=True)
 
 
+def hide_openssl3(path, work, cleanup):
+    backup = Path(work) / path.name
+
+    def restore():
+        if backup.is_symlink():
+            backup.rename(path)
+
+    def exit_on_sigterm(signum, _frame):
+        # SIGTERM can interrupt the restore callback itself.
+        signal.signal(signum, signal.SIG_IGN)
+        restore()
+        raise SystemExit(128 + signum)
+
+    cleanup.callback(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+    cleanup.callback(restore)
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
+    path.rename(backup)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("abi", choices=["1.1", "1.0.2", "3"])
+    parser.add_argument("abi", choices=["1.1", "1.0.2", "3", "4"])
     parser.add_argument("--expect-tls13", action="store_true", help="Check TLS 1.3 negotiation and opt-out")
     parser.add_argument("--httpd", type=Path, default=Path("/usr/sbin/apache2"))
     parser.add_argument("--modules-dir", type=Path, default=Path("/usr/lib/apache2/modules"),
                         help="Directory containing the distribution's Apache modules")
     parser.add_argument("--openssl-lib-dir", type=Path, help="Directory containing the expected runtime libraries")
+    parser.add_argument("--hide-openssl3", type=Path,
+                        help="Temporarily hide the Homebrew OpenSSL 3 opt symlink from Apache")
     args = parser.parse_args()
     args.package = args.package.resolve()
     args.httpd = args.httpd.resolve()
+    if args.hide_openssl3:
+        args.hide_openssl3 = args.hide_openssl3.absolute()
+        if sys.platform != "darwin" or args.abi != "4" or not args.hide_openssl3.is_symlink():
+            parser.error("--hide-openssl3 requires macOS, ABI 4 and a Homebrew opt symlink")
     args.modules = ""
     if sys.platform == "darwin":
         lib_dir = args.openssl_lib_dir
         if lib_dir is None:
-            prefix = subprocess.check_output(["brew", "--prefix", "openssl@3"], universal_newlines=True).strip()
+            prefix = subprocess.check_output(["brew", "--prefix", "openssl@" + args.abi],
+                                             universal_newlines=True).strip()
             lib_dir = Path(prefix) / "lib"
-        suffix = ".3.dylib"
+        suffix = "." + args.abi + ".dylib"
     else:
         args.modules = "\n".join('<IfModule !{0}_module>\nLoadModule {0}_module "{1}/mod_{0}.so"\n</IfModule>'
                                  .format(name, args.modules_dir.resolve()) for name in ("mpm_prefork", "unixd", "authz_core"))
@@ -193,10 +223,13 @@ def main():
         suffix = ".so." + args.abi
     # Some distributions map the full patch version behind the ABI symlink.
     args.expected_libraries = {(lib_dir / (name + suffix)).resolve() for name in ("libssl", "libcrypto")}
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory() as work, ExitStack() as cleanup:
         os.chdir(work)
         os.environ["RANDFILE"] = str(Path(work) / ".rnd")
         certificates()
+        # Python and the certificate generator can depend on OpenSSL 3.
+        if args.hide_openssl3:
+            hide_openssl3(args.hide_openssl3, work, cleanup)
         server = OpenAMServer(("127.0.0.1", 0), OpenAMHandler)
         try:
             protocol = ssl.PROTOCOL_TLS_SERVER if hasattr(ssl, "PROTOCOL_TLS_SERVER") else ssl.PROTOCOL_SSLv23
@@ -206,12 +239,13 @@ def main():
             server.password = os.urandom(16).hex()
             # Apache logs in and subscribes to notifications. Logout belongs to the unit fixture.
             server.exchange = login_exchange(server.password)[:-1]
-            thread = threading.Thread(target=server.serve_forever)
+            # SIGTERM can interrupt start() before the shutdown finally block.
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 check(args, server, "trusted", expected_protocol="TLSv1.3" if args.expect_tls13 else None)
                 check(args, server, "unrelated")
-                if args.abi in ("1.1", "3"):
+                if args.abi != "1.0.2":
                     check(args, server, "trusted", CIPHER)
                 if args.expect_tls13:
                     check(args, server, "trusted", tls_options="-TLSv1.3", expected_protocol="TLSv1.2")

@@ -27,3 +27,11 @@ RUN dnf install -y httpd python3 openssl \
     && rpm -q openssl-libs | grep '3\.5\.' \
     && test ! -e /usr/lib64/libssl.so
 USER apache
+
+FROM ubuntu:26.10@sha256:29ac5e68db830ab61b7d77c1ffdb78c73f0631de88a5d77bf4399868f64f38dd AS stonking
+RUN apt-get update && apt-get install -y --no-install-recommends apache2-bin python3 openssl libssl4 \
+    && rm -rf /var/lib/apt/lists/* \
+    && dpkg-query -W libssl4 | grep '4\.0\.' \
+    && test ! -e /usr/lib/x86_64-linux-gnu/libssl.so \
+    && test ! -e /usr/lib/x86_64-linux-gnu/libcrypto.so
+USER www-data

@@ -94,12 +94,19 @@ jobs:
       - name: Test the packaged Apache module over HTTPS with distribution OpenSSL runtimes
         if: runner.os == 'Linux' && matrix.platform.arch != 'x86' && matrix.target == 'apache24'
         run: ci/linux/test-package-https.sh build/Apache_v24_Linux_*.zip
+      - name: Prepare the Homebrew OpenSSL 4 fallback on macOS Intel
+        if: runner.os == 'macOS' && matrix.platform.arch == 'x64' && matrix.target == 'apache24'
+        run: |
+          brew list openssl@4 >/dev/null || brew install openssl@4
+          # Keep the opt path and remove the public symlinks used by bare library names.
+          brew unlink openssl@4
       - name: Build ZIP, run unit tests and test packaged HTTPS on macOS
         if: runner.os == 'macOS'
         env:
           # Keep the packaged binaries compatible with macOS 15.
           MACOSX_DEPLOYMENT_TARGET: '15.0'
           WEB_AGENT_PREPARED_SOURCES: ${{ github.workspace }}/apache-sources
+          WEB_AGENT_TEST_OPENSSL4_FALLBACK: ${{ matrix.platform.arch == 'x64' && matrix.target == 'apache24' }}
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.platform.arch }}
         run: |

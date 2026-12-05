@@ -36,9 +36,13 @@ endif
 
 LDFLAGS += -arch $(OS_MARCH) -lpthread -ldl
 
-# Embed the stable Homebrew opt path so installed modules can find the runtime.
-OPENSSL_LIB_DIR ?= $(shell brew --prefix openssl@3)/lib
-CFLAGS += -DAM_OPENSSL3_LIB_DIR='"$(OPENSSL_LIB_DIR)"'
+# Embed the stable Homebrew opt paths so installed modules can find the runtime.
+ifeq ($(origin OPENSSL_LIB_DIR),undefined)
+HOMEBREW_OPT := $(shell brew --prefix)/opt
+OPENSSL_LIB_DIR := $(HOMEBREW_OPT)/openssl@3/lib
+CFLAGS += -DAM_OPENSSL4_LIB_DIR='"$(HOMEBREW_OPT)/openssl@4/lib"'
+endif
+CFLAGS += -DAM_OPENSSL_LIB_DIR='"$(OPENSSL_LIB_DIR)"'
 
 ifeq ($(OS_MARCH),arm64)
  OS_ARCH_EXT := _arm64
