@@ -29,9 +29,8 @@
 
 struct am_audit_transfer {
     unsigned long instance_id;
-    char *message;
-    char *server_id;
-    char *config_file;
+    const char *message;
+    const char *server_id;
 };
 
 #define INSTANCE_ID 1
@@ -41,11 +40,11 @@ struct am_audit_transfer {
 static int proc = 0;
 
 am_status_t extract_audit_entries(unsigned long instance_id,
-        am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch),
-        int ratio, double (*elapsed_seconds)(am_timer_t *));
+        am_status_t (*callback)(const char *openam, int count, const struct am_audit_transfer *batch, void *arg),
+        void *arg, int ratio, double (*elapsed_seconds)(am_timer_t *));
 am_status_t assemble_audit_batch(int count, const struct am_audit_transfer *batch, char **message);
 
-static am_status_t count_formatted_entries(const char *openam, int count, struct am_audit_transfer *batch) {
+static am_status_t count_formatted_entries(const char *openam, int count, const struct am_audit_transfer *batch, void *arg) {
     char *message = NULL;
     assert_int_equal(assemble_audit_batch(count, batch, &message), AM_SUCCESS);
     free(message);
@@ -58,7 +57,7 @@ static am_status_t count_formatted_entries(const char *openam, int count, struct
 static void drain_audit_entries(int expected) {
     while (proc < expected) {
         int before = proc;
-        assert_int_equal(extract_audit_entries(INSTANCE_ID, count_formatted_entries, 50, am_timer_elapsed), AM_SUCCESS);
+        assert_int_equal(extract_audit_entries(INSTANCE_ID, count_formatted_entries, NULL, 50, am_timer_elapsed), AM_SUCCESS);
         assert_true(proc > before);
     }
     assert_int_equal(proc, expected);
@@ -107,7 +106,7 @@ void test_audit_shm(void **state) {
     am_audit_shutdown();
 }
 
-static am_status_t check_formatted_batch(const char *openam, int count, struct am_audit_transfer *batch) {
+static am_status_t check_formatted_batch(const char *openam, int count, const struct am_audit_transfer *batch, void *arg) {
     static const char expected[] =
             "<Request><![CDATA[<logRecWrite reqid=\"2\"><log logName=\"audit-100%%.log\" sid=\"AGENT_TOKEN\"></log>"
             "<logRecord><level>800</level><recMsg>YXVkaXQgbWVzc2FnZQ==</recMsg><logInfoMap><logInfo>"
@@ -132,12 +131,12 @@ void test_audit_batch_preserves_literal_data(void **state) {
             "audit.log", "OLDER", "audit message"), AM_SUCCESS);
     assert_int_equal(am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", "01",
             "audit-100%%.log", "NEWER", "audit message"), AM_SUCCESS);
-    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_formatted_batch, 50, am_timer_elapsed), AM_SUCCESS);
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_formatted_batch, NULL, 50, am_timer_elapsed), AM_SUCCESS);
     assert_int_equal(proc, 2);
     am_audit_shutdown();
 }
 
-static am_status_t check_delivered_entries(const char *openam, int count, struct am_audit_transfer *batch) {
+static am_status_t check_delivered_entries(const char *openam, int count, const struct am_audit_transfer *batch, void *arg) {
     int i;
     for (i = 0; i < count; i++) {
         const char *server_id = batch[i].server_id;
@@ -162,9 +161,23 @@ void test_audit_throttle_delivers_partial_batch(void **state) {
     }
 
     /* At one entry per second, the third entry in two seconds exceeds the limit. */
-    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_delivered_entries, 1, two_seconds_elapsed), AM_SUCCESS);
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_delivered_entries, NULL, 1, two_seconds_elapsed), AM_SUCCESS);
     assert_int_equal(proc, 3);
-    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_delivered_entries, 1, two_seconds_elapsed), AM_SUCCESS);
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, check_delivered_entries, NULL, 1, two_seconds_elapsed), AM_SUCCESS);
     assert_int_equal(proc, 5);
+    am_audit_shutdown();
+}
+
+static am_status_t reject_audit_entries(const char *openam, int count, const struct am_audit_transfer *batch, void *arg) {
+    return AM_ERROR;
+}
+
+void test_audit_dispatch_failure_keeps_records(void **state) {
+    init_audit();
+    assert_int_equal(am_add_remote_audit_entry(INSTANCE_ID, "AGENT_TOKEN", "01",
+            "audit.log", "USER_TOKEN", "audit message"), AM_SUCCESS);
+
+    assert_int_equal(extract_audit_entries(INSTANCE_ID, reject_audit_entries, NULL, 50, am_timer_elapsed), AM_ERROR);
+    drain_audit_entries(1);
     am_audit_shutdown();
 }

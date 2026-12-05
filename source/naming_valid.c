@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2012 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -20,11 +21,15 @@
 #include "utility.h"
 #include "log.h"
 #include "list.h"
+#ifdef _WIN32
+#include "win_shared_security.h"
+#endif
 
 #define MIN_URL_VALIDATOR_TICK 5 /* sec */
 
 struct url_valid_table {
     unsigned long instance_id;
+    uint64_t generation;
     int ok;
     int fail;
     int index;
@@ -34,10 +39,7 @@ struct url_valid_table {
 static am_timer_event_t *validator_timer = NULL;
 static struct url_valid_table *table = NULL;
 static am_mutex_t table_mutex;
-
-int get_valid_url_all(struct url_validator_worker_data *list);
-void set_valid_url_instance_running(unsigned long instance_id, int value);
-void set_valid_url_index(unsigned long instance_id, int value);
+static am_bool_t table_initialized = AM_FALSE;
 
 static void delete_url_validation_table(struct url_valid_table **list) {
     struct url_valid_table *t = list != NULL ? *list : NULL;
@@ -48,17 +50,18 @@ static void delete_url_validation_table(struct url_valid_table **list) {
     }
 }
 
-static void get_validation_table_entry(unsigned long instance_id,
+static void get_validation_table_entry(const struct url_validator_worker_data *worker,
         int index, int *ok, int *fail, int *default_ok) {
     struct url_valid_table *e, *t;
 
     AM_MUTEX_LOCK(&table_mutex);
 
     AM_LIST_FOR_EACH(table, e, t) {
-        if (e->instance_id == instance_id && e->index == 0) {
+        if (e->instance_id != worker->instance_id || e->generation != worker->generation) continue;
+        if (e->index == 0) {
             if (default_ok != NULL) *default_ok = e->ok;
         }
-        if (e->instance_id == instance_id && e->index == index) {
+        if (e->index == index) {
             if (ok != NULL) *ok = e->ok;
             if (fail != NULL) *fail = e->fail;
             break;
@@ -68,16 +71,20 @@ static void get_validation_table_entry(unsigned long instance_id,
     AM_MUTEX_UNLOCK(&table_mutex);
 }
 
-static void set_validation_table_entry(unsigned long instance_id, int index, int ok, int fail) {
+static void set_validation_table_entry(const struct url_validator_worker_data *worker,
+        int index, int ok, int fail) {
     am_bool_t found = AM_FALSE;
     struct url_valid_table *e, *t;
 
     AM_MUTEX_LOCK(&table_mutex);
 
     AM_LIST_FOR_EACH(table, e, t) {
-        if (e->instance_id == instance_id && e->index == index) {
-            e->ok = ok;
-            e->fail = fail;
+        if (e->instance_id == worker->instance_id && e->index == index) {
+            if (e->generation <= worker->generation) {
+                e->generation = worker->generation;
+                e->ok = ok;
+                e->fail = fail;
+            }
             found = AM_TRUE;
             break;
         }
@@ -86,7 +93,8 @@ static void set_validation_table_entry(unsigned long instance_id, int index, int
     if (!found) {
         e = (struct url_valid_table *) malloc(sizeof (struct url_valid_table));
         if (e != NULL) {
-            e->instance_id = instance_id;
+            e->instance_id = worker->instance_id;
+            e->generation = worker->generation;
             e->index = index;
             e->ok = ok;
             e->fail = fail;
@@ -104,25 +112,28 @@ void url_validator_worker(void *arg) {
     am_net_options_t *net_options;
     int i, validate_status;
     am_config_t *conf = NULL;
-    time_t current_ts;
+    uint64_t current_ts;
     struct url_valid_table *e, *t;
     int current_index, current_ok, current_fail, default_ok, next_ok;
     char **url_list;
     int url_list_sz = 0;
     int ping_diff;
 
-    set_valid_url_instance_running(w->instance_id, AM_TRUE);
+    if (!am_url_validator_claim(w)) {
+        AM_FREE(w->config_path, w);
+        return;
+    }
 
     if (am_get_agent_config_cache_or_local(w->instance_id, w->config_path, &conf) != AM_SUCCESS) {
         AM_LOG_WARNING(w->instance_id, "%s failed to get agent configuration (%s)",
                 thisfunc, LOGEMPTY(w->config_path));
-        set_valid_url_instance_running(w->instance_id, AM_FALSE);
+        am_url_validator_release(w);
         AM_FREE(w->config_path, w);
         return;
     }
 
     ping_diff = MAX(MIN_URL_VALIDATOR_TICK, conf->valid_ping);
-    current_ts = time(NULL);
+    current_ts = am_url_validator_now();
     /* this index corresponds to the naming.url multi-value index */
     current_index = w->url_index;
 
@@ -133,7 +144,7 @@ void url_validator_worker(void *arg) {
          * d) its not time yet to do any validation
          */
         am_config_free(&conf);
-        set_valid_url_instance_running(w->instance_id, AM_FALSE);
+        am_url_validator_release(w);
         AM_FREE(w->config_path, w);
         return;
     }
@@ -141,9 +152,9 @@ void url_validator_worker(void *arg) {
     if (current_index < 0 || current_index >= conf->naming_url_sz) {
         AM_LOG_WARNING(w->instance_id,
                 "%s invalid current index value, defaulting to %s", thisfunc, conf->naming_url[0]);
-        set_valid_url_index(w->instance_id, 0);
+        am_url_validator_publish(w, 0);
         am_config_free(&conf);
-        set_valid_url_instance_running(w->instance_id, AM_FALSE);
+        am_url_validator_release(w);
         AM_FREE(w->config_path, w);
         return;
     }
@@ -161,7 +172,7 @@ void url_validator_worker(void *arg) {
     if (net_options == NULL) {
         AM_LOG_ERROR(w->instance_id, "%s memory allocation error", thisfunc);
         am_config_free(&conf);
-        set_valid_url_instance_running(w->instance_id, AM_FALSE);
+        am_url_validator_release(w);
         AM_FREE(w->config_path, w);
         return;
     }
@@ -170,7 +181,7 @@ void url_validator_worker(void *arg) {
     if (url_list == NULL) {
         AM_LOG_ERROR(w->instance_id, "%s memory allocation error", thisfunc);
         am_config_free(&conf);
-        set_valid_url_instance_running(w->instance_id, AM_FALSE);
+        am_url_validator_release(w);
         AM_FREE(net_options, w->config_path, w);
         return;
     }
@@ -185,7 +196,7 @@ void url_validator_worker(void *arg) {
         if (url_list[i] == NULL) {
             URL_LIST_FREE(url_list, url_list_sz);
             am_config_free(&conf);
-            set_valid_url_instance_running(w->instance_id, AM_FALSE);
+            am_url_validator_release(w);
             AM_FREE(net_options, w->config_path, w);
             return;
         }
@@ -203,7 +214,10 @@ void url_validator_worker(void *arg) {
         const char *url = url_list[i];
         int ok = 0, fail = 0, httpcode = 0;
 
-        get_validation_table_entry(w->instance_id, i, &ok, &fail, NULL);
+#ifdef _WIN32
+        if (!am_url_validator_refresh(w)) goto done;
+#endif
+        get_validation_table_entry(w, i, &ok, &fail, NULL);
 
         AM_LOG_DEBUG(w->instance_id, "%s validating %s", thisfunc, url);
 
@@ -234,7 +248,7 @@ void url_validator_worker(void *arg) {
             ok = 0;
         }
 
-        set_validation_table_entry(w->instance_id, i, ok, fail);
+        set_validation_table_entry(w, i, ok, fail);
     }
 
     /* map stored index value to our ordered list index */
@@ -248,16 +262,16 @@ void url_validator_worker(void *arg) {
     default_ok = current_ok = current_fail = 0;
     /* fetch validation table entry for the current_index 
      * (which now corresponds to the default.url.set value/index) */
-    get_validation_table_entry(w->instance_id, current_index, &current_ok, &current_fail, &default_ok);
+    get_validation_table_entry(w, current_index, &current_ok, &current_fail, &default_ok);
 
     /* do the fail-over logic */
     do {
         if (current_ok > 0) {
             if (current_index > 0 && default_ok >= conf->valid_ping_ok) {
-                set_valid_url_index(w->instance_id, conf->valid_default_url[0]);
+                am_url_validator_publish(w, conf->valid_default_url[0]);
                 AM_LOG_INFO(w->instance_id, "%s fail-back to %s", thisfunc, url_list[0]);
             } else {
-                set_valid_url_index(w->instance_id, conf->valid_default_url[current_index]);
+                am_url_validator_publish(w, conf->valid_default_url[current_index]);
                 AM_LOG_INFO(w->instance_id, "%s continue with %s", thisfunc, url_list[current_index]);
             }
             break;
@@ -265,7 +279,7 @@ void url_validator_worker(void *arg) {
 
         /* current index is not valid; check ping.miss.count */
         if (current_ok == 0 && current_fail <= conf->valid_ping_miss) {
-            set_valid_url_index(w->instance_id, conf->valid_default_url[current_index]);
+            am_url_validator_publish(w, conf->valid_default_url[current_index]);
             AM_LOG_INFO(w->instance_id, "%s still staying with %s", thisfunc, url_list[current_index]);
             break;
         }
@@ -275,10 +289,11 @@ void url_validator_worker(void *arg) {
         AM_MUTEX_LOCK(&table_mutex);
 
         AM_LIST_FOR_EACH(table, e, t) {
-            if (e->instance_id == w->instance_id && e->index == 0) {
+            if (e->instance_id != w->instance_id || e->generation != w->generation) continue;
+            if (e->index == 0) {
                 default_ok = e->ok;
             }
-            if (e->instance_id == w->instance_id && e->ok > 0) {
+            if (e->ok > 0) {
                 next_ok = e->ok;
                 i = e->index;
                 break;
@@ -290,25 +305,28 @@ void url_validator_worker(void *arg) {
         if (next_ok == 0) {
             AM_LOG_WARNING(w->instance_id,
                     "%s none of the values are valid, defaulting to %s", thisfunc, url_list[0]);
-            set_valid_url_index(w->instance_id, conf->valid_default_url[0]);
+            am_url_validator_publish(w, conf->valid_default_url[0]);
             break;
         }
 
         if (current_index > 0 && default_ok >= conf->valid_ping_ok) {
             AM_LOG_INFO(w->instance_id, "%s fail-back to %s", thisfunc, url_list[0]);
-            set_valid_url_index(w->instance_id, conf->valid_default_url[0]);
+            am_url_validator_publish(w, conf->valid_default_url[0]);
             break;
         }
 
         AM_LOG_INFO(w->instance_id, "%s fail-over to %s", thisfunc, url_list[i]);
-        set_valid_url_index(w->instance_id, conf->valid_default_url[i]);
+        am_url_validator_publish(w, conf->valid_default_url[i]);
 
     } while (0);
 
+#ifdef _WIN32
+done:
+#endif
     am_net_options_delete(net_options);
     free(net_options);
     am_config_free(&conf);
-    set_valid_url_instance_running(w->instance_id, AM_FALSE);
+    am_url_validator_release(w);
     AM_FREE(w->config_path, w);
     URL_LIST_FREE(url_list, url_list_sz);
 }
@@ -320,21 +338,25 @@ static void am_url_validator_tick(void *arg) {
 
     list = (struct url_validator_worker_data *) calloc(1,
             sizeof (struct url_validator_worker_data) * AM_MAX_INSTANCES);
-    if (list == NULL || get_valid_url_all(list) != AM_SUCCESS) {
+    if (list == NULL || am_url_validator_list(list) != AM_SUCCESS) {
         am_free(list);
         return;
     }
 
     for (i = 0; i < AM_MAX_INSTANCES; i++) {
         /* schedule a new url_validator_worker only when instance is registered and validator is not running already */
-        if (list[i].instance_id > 0 && !list[i].running) {
+        if (list[i].instance_id > 0 && list[i].config_path != NULL) {
+#ifdef _WIN32
+            if (am_log_is_iis_worker() && !am_win_file_readable(list[i].config_path)) {
+                am_free(list[i].config_path);
+                continue;
+            }
+#endif
             struct url_validator_worker_data *worker_data =
                     (struct url_validator_worker_data *) malloc(sizeof (struct url_validator_worker_data));
             if (worker_data != NULL) {
-                worker_data->instance_id = list[i].instance_id;
-                worker_data->url_index = list[i].url_index;
-                worker_data->last = list[i].last;
-                worker_data->config_path = strdup(list[i].config_path);
+                *worker_data = list[i];
+                list[i].config_path = NULL;
                 if (am_worker_dispatch(url_validator_worker, worker_data) != AM_SUCCESS) {
                     AM_LOG_WARNING(list[i].instance_id, "%s failed to dispatch url validator worker", thisfunc);
                     AM_FREE(worker_data->config_path, worker_data);
@@ -342,8 +364,6 @@ static void am_url_validator_tick(void *arg) {
             } else {
                 AM_LOG_ERROR(list[i].instance_id, "%s memory allocation error", thisfunc);
             }
-        } else if (list[i].instance_id > 0 && list[i].running) {
-            AM_LOG_WARNING(list[i].instance_id, "%s url validator worker already running", thisfunc);
         }
         am_free(list[i].config_path);
     }
@@ -355,8 +375,6 @@ int am_url_validator_init() {
         return AM_SUCCESS;
     }
 
-    AM_MUTEX_INIT(&table_mutex);
-
     validator_timer = am_create_timer_event(AM_TIMER_EVENT_RECURRING,
             MIN_URL_VALIDATOR_TICK, NULL, am_url_validator_tick);
     if (validator_timer == NULL) {
@@ -367,15 +385,32 @@ int am_url_validator_init() {
         return AM_ERROR;
     }
 
+    AM_MUTEX_INIT(&table_mutex);
+    table_initialized = AM_TRUE;
     am_start_timer_event(validator_timer);
 
     return AM_SUCCESS;
 }
 
-void am_url_validator_shutdown() {
+#ifdef _WIN32
+void am_url_validator_stop(void) {
     am_close_timer_event(validator_timer);
-    AM_MUTEX_DESTROY(&table_mutex);
-    delete_url_validation_table(&table);
-    table = NULL;
     validator_timer = NULL;
+}
+#endif
+
+void am_url_validator_shutdown() {
+#ifdef _WIN32
+    am_url_validator_stop();
+    am_url_validator_release_instances();
+#else
+    am_close_timer_event(validator_timer);
+    validator_timer = NULL;
+#endif
+    if (table_initialized) {
+        AM_MUTEX_DESTROY(&table_mutex);
+        delete_url_validation_table(&table);
+        table = NULL;
+        table_initialized = AM_FALSE;
+    }
 }

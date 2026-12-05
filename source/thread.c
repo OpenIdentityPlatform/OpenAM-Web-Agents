@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -547,28 +548,31 @@ am_event_t *create_event() {
     return e;
 }
 
+#ifdef _WIN32
+am_event_t *create_named_event(const char *name, am_win_security_t *security) {
+    am_event_t *event = malloc(sizeof(*event));
+    DWORD error;
+    if (event == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    event->event = CreateEventExA(&security->attributes, name, CREATE_EVENT_MANUAL_RESET,
+            AM_WIN_EVENT_ACCESS | READ_CONTROL);
+    error = GetLastError();
+    if (event->event != NULL) {
+        if (error != ERROR_ALREADY_EXISTS) return event;
+        error = am_win_security_check(event->event, SE_KERNEL_OBJECT, security);
+        if (error == ERROR_SUCCESS) return event;
+        CloseHandle(event->event);
+    }
+    free(event);
+    SetLastError(error);
+    return NULL;
+}
+#else
 am_event_t *create_named_event(const char *name, void *sem) {
     am_event_t *e = malloc(sizeof (am_event_t));
     if (e != NULL) {
-#ifdef _WIN32
-        SECURITY_DESCRIPTOR sec_descr;
-        SECURITY_ATTRIBUTES sec_attr, *sec = NULL;
-        if (InitializeSecurityDescriptor(&sec_descr, SECURITY_DESCRIPTOR_REVISION) &&
-                SetSecurityDescriptorDacl(&sec_descr, TRUE, (PACL) NULL, FALSE)) {
-            sec_attr.nLength = sizeof (SECURITY_ATTRIBUTES);
-            sec_attr.lpSecurityDescriptor = &sec_descr;
-            sec_attr.bInheritHandle = TRUE;
-            sec = &sec_attr;
-        }
-        e->event = CreateEventA(sec, TRUE, FALSE, name);
-        if (e->event == NULL && GetLastError() == ERROR_ACCESS_DENIED) {
-            e->event = OpenEventA(SYNCHRONIZE, FALSE, name);
-        }
-        if (e->event == NULL) {
-            free(e);
-            e = NULL;
-        }
-#else
 #ifdef __APPLE__
         e->sem = (semaphore_t *) sem;
 #else
@@ -589,10 +593,10 @@ am_event_t *create_named_event(const char *name, void *sem) {
             return NULL;
         }
         e->allocated = AM_FALSE;
-#endif
     }
     return e;
 }
+#endif
 
 void set_event(am_event_t *e) {
     if (e != NULL) {
@@ -706,7 +710,7 @@ static void CALLBACK timer_callback(void *args, BOOLEAN tw_fired) {
     if (cba != NULL && cba->callback != NULL) {
         if (InterlockedExchangeAdd(cba->stop, 0) == 1)
             return;
-        if (InterlockedExchangeAdd(cba->running, 1) == 0) {
+        if (InterlockedCompareExchange(cba->running, 1, 0) == 0) {
             cba->callback(cba->args);
             InterlockedExchange(cba->running, 0);
         }
@@ -916,13 +920,12 @@ void am_start_timer_event(am_timer_event_t *e) {
 #endif
 }
 
+#ifndef _WIN32
 static void wait_for_timer_worker(am_timer_event_t *e) {
     int tries = 1000;
     
     /* Stop any upcoming timer callback method from executing */
-#ifdef _WIN32
-    InterlockedExchange(&e->stop, 1);
-#elif (__sun)
+#if defined(__sun)
     atomic_swap_32(&e->stop, 1);
 #else
     __sync_fetch_and_add(&e->stop, 1);
@@ -931,28 +934,27 @@ static void wait_for_timer_worker(am_timer_event_t *e) {
     /* Wait till any outstanding callback is finished */
     do {
         if (
-#ifdef _WIN32        
-                InterlockedExchangeAdd
-#elif defined(__sun)
+#if defined(__sun)
                 atomic_add_32_nv
 #else
                 __sync_fetch_and_add
 #endif
                 (&e->running, 0) == 0)
             break;
-#ifdef _WIN32
-        Sleep(100); /* 100 msec */
-#else
         usleep(100000L);
-#endif
     } while (--tries);
 }
+#endif
 
 void am_close_timer_event(am_timer_event_t *e) {
     if (e == NULL) return;
 
     set_event(e->exit_ev);
+#ifdef _WIN32
+    InterlockedExchange(&e->stop, 1);
+#else
     wait_for_timer_worker(e);
+#endif
 
 #if defined(__sun)
 
@@ -969,10 +971,8 @@ void am_close_timer_event(am_timer_event_t *e) {
         WaitForSingleObject(e->tick_thr, INFINITE);
     }
     if (e->tick_q != NULL) {
-        if (e->tick != NULL) {
-            DeleteTimerQueueTimer(e->tick_q, e->tick, NULL);
-        }
-        DeleteTimerQueue(e->tick_q);
+        /* Finish timer callbacks before destroying their arguments or the worker pool. */
+        DeleteTimerQueueEx(e->tick_q, INVALID_HANDLE_VALUE);
     }
     if (e->init_status == AM_SUCCESS) {
         CloseHandle(e->tick_thr);

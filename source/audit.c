@@ -23,6 +23,9 @@
 #include "list.h"
 #include "thread.h"
 #include "net_client.h"
+#ifdef _WIN32
+#include "win_shared_security.h"
+#endif
 
 #define AUDIT_SHM_LOCK_TIMEOUT 500 /* msec */
 #define THROTTLE_CNTRL 50 /* default max number of batch messages per second */
@@ -54,10 +57,6 @@
     }\
 } while (0)
 
-#define AM_OFFSET_LIST_FOR_EACH_OFFSET(base, header, e, offset) \
-    for (offset = (header)->first; (e = AM_GET_POINTER((base), offset), offset); \
-        offset = e->lh.next)
-
 struct offset_list_hdr {
     unsigned int first, last;
 };
@@ -66,9 +65,9 @@ struct am_audit {
     struct am_audit_config {
         unsigned long instance_id;
         int interval;
-        int last;
+        uint32_t last;
         struct offset_list_hdr list_hdr;
-        char config_file[AM_PATH_SIZE];
+        char config_file[AM_BOOTSTRAP_PATH_SIZE];
         char openam[AM_URI_SIZE];
     } config[AM_MAX_INSTANCES];
 };
@@ -83,9 +82,8 @@ struct am_audit_entry {
 
 struct am_audit_transfer {
     unsigned long instance_id;
-    char *message;
-    char *server_id;
-    char *config_file;
+    const char *message;
+    const char *server_id;
 };
 
 static am_timer_event_t *audit_timer = NULL;
@@ -249,97 +247,61 @@ int am_add_remote_audit_entry(unsigned long instance_id, const char *agent_token
 static
 #endif
 am_status_t extract_audit_entries(unsigned long instance_id,
-        am_status_t(*callback)(const char *openam, int count, struct am_audit_transfer *batch),
-        int ratio, double (*elapsed_seconds)(am_timer_t *)) {
+        am_status_t (*callback)(const char *openam, int count, const struct am_audit_transfer *batch, void *arg),
+        void *arg, int ratio, double (*elapsed_seconds)(am_timer_t *)) {
     static const char *thisfunc = "extract_audit_entries():";
-    am_status_t status;
-    struct am_audit_entry *e;
-    unsigned int offset = 0;
+    struct am_audit_transfer batch[BATCH_SIZE];
     struct am_audit_config *config;
-    int i, c = 0, total = 0;
-    struct am_audit_transfer *batch;
-    uint64_t batch_size = 0;
     am_timer_t tm;
-    double elapsed;
-
-    batch = malloc(BATCH_SIZE * sizeof (struct am_audit_transfer));
-    if (batch == NULL) {
-        return AM_ENOMEM;
-    }
-
-    status = am_shm_lock(audit_shm);
-    if (status != AM_SUCCESS) {
-        AM_FREE(batch);
-        return status;
-    }
+    int total = 0;
+    am_status_t status = am_shm_lock(audit_shm);
+    if (status != AM_SUCCESS) return status;
 
     config = get_audit_config(instance_id);
     if (config == NULL) {
-        AM_FREE(batch);
         am_shm_unlock(audit_shm);
         return AM_EINVAL;
     }
 
     am_timer_start(&tm);
+    while (config->list_hdr.first != 0) {
+        unsigned int offset = config->list_hdr.first;
+        int count = 0;
+        uint64_t size = 0;
+        am_bool_t throttled = AM_FALSE;
+        do {
+            struct am_audit_entry *entry = AM_GET_POINTER(audit_shm->pool, offset);
+            double elapsed = elapsed_seconds(&tm);
+            batch[count].message = entry->value;
+            batch[count].instance_id = entry->instance_id;
+            batch[count].server_id = entry->server_id;
+            count++;
+            size += entry->size;
+            offset = entry->lh.next;
+            throttled = elapsed > 1 && ((total + count) / elapsed) > ratio;
+            if (throttled || size + (entry->size * 2) >= 0x4000) break;
+        } while (offset != 0 && count < BATCH_SIZE);
 
-    AM_OFFSET_LIST_FOR_EACH_OFFSET(audit_shm->pool, &config->list_hdr, e, offset) {
-        batch[c].message = strdup(e->value);
-        batch[c].instance_id = e->instance_id;
-        batch[c].server_id = strdup(e->server_id);
-        batch[c].config_file = strdup(config->config_file);
+        AM_LOG_DEBUG(instance_id, "%s sending %d audit log messages to %s", thisfunc, count, config->openam);
+        /* The callback borrows the entries until it accepts the batch for delivery. */
+        status = callback(config->openam, count, batch, arg);
+        if (status != AM_SUCCESS) break;
 
-        c++;
-        total++;
-        batch_size += e->size;
-
-        /* estimate the size of the next message (and overall batch_size) */
-        if ((batch_size + (e->size * 2)) >= 0x4000 || c == BATCH_SIZE) {
-#ifdef UNIT_TEST
-            printf("sending batch size: %lld bytes, count: %d\n", batch_size, c);
-#endif
-            AM_LOG_DEBUG(instance_id, "%s sending %d audit log messages to %s", thisfunc, c, config->openam);
-            callback(config->openam, c, batch);
-            for (i = 0; i < c; i++) {
-                AM_FREE(batch[i].message, batch[i].server_id, batch[i].config_file);
-                batch[i].message = batch[i].server_id = batch[i].config_file = NULL;
-            }
-            c = 0;
-            batch_size = 0;
+        total += count;
+        while (count-- > 0) {
+            offset = config->list_hdr.first;
+            OFFSET_LIST_UNLINK(&config->list_hdr, AUDIT_ENTRY_LINKS, offset);
+            am_shm_free(audit_shm, AM_GET_POINTER(audit_shm->pool, offset));
         }
-
-        OFFSET_LIST_UNLINK(&config->list_hdr, AUDIT_ENTRY_LINKS, offset);
-        am_shm_free(audit_shm, e);
-
-        elapsed = elapsed_seconds(&tm);
-        if (elapsed > 1 && (total / elapsed) > ratio) {
-#ifdef UNIT_TEST
-            printf("total: %d, elapsed: %f\n", total, elapsed);
-#endif
-            break;
-        }
-    }
-
-    if (c) {
-        AM_LOG_DEBUG(instance_id, "%s sending %d audit log messages to %s", thisfunc, c, config->openam);
-        callback(config->openam, c, batch);
-        for (i = 0; i < c; i++) {
-            AM_FREE(batch[i].message, batch[i].server_id, batch[i].config_file);
-        }
+        if (throttled) break;
     }
 
     if (total > 0) {
         AM_LOG_DEBUG(instance_id, "%s processed %d entries (%f seconds)",
                 thisfunc, total, elapsed_seconds(&tm));
-#ifdef UNIT_TEST
-        printf("processed %d entries (%f seconds)\n", total, elapsed_seconds(&tm));
-#endif
     }
-
     am_timer_stop(&tm);
-
     am_shm_unlock(audit_shm);
-
-    AM_FREE(batch);
     return status;
 }
 
@@ -377,85 +339,127 @@ am_status_t assemble_audit_batch(int count, const struct am_audit_transfer *batc
     return AM_SUCCESS;
 }
 
-static am_status_t write_entries_to_server(const char *openam, int count, struct am_audit_transfer *batch) {
+static am_status_t write_entries_to_server(const char *openam, int count,
+        const struct am_audit_transfer *batch, void *arg) {
     static const char *thisfunc = "write_entries_to_server():";
-    am_status_t status;
-    struct audit_worker_data *wd;
+    am_config_t *conf = arg;
+    struct audit_worker_data *work;
     char *msg = NULL;
-    unsigned long instance_id;
+    am_status_t status;
 
-    if (count == 0 || batch == NULL || ISINVALID(openam)) {
-        return AM_EINVAL;
-    }
+    if (count == 0 || batch == NULL || conf == NULL || ISINVALID(openam)) return AM_EINVAL;
 
     status = assemble_audit_batch(count, batch, &msg);
     if (status != AM_SUCCESS) {
         am_free(msg);
         return status;
     }
-    wd = malloc(sizeof (struct audit_worker_data));
-    if (wd == NULL) {
+    work = calloc(1, sizeof(*work));
+    if (work == NULL) {
         am_free(msg);
         return AM_ENOMEM;
     }
 
-    instance_id = batch[0].instance_id;
-    wd->instance_id = instance_id;
-    wd->openam = strdup(openam);
-    wd->logdata = msg;
-    wd->options = malloc(sizeof (am_net_options_t));
-    if (wd->options != NULL) {
-        am_config_t *conf = NULL;
-        if (am_get_agent_config(instance_id, batch[0].config_file, &conf) == AM_SUCCESS) {
-            am_net_options_create(conf, wd->options, NULL);
+    work->instance_id = batch[0].instance_id;
+    work->openam = strdup(openam);
+    work->logdata = msg;
+    work->options = calloc(1, sizeof(*work->options));
+    if (work->options == NULL || work->openam == NULL) {
+        status = AM_ENOMEM;
+    } else {
+        am_net_options_create(conf, work->options, NULL);
+        work->options->server_id = strdup(batch[0].server_id);
+        if (work->options->server_id == NULL) {
+            status = AM_ENOMEM;
+        } else if (am_worker_dispatch(remote_audit_worker, work) != AM_SUCCESS) {
+            AM_LOG_WARNING(work->instance_id, "%s failed to dispatch remote audit worker", thisfunc);
+            status = AM_ERROR;
+        } else {
+            return AM_SUCCESS;
         }
-        wd->options->server_id = strdup(batch[0].server_id);
-        am_config_free(&conf);
     }
-
-    if (am_worker_dispatch(remote_audit_worker, wd) != 0) {
-        AM_LOG_WARNING(instance_id, "%s failed to dispatch remote audit_shm log worker", thisfunc);
-        am_net_options_delete(wd->options);
-        AM_FREE(wd->openam, wd->logdata, wd->options, wd);
-        return AM_ERROR;
-    }
-    return AM_SUCCESS;
+    am_net_options_delete(work->options);
+    AM_FREE(work->openam, work->logdata, work->options, work);
+    return status;
 }
+
+#ifdef _WIN32
+static uint32_t audit_clock(void) {
+    return (uint32_t) (GetTickCount64() / 60000);
+}
+
+static am_bool_t audit_due(const struct am_audit_config *config, uint32_t now) {
+    return config->instance_id > 0 && config->list_hdr.first != 0 &&
+            (uint32_t) (now - config->last) >= (uint32_t) config->interval;
+}
+
+static am_bool_t claim_audit_instance(unsigned long instance_id, const char *path) {
+    struct am_audit_config *config;
+    am_bool_t claimed = AM_FALSE;
+    if (am_shm_lock(audit_shm) != AM_SUCCESS) return AM_FALSE;
+    uint32_t now = audit_clock();
+    config = get_audit_config(instance_id);
+    if (config != NULL && audit_due(config, now) && strcmp(config->config_file, path) == 0) {
+        config->last = now;
+        claimed = AM_TRUE;
+    }
+    am_shm_unlock(audit_shm);
+    return claimed;
+}
+#endif
 
 static void am_audit_tick(void *arg) {
     static const char *thisfunc = "am_audit_tick():";
-    int i;
+    struct {
+        unsigned long instance_id;
+        char config_file[AM_BOOTSTRAP_PATH_SIZE];
+    } due[AM_MAX_INSTANCES];
     struct am_audit *audit_data;
-    int lock_status, status;
+    int i, count = 0;
 
-    lock_status = am_shm_lock(audit_shm);
-    if (lock_status != AM_SUCCESS) {
-        return;
-    }
-
+    if (am_shm_lock(audit_shm) != AM_SUCCESS) return;
+#ifdef _WIN32
+    uint32_t now = audit_clock();
+#endif
     audit_data = get_audit_data();
-    if (audit_data == NULL) {
-        am_shm_unlock(audit_shm);
-        return;
-    }
-
-    for (i = 0; i < AM_MAX_INSTANCES; i++) {
-        if (audit_data->config[i].instance_id > 0 &&
-                (audit_data->config[i].interval == 1 ||
-                audit_data->config[i].interval == ++(audit_data->config[i].last))) {
-            /* reset run-count for this instance */
-            audit_data->config[i].last = 0;
-
-            status = extract_audit_entries(audit_data->config[i].instance_id, write_entries_to_server,
-                    throttle_ratio(), am_timer_elapsed);
-            if (status != AM_SUCCESS) {
-                AM_LOG_WARNING(audit_data->config[i].instance_id,
-                        "%s failed to extract audit entries (%s)", thisfunc, am_strerror(status));
-            }
+    if (audit_data != NULL) {
+        for (i = 0; i < AM_MAX_INSTANCES; i++) {
+            struct am_audit_config *config = &audit_data->config[i];
+#ifdef _WIN32
+            if (!audit_due(config, now)) continue;
+#else
+            if (config->instance_id == 0 || ++config->last < (uint32_t) config->interval) continue;
+            config->last = 0;
+            if (config->list_hdr.first == 0) continue;
+#endif
+            due[count].instance_id = config->instance_id;
+            memcpy(due[count].config_file, config->config_file, sizeof(due[count].config_file));
+            count++;
         }
     }
-
     am_shm_unlock(audit_shm);
+
+    for (i = 0; i < count; i++) {
+        unsigned long instance_id = due[i].instance_id;
+        const char *path = due[i].config_file;
+        am_config_t *conf = NULL;
+        am_status_t status;
+#ifdef _WIN32
+        if (am_log_is_iis_worker() && !am_win_file_readable(path)) continue;
+        if (!claim_audit_instance(instance_id, path)) continue;
+#endif
+
+        /* Configuration registration takes the audit lock, so resolve it outside that lock. */
+        status = am_get_agent_config(instance_id, path, &conf);
+        if (status == AM_SUCCESS) {
+            status = extract_audit_entries(instance_id, write_entries_to_server, conf,
+                    throttle_ratio(), am_timer_elapsed);
+        }
+        am_config_free(&conf);
+        if (status != AM_SUCCESS) {
+            AM_LOG_WARNING(instance_id, "%s failed to process audit entries (%s)", thisfunc, am_strerror(status));
+        }
+    }
 }
 
 int am_audit_processor_init() {
@@ -484,6 +488,10 @@ int am_audit_register_instance(am_config_t *conf) {
     int lock_status;
     am_request_t req;
     const char *openam;
+
+#ifdef _WIN32
+    if (ISVALID(conf->config) && strlen(conf->config) >= AM_BOOTSTRAP_PATH_SIZE) return AM_EINVAL;
+#endif
 
     lock_status = am_shm_lock(audit_shm);
     if (lock_status != AM_SUCCESS) {
@@ -518,7 +526,11 @@ int am_audit_register_instance(am_config_t *conf) {
             audit_data->config[i].instance_id = conf->instance_id;
             audit_data->config[i].interval = conf->audit_remote_interval <= 0 ?
                     DEFAULT_RUN_INTERVAL : conf->audit_remote_interval;
+#ifdef _WIN32
+            audit_data->config[i].last = audit_clock();
+#else
             audit_data->config[i].last = 0;
+#endif
             strncpy(audit_data->config[i].config_file, conf->config, sizeof (audit_data->config[i].config_file) - 1);
             strncpy(audit_data->config[i].openam, openam, sizeof (audit_data->config[i].openam) - 1);
             break;
