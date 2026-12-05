@@ -277,6 +277,7 @@ char *am_strrstr(const char *str, const char *search);
 int compare_property(const char *line, const char *property);
 
 int am_make_path(const char *path, void (*log)(const char *, ...));
+int am_make_instance_path(const char *path, void (*log)(const char *, ...));
 int am_delete_file(const char *fn);
 int am_delete_directory(const char *path);
 

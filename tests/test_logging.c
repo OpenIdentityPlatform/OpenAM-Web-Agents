@@ -165,6 +165,9 @@ static void verify_log_rotation(int marker_instance, char active[AM_PATH_SIZE]) 
     char first[AM_PATH_SIZE + 2], second[AM_PATH_SIZE + 2];
     char *seed, *data;
     size_t size, prefix;
+#ifndef _WIN32
+    struct stat original, rotated;
+#endif
 
 #ifdef _WIN32
     prefix = GetCurrentDirectoryA(AM_PATH_SIZE, active);
@@ -186,6 +189,10 @@ static void verify_log_rotation(int marker_instance, char active[AM_PATH_SIZE]) 
     assert_non_null(seed);
     memset(seed, 'x', log_size);
     assert_int_equal(write_file(active, seed, log_size), log_size);
+#ifndef _WIN32
+    assert_int_equal(chmod(active, 0240), 0);
+    assert_int_equal(stat(active, &original), 0);
+#endif
     assert_int_equal(write_file(first, existing, sizeof (existing) - 1), sizeof (existing) - 1);
 
     /* Registration writes the first entry and exceeds the rotation threshold. */
@@ -198,6 +205,12 @@ static void verify_log_rotation(int marker_instance, char active[AM_PATH_SIZE]) 
     assert_non_null(data);
     assert_string_equal(data, existing);
     free(data);
+#ifndef _WIN32
+    assert_int_equal(stat(second, &rotated), 0);
+    assert_int_equal(rotated.st_mode & 0777, 0240);
+    assert_int_equal(rotated.st_gid, original.st_gid);
+    assert_int_equal(chmod(second, 0640), 0);
+#endif
     data = load_file(second, &size);
     assert_non_null(data);
     assert_true(size > log_size);

@@ -351,12 +351,9 @@ static am_bool_t should_rotate_time(uint64_t ct) {
 #define file_stat_struct struct __stat64
 #define LOG_LINE_END "\r\n"
 #else
-#define file_open(name, write_only) \
-    open(name, O_CREAT | ((write_only) ? O_WRONLY : O_RDWR) | O_APPEND, S_IWUSR | S_IRUSR | S_IRGRP)
+#define file_open(name) open(name, O_CREAT | O_WRONLY | O_APPEND, S_IWUSR | S_IRUSR | S_IRGRP)
 #define file_close close
 #define file_fstat fstat
-#define file_seek lseek
-#define file_truncate ftruncate
 #define file_stat_struct struct stat
 #define LOG_LINE_END "\n"
 #endif
@@ -366,10 +363,8 @@ static BOOL log_archive_mark_delete(HANDLE handle) {
     FILE_DISPOSITION_INFO disposition = {TRUE};
     return SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof (disposition));
 }
-#endif
 
-static int log_archive_open(const char *name, int source, const file_stat_struct *snapshot) {
-#ifdef _WIN32
+static int log_archive_open(const char *name, int source) {
     HANDLE source_handle = (HANDLE) _get_osfhandle(source);
     BY_HANDLE_FILE_INFORMATION info;
     PSECURITY_DESCRIPTOR source_security = NULL;
@@ -378,17 +373,16 @@ static int log_archive_open(const char *name, int source, const file_stat_struct
     SECURITY_ATTRIBUTES attributes = {sizeof (attributes), &archive_security, FALSE};
     SECURITY_ATTRIBUTES *security = NULL;
     HANDLE handle;
-    DWORD status, flags = FILE_ATTRIBUTE_NORMAL;
+    DWORD status, flags = FILE_FLAG_OPEN_REPARSE_POINT;
     DWORD access = GENERIC_WRITE | DELETE;
     int archive;
-    (void) snapshot;
 
     if (!GetFileInformationByHandle(source_handle, &info)) {
         errno = EIO;
         return -1;
     }
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) != 0) {
-        flags = FILE_ATTRIBUTE_ENCRYPTED;
+        flags |= FILE_ATTRIBUTE_ENCRYPTED;
         access |= FILE_READ_ATTRIBUTES | WRITE_DAC;
     }
     status = GetSecurityInfo(source_handle, SE_FILE_OBJECT,
@@ -433,7 +427,7 @@ static int log_archive_open(const char *name, int source, const file_stat_struct
     }
 
     /* Encrypted files can inherit the parent DACL during creation. Apply the source DACL again. */
-    if (flags == FILE_ATTRIBUTE_ENCRYPTED &&
+    if ((flags & FILE_ATTRIBUTE_ENCRYPTED) != 0 &&
             (!GetFileInformationByHandle(handle, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) == 0 ||
             (security != NULL && SetSecurityInfo(handle, SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
@@ -454,11 +448,8 @@ static int log_archive_open(const char *name, int source, const file_stat_struct
         errno = error;
     }
     return archive;
-#else
-    (void) source;
-    return open(name, O_CREAT | O_EXCL | O_WRONLY, snapshot->st_mode & (S_IWUSR | S_IRUSR));
-#endif
 }
+#endif
 
 static int log_write_all(int fd, const char *data, unsigned int size) {
     while (size > 0) {
@@ -478,6 +469,7 @@ static int log_write_all(int fd, const char *data, unsigned int size) {
     return 0;
 }
 
+#ifdef _WIN32
 static int log_copy_snapshot(int source, int archive, uint64_t remaining) {
     char buffer[8192];
 
@@ -504,7 +496,91 @@ static int log_copy_snapshot(int source, int archive, uint64_t remaining) {
     return 0;
 }
 
-#ifndef _WIN32
+static int log_single_link(int fd) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle((HANDLE) _get_osfhandle(fd), &info)) {
+        errno = EIO;
+        return -1;
+    }
+    if (info.nNumberOfLinks != 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+#define LOG_ARCHIVE_NAME_SIZE (AM_PATH_SIZE + 1 + sizeof (unsigned int) * CHAR_BIT)
+
+static int log_archive_name(char *name, size_t size, const char *source, unsigned int index) {
+    int length = snprintf(name, size, "%s.%u", source, index);
+
+    if (length < 0 || (size_t) length >= size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+static int log_file_rotate(const char *file_name, int *file_handle) {
+    char archive_name[LOG_ARCHIVE_NAME_SIZE];
+    file_stat_struct snapshot, current;
+    int archive = -1;
+    int source = *file_handle;
+    int error = 0;
+
+    if (file_fstat(source, &snapshot) != 0) {
+        return -1;
+    }
+    if (!S_ISREG(snapshot.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (log_single_link(source) != 0) {
+        return -1;
+    }
+
+    for (unsigned int idx = 1; idx != 0; ++idx) {
+        if (log_archive_name(archive_name, sizeof (archive_name), file_name, idx) != 0) {
+            return -1;
+        }
+        archive = log_archive_open(archive_name, source);
+        if (archive != -1) {
+            break;
+        }
+        if (errno != EEXIST) {
+            return -1;
+        }
+    }
+    if (archive == -1) {
+        return -1;
+    }
+
+    /* The log worker serializes its writes. Check for external changes during the copy. */
+    if (log_copy_snapshot(source, archive, snapshot.st_size) != 0 || fsync(archive) != 0 ||
+            file_fstat(source, &current) != 0 || log_single_link(source) != 0) {
+        error = errno;
+    } else if (current.st_size != snapshot.st_size ||
+            current.st_ctime != snapshot.st_ctime || current.st_mtime != snapshot.st_mtime) {
+        error = EAGAIN;
+    }
+    if (error != 0) {
+        if (!log_archive_mark_delete((HANDLE) _get_osfhandle(archive))) {
+            fprintf(stderr, "log_file_rotate(): could not remove incomplete log archive %s (error: %lu)\n",
+                    archive_name, GetLastError());
+        }
+        file_close(archive);
+        errno = error;
+        return -1;
+    }
+    if (file_close(archive) != 0) {
+        return -1;
+    }
+    /* Keep the complete archive if truncation fails. */
+    return file_truncate(source, 0);
+}
+#else
 static int log_archive_rename(const char *source, const char *archive) {
 #if defined(__linux__) && defined(SYS_renameat2)
     /* Use the syscall directly to support glibc versions without renameat2(). */
@@ -523,112 +599,197 @@ static int log_archive_rename(const char *source, const char *archive) {
     errno = ENOSYS;
     return -1;
 }
+
+static void log_close_source(int *file_handle) {
+    int error = errno;
+    file_close(*file_handle);
+    *file_handle = -1;
+    errno = error;
+}
+
+static int log_open_staging(int parent, const char *name) {
+    struct stat st;
+    int fd, error;
+
+    if (mkdirat(parent, name, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) {
+        return -1;
+    }
+    if (fstat(fd, &st) != 0) {
+        error = errno;
+    } else if (st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) {
+        error = EPERM;
+    } else {
+        return fd;
+    }
+    close(fd);
+    errno = error;
+    return -1;
+}
+
+#if defined(O_SEARCH)
+#define LOG_DIRECTORY_SEARCH O_SEARCH
+#elif defined(O_PATH)
+#define LOG_DIRECTORY_SEARCH O_PATH
+#else
+#define LOG_DIRECTORY_SEARCH O_RDONLY
 #endif
 
-static int log_single_link(int fd, const file_stat_struct *st) {
-#ifdef _WIN32
-    BY_HANDLE_FILE_INFORMATION info;
-    (void) st;
-    if (!GetFileInformationByHandle((HANDLE) _get_osfhandle(fd), &info)) {
-        errno = EIO;
+static am_bool_t log_same_file(const struct stat *first, const struct stat *second) {
+    return first->st_dev == second->st_dev && first->st_ino == second->st_ino;
+}
+
+static int log_rotate_staged(const char *file_name, int *file_handle, const struct stat *snapshot) {
+    char archive_name[LOG_ARCHIVE_NAME_SIZE];
+    char staging_name[64], pending[64], probe[sizeof (pending) + sizeof (".link")];
+    char *path = strdup(file_name), *name;
+    const char *directory = ".";
+    struct stat entry, target, staged;
+    int parent = -1, staging = -1, placeholder;
+    int result = -1, error;
+
+    if (path == NULL) {
         return -1;
     }
-    if (info.nNumberOfLinks != 1) {
-#else
-    (void) fd;
-    if (st->st_nlink != 1) {
-#endif
-        errno = EINVAL;
-        return -1;
+    name = strrchr(path, '/');
+    if (name == NULL) {
+        name = path;
+    } else {
+        directory = name == path ? "/" : path;
+        *name++ = '\0';
     }
-    return 0;
+    parent = open(directory, LOG_DIRECTORY_SEARCH | O_DIRECTORY | O_CLOEXEC);
+    if (parent == -1) goto done;
+
+    if (fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) != 0 ||
+            fstatat(parent, name, &target, 0) != 0) {
+        if (errno == ENOENT) log_close_source(file_handle);
+        goto done;
+    }
+    if (!log_same_file(&target, snapshot) ||
+            (!S_ISLNK(entry.st_mode) && !log_same_file(&entry, snapshot))) {
+        log_close_source(file_handle);
+        errno = EAGAIN;
+        goto done;
+    }
+
+    /* Keep the staging directory for future rotations and for recovery after a failed rollback. */
+    snprintf(staging_name, sizeof (staging_name), ".openam-rotation-%lu", (unsigned long) geteuid());
+    staging = log_open_staging(parent, staging_name);
+    if (staging == -1) goto done;
+
+    uuid(pending, sizeof (pending));
+    placeholder = openat(staging, pending, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (placeholder == -1) goto done;
+    close(placeholder);
+
+    /* Verify hard-link support and permissions before moving the active name. */
+    snprintf(probe, sizeof (probe), "%s.link", pending);
+    if (linkat(parent, name, staging, probe, 0) != 0) {
+        error = errno;
+        if (error == ENOENT) log_close_source(file_handle);
+        goto remove_pending;
+    }
+    error = 0;
+    if (fstatat(staging, probe, &staged, AT_SYMLINK_NOFOLLOW) != 0) {
+        error = errno;
+    } else if (!log_same_file(&staged, &entry)) {
+        error = EAGAIN;
+    }
+    if (unlinkat(staging, probe, 0) != 0 && error == 0) error = errno;
+    if (error != 0) goto remove_pending;
+
+    /* Move the directory entry, preserving the inode or symbolic link as rename does. */
+    if (renameat(parent, name, staging, pending) != 0) {
+        error = errno;
+        if (error == ENOENT) log_close_source(file_handle);
+        goto remove_pending;
+    }
+    log_close_source(file_handle);
+
+    if (fstatat(staging, pending, &staged, AT_SYMLINK_NOFOLLOW) != 0) {
+        error = errno;
+    } else if (!log_same_file(&staged, &entry)) {
+        error = EAGAIN;
+    } else {
+        for (unsigned int idx = 1; idx != 0; ++idx) {
+            if (log_archive_name(archive_name, sizeof (archive_name), name, idx) != 0) break;
+            if (linkat(staging, pending, parent, archive_name, 0) == 0) {
+                result = 0;
+                error = 0;
+                goto remove_pending;
+            }
+            if (errno != EEXIST) break;
+        }
+        error = errno;
+    }
+
+    /* Restore the active name only if no one has recreated it. Retain the inode on failure. */
+    if (linkat(staging, pending, parent, name, 0) != 0) {
+        fprintf(stderr, "log_file_rotate(): retained log in %s/%s/%s (restore error: %d)\n",
+                directory, staging_name, pending, errno);
+        errno = error;
+        goto done;
+    }
+
+remove_pending:
+    if (unlinkat(staging, pending, 0) != 0) {
+        fprintf(stderr, "log_file_rotate(): could not clean up %s/%s/%s (error: %d)\n",
+                directory, staging_name, pending, errno);
+    }
+    errno = error;
+
+done:
+    error = errno;
+    if (staging != -1) close(staging);
+    if (parent != -1) close(parent);
+    free(path);
+    errno = error;
+    return result;
 }
 
 static int log_file_rotate(const char *file_name, int *file_handle) {
-    char archive_name[AM_PATH_SIZE + 1 + sizeof (unsigned int) * CHAR_BIT];
-    file_stat_struct snapshot, current;
-    int archive = -1;
-    int source = *file_handle;
-    int error = 0;
-#ifndef _WIN32
-    am_bool_t try_rename = AM_TRUE;
-#endif
+    char archive_name[LOG_ARCHIVE_NAME_SIZE];
+    struct stat snapshot, active;
 
-    if (file_fstat(source, &snapshot) != 0) {
+    if (file_fstat(*file_handle, &snapshot) != 0) {
         return -1;
     }
     if (!S_ISREG(snapshot.st_mode)) {
         errno = EINVAL;
         return -1;
     }
+    if (stat(file_name, &active) != 0) {
+        if (errno != ENOENT) return -1;
+        log_close_source(file_handle);
+        return 0;
+    }
+    if (!log_same_file(&active, &snapshot)) {
+        log_close_source(file_handle);
+        return 0;
+    }
 
     for (unsigned int idx = 1; idx != 0; ++idx) {
-        int length = snprintf(archive_name, sizeof (archive_name), "%s.%u", file_name, idx);
-        if (length < 0 || (size_t) length >= sizeof (archive_name)) {
-            errno = ENAMETOOLONG;
+        if (log_archive_name(archive_name, sizeof (archive_name), file_name, idx) != 0) {
             return -1;
         }
-#ifndef _WIN32
-        if (try_rename) {
-            if (log_archive_rename(file_name, archive_name) == 0) {
-                file_close(source);
-                *file_handle = -1;
-                return 0;
-            }
-            if (errno == EEXIST) {
-                continue;
-            }
-            if (errno != ENOSYS && errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) {
-                return -1;
-            }
-            try_rename = AM_FALSE;
+        if (log_archive_rename(file_name, archive_name) == 0) {
+            log_close_source(file_handle);
+            return 0;
         }
-#endif
-        if (log_single_link(source, &snapshot) != 0) {
+        if (errno == EEXIST) continue;
+        if (errno == ENOENT) log_close_source(file_handle);
+        if (errno != ENOSYS && errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL) {
             return -1;
         }
-        archive = log_archive_open(archive_name, source, &snapshot);
-        if (archive != -1) {
-            break;
-        }
-        if (errno != EEXIST) {
-            return -1;
-        }
+        return log_rotate_staged(file_name, file_handle, &snapshot);
     }
-    if (archive == -1) {
-        return -1;
-    }
-
-    /* The log worker serializes its writes. Check for external changes during the copy. */
-    if (log_copy_snapshot(source, archive, snapshot.st_size) != 0 || fsync(archive) != 0 ||
-            file_fstat(source, &current) != 0 || log_single_link(source, &current) != 0) {
-        error = errno;
-    } else if (current.st_size != snapshot.st_size ||
-            current.st_ctime != snapshot.st_ctime || current.st_mtime != snapshot.st_mtime) {
-        error = EAGAIN;
-    }
-    if (error != 0) {
-#ifdef _WIN32
-        if (!log_archive_mark_delete((HANDLE) _get_osfhandle(archive))) {
-            fprintf(stderr, "log_file_rotate(): could not remove incomplete log archive %s (error: %lu)\n",
-                    archive_name, GetLastError());
-        }
-#else
-        if (unlink(archive_name) != 0) {
-            fprintf(stderr, "log_file_rotate(): could not remove incomplete log archive %s (error: %d)\n",
-                    archive_name, errno);
-        }
-#endif
-        file_close(archive);
-        errno = error;
-        return -1;
-    }
-    if (file_close(archive) != 0) {
-        return -1;
-    }
-    /* Keep the complete archive if truncation fails. */
-    return file_truncate(source, 0);
+    return -1;
 }
+#endif
 
 static void log_file_write(unsigned long instance_id, const char *data, unsigned int data_sz,
         struct log_files *f, struct log_file *file_cache, am_bool_t is_audit) {
@@ -636,7 +797,7 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
     uint64_t file_created, fsize;
     int32_t file_handle, max_size;
     const char *file_name;
-    int status;
+    int status, stat_result = -1;
 
     if (ISINVALID(data) || !data_sz || file_cache == NULL) {
         return;
@@ -662,21 +823,35 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
         return;
     }
 
+    if (file_handle != -1) {
+        stat_result = file_fstat(file_handle, &st);
+#ifndef _WIN32
+        if (stat_result == 0 && st.st_nlink == 0) {
+            log_close_source(&file_handle);
+        }
+#endif
+    }
     if (file_handle == -1) {
-        /* this is a new file - try to open/create one */
+#ifdef _WIN32
         file_handle = file_open(file_name, AM_FALSE);
         if (file_handle == -1 && errno == EACCES) {
             /* Keep writing to logs for which the agent has no read permission. */
             file_handle = file_open(file_name, AM_TRUE);
         }
-#ifdef _WIN32
         if (file_handle != -1) {
             file_created = time(NULL);
         }
+#else
+        file_handle = file_open(file_name);
 #endif
+        status = errno;
+        if (file_handle != -1) {
+            stat_result = file_fstat(file_handle, &st);
+        }
+    } else {
+        status = errno;
     }
-    status = errno;
-    if (file_handle == -1 || file_fstat(file_handle, &st) != 0) {
+    if (file_handle == -1 || stat_result != 0) {
         fprintf(stderr, "log_file_write(): failed to open log file %s: (error: %d/%d)\n",
                 file_name, status, errno);
         if (file_handle != -1) {
