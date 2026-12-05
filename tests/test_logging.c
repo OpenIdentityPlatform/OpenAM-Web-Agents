@@ -86,16 +86,11 @@ static void test_threaded_logging(int instance, int nthreads, int nlogs) {
     free(ranges);
 }
 
-/* The logger writes asynchronously. Wait for the marker queued after all producers join. */
-static void verify_file(int instance, const char *path, int count) {
-    const char *marker = "END OF LOG TEST";
-    unsigned char *seen = calloc(count, sizeof (*seen));
-    char *data = NULL, *cursor, *line;
+/* The logger writes asynchronously. A marker confirms that prior writes have finished. */
+static char *wait_for_log_marker(int instance, const char *path, const char *marker) {
+    char *data = NULL;
     size_t size;
     time_t deadline = time(NULL) + 60;
-    int messages = 0;
-
-    assert_non_null(seen);
     AM_LOG_DEBUG(instance, "%s", marker);
     do {
         free(data);
@@ -105,7 +100,16 @@ static void verify_file(int instance, const char *path, int count) {
     } while (time(NULL) < deadline);
     assert_non_null(data);
     assert_non_null(strstr(data, marker));
+    return data;
+}
 
+static void verify_file(int instance, const char *path, int count) {
+    unsigned char *seen = calloc(count, sizeof (*seen));
+    char *data, *cursor, *line;
+    int messages = 0;
+
+    assert_non_null(seen);
+    data = wait_for_log_marker(instance, path, "END OF LOG TEST");
     cursor = data;
     while ((line = am_strsep(&cursor, "\n")) != NULL) {
         char *message = strstr(line, "message ");
@@ -126,11 +130,97 @@ static void verify_file(int instance, const char *path, int count) {
     free(seen);
 }
 
+#ifndef _WIN32
+static void verify_log_rotation_failure(int marker_instance, const char *seed, size_t log_size) {
+    char active[AM_PATH_SIZE];
+    char *data;
+    size_t size;
+    unsigned long instance = (unsigned long) marker_instance + 2;
+
+    /* The log name fits, but its numbered archive exceeds the component limit. */
+    if (pathconf(".", _PC_NAME_MAX) != AM_PATH_SIZE - 1) {
+        return;
+    }
+    memset(active, 'b', AM_PATH_SIZE - 2);
+    active[AM_PATH_SIZE - 2] = '\0';
+    assert_int_equal(write_file(active, seed, log_size), log_size);
+    am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, (int) log_size,
+            "temp-audit.log", 0, 0, "temp-agent.conf");
+    data = wait_for_log_marker(marker_instance, "temp-debug.log", "ROTATION FAILURE PROCESSED");
+    free(data);
+
+    data = load_file(active, &size);
+    assert_non_null(data);
+    assert_true(size > log_size);
+    assert_memory_equal(data, seed, log_size);
+    free(data);
+    am_delete_file(active);
+}
+#endif
+
+static void verify_log_rotation(int marker_instance, char active[AM_PATH_SIZE]) {
+    const unsigned long instance = (unsigned long) marker_instance + 1;
+    const char existing[] = "previous log archive";
+    const size_t log_size = 5 * 1024 * 1024;
+    char first[AM_PATH_SIZE + 2], second[AM_PATH_SIZE + 2];
+    char *seed, *data;
+    size_t size, prefix;
+
+#ifdef _WIN32
+    prefix = GetCurrentDirectoryA(AM_PATH_SIZE, active);
+    assert_true(prefix > 0);
+#else
+    assert_non_null(getcwd(active, AM_PATH_SIZE));
+    prefix = strlen(active);
+#endif
+    assert_true(prefix < AM_PATH_SIZE - 2 - sizeof ("rotate-"));
+    active[prefix++] = FILE_PATH_SEP[0];
+    memcpy(active + prefix, "rotate-", sizeof ("rotate-") - 1);
+    prefix += sizeof ("rotate-") - 1;
+    memset(active + prefix, 'a', AM_PATH_SIZE - 2 - prefix);
+    active[AM_PATH_SIZE - 2] = '\0';
+    snprintf(first, sizeof (first), "%s.1", active);
+    snprintf(second, sizeof (second), "%s.2", active);
+
+    seed = malloc(log_size);
+    assert_non_null(seed);
+    memset(seed, 'x', log_size);
+    assert_int_equal(write_file(active, seed, log_size), log_size);
+    assert_int_equal(write_file(first, existing, sizeof (existing) - 1), sizeof (existing) - 1);
+
+    /* Registration writes the first entry and exceeds the rotation threshold. */
+    am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, (int) log_size,
+            "temp-audit.log", 0, 0, "temp-agent.conf");
+    data = wait_for_log_marker(marker_instance, "temp-debug.log", "ROTATION PROCESSED");
+    free(data);
+
+    data = load_file(first, &size);
+    assert_non_null(data);
+    assert_string_equal(data, existing);
+    free(data);
+    data = load_file(second, &size);
+    assert_non_null(data);
+    assert_true(size > log_size);
+    assert_memory_equal(data, seed, log_size);
+    free(data);
+
+    data = wait_for_log_marker((int) instance, active, "AFTER ROTATION");
+    assert_true(strlen(data) < log_size);
+    free(data);
+    am_delete_file(first);
+    am_delete_file(second);
+#ifndef _WIN32
+    verify_log_rotation_failure(marker_instance, seed, log_size);
+#endif
+    free(seed);
+}
+
 /*
  * log to a file with multiple threads and ensure that each message is present
  */
 void test_logging(void **state) {
     int instance = AM_DEFAULT_AGENT_ID;
+    char rotated_log[AM_PATH_SIZE];
 
     assert_int_equal(am_log_cleanup(instance), AM_SUCCESS);
 #ifdef _WIN32
@@ -149,6 +239,8 @@ void test_logging(void **state) {
 
     verify_file(instance, "temp-debug.log", NTHREADS * NLOGS);
 
+    verify_log_rotation(instance, rotated_log);
+
 #ifdef _WIN32
     assert_int_equal(am_shutdown(instance), AM_SUCCESS);
     am_worker_pool_init_reset();
@@ -159,4 +251,5 @@ void test_logging(void **state) {
 
     am_delete_file("temp-debug.log");
     am_delete_file("temp-audit.log");
+    am_delete_file(rotated_log);
 }
