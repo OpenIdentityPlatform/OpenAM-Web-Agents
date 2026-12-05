@@ -12,7 +12,10 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
+
+#include <limits.h>
 
 #include "platform.h"
 #include "am.h"
@@ -1197,33 +1200,61 @@ int remove_cookie(am_request_t *rq, const char *cookie_name, char **cookie_hdr) 
 }
 
 char *load_file(const char *filepath, size_t *data_sz) {
-    char *text = NULL;
+    char *text;
+    size_t size, offset = 0;
     int fd;
-    struct stat st;
-    if (stat(filepath, &st) == -1) {
-        return NULL;
-    }
 #ifdef _WIN32
-    fd = _open(filepath, _O_BINARY | _O_RDONLY);
+    struct __stat64 st;
+    fd = _open(filepath, _O_BINARY | _O_RDONLY | _O_NOINHERIT);
 #else
-    fd = open(filepath, O_RDONLY);
+    struct stat st;
+    fd = open(filepath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 #endif
     if (fd == -1) {
         return NULL;
     }
-    text = malloc(st.st_size + 1);
-    if (text != NULL) {
-        if (st.st_size != read(fd, text, st.st_size)) {
+    if (
+#ifdef _WIN32
+            _fstat64(fd, &st) != 0 ||
+#else
+            fstat(fd, &st) != 0 ||
+#endif
+            !S_ISREG(st.st_mode) || st.st_size < 0 || (uintmax_t) st.st_size > SIZE_MAX - 1) {
+        close(fd);
+        return NULL;
+    }
+
+    size = (size_t) st.st_size;
+    text = malloc(size + 1);
+    if (text == NULL) {
+        close(fd);
+        return NULL;
+    }
+    while (offset < size) {
+        size_t bytes = size - offset;
+        if (bytes > INT_MAX) {
+            bytes = INT_MAX;
+        }
+#ifdef _WIN32
+        int n = _read(fd, text + offset, (unsigned int) bytes);
+#else
+        ssize_t n = read(fd, text + offset, bytes);
+#endif
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
             close(fd);
             free(text);
             return NULL;
         }
-        text[st.st_size] = '\0';
-        if (data_sz) {
-            *data_sz = st.st_size;
-        }
+        offset += (size_t) n;
     }
     close(fd);
+    text[size] = '\0';
+    if (data_sz != NULL) {
+        *data_sz = size;
+    }
     return text;
 }
 
@@ -2089,123 +2120,204 @@ int am_delete_directory(const char *path) {
 
     ret = SHFileOperation(&file_op);
     free(tempdir);
-    return ret;
+    return ret == 0 && file_op.fAnyOperationsAborted ? ERROR_CANCELLED : ret;
 }
 #else
 
-static int delete_directory(const char *path, const struct stat *s, int flag, struct FTW *f) {
-    int status;
-    int (*rm_func)(const char *);
-    switch (flag) {
-        default: rm_func = unlink;
-            break;
-        case FTW_DP: rm_func = rmdir;
-    }
-    status = rm_func(path);
-    return status;
-}
+#define DIRECTORY_OPEN_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#if defined(O_SEARCH)
+#define DIRECTORY_SEARCH_FLAGS (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_PATH)
+#define DIRECTORY_SEARCH_FLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#else
+#define DIRECTORY_SEARCH_FLAGS DIRECTORY_OPEN_FLAGS
+#endif
 
-int am_delete_directory(const char *path) {
-    if (nftw(path, delete_directory, 32, FTW_DEPTH)) {
+static int delete_directory_at(int parent, const char *name);
+
+/* Consume the open directory descriptor, including on failure. */
+static int delete_directory_contents(int fd) {
+    int status = 0;
+    DIR *dir = fdopendir(fd);
+
+    if (dir == NULL) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+
+    for (;;) {
+        struct dirent *entry;
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) {
+            status = errno;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+
+        if (unlinkat(fd, entry->d_name, 0) == 0 || errno == ENOENT) continue;
+        if (errno == EISDIR || errno == EPERM) {
+            if (delete_directory_at(fd, entry->d_name) == 0 || errno == ENOENT) continue;
+        }
+        status = errno;
+        break;
+    }
+    if (closedir(dir) != 0 && status == 0) status = errno;
+    if (status != 0) {
+        errno = status;
         return -1;
     }
     return 0;
 }
+
+static int delete_directory_at(int parent, const char *name) {
+    int fd = openat(parent, name, DIRECTORY_OPEN_FLAGS | O_NOFOLLOW);
+
+    if (fd == -1 || delete_directory_contents(fd) != 0) return -1;
+    return unlinkat(parent, name, AT_REMOVEDIR);
+}
+
+int am_delete_directory(const char *path) {
+    char *copy, *end, *name;
+    const char *parent = ".";
+    int fd, result, error;
+
+    if (path == NULL || *path == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    copy = strdup(path);
+    if (copy == NULL) return -1;
+    end = copy + strlen(copy);
+    while (end > copy && end[-1] == '/') *--end = '\0';
+    end = strrchr(copy, '/');
+    name = end == NULL ? copy : end + 1;
+    if (end != NULL) {
+        *end = '\0';
+        parent = end == copy ? "/" : copy;
+    }
+    if (*name == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        free(copy);
+        errno = EINVAL;
+        return -1;
+    }
+
+    fd = open(parent, DIRECTORY_SEARCH_FLAGS);
+    result = fd == -1 ? -1 : delete_directory_at(fd, name);
+    error = errno;
+    if (fd != -1) close(fd);
+    free(copy);
+    errno = error;
+    return result;
+}
 #endif
 
 int am_delete_file(const char *fn) {
-    struct stat sb;
-    if (stat(fn, &sb) == 0) {
-#ifdef _WIN32 
-        return am_delete_directory(fn);
-#else
-        if (S_ISREG(sb.st_mode) || S_ISLNK(sb.st_mode)) {
-            return unlink(fn);
-        } else if (S_ISDIR(sb.st_mode)) {
-            return am_delete_directory(fn);
-        }
-#endif
-    }
-    return -1;
+    return unlink(fn);
 }
 
-/**
- * Make a directory, owned by the specifed uid (if not NULL) and group owned
- * by the specified group id (if not NULL).  Note that if uid is not null, then
- * gid is not expected to be null (i.e. its value will also be used).  Note that
- * this is called from admin.c and therefore from the installer.
- *
- * @param path The directory path to create.
- * @param uid Pointer to the user id, null if not available.
- * @param gid Pointer to the group id, null if not available.
- * @param log Pointer to the agentadmin logger, null if not available.
- */
-int am_make_path(const char* path, uid_t* uid, gid_t* gid, void (*log)(const char *, ...)) {
-#ifdef _WIN32 
-    int skip = 0, s = '\\';
-    int nmode = _S_IREAD | _S_IWRITE;
-#else
-    int s = '/';
-    int nmode = 0770;
-#endif
-    int rv;
-    char *p = NULL;
-    size_t len;
-    char *tmp = strdup(path);
-    struct stat st;
-
-    if (tmp != NULL) {
-        len = strlen(tmp);
-        if (tmp[len - 1] == '/' || tmp[len - 1] == '\\') {
-            tmp[len - 1] = 0;
-        }
-        for (p = tmp + 1; *p; p++) {
-            if (*p == '/' || *p == '\\') {
-                *p = 0;
-
-                /* only do this if the entry does not exist in the file system */
-                if (stat(tmp, &st) != 0
 #ifdef _WIN32
-                        && skip++ > 0  /* on Windows first segment is the drive name - skip it */
-#endif           
-                        ) {
-                    rv = mkdir(tmp, nmode);
-                    if (rv != 0 && log != NULL) {
-                        log("failed to create directory %s (error: %d)", LOGEMPTY(tmp), errno);
-                    }
-#ifndef _WIN32
-                    if (uid != NULL) {
-                        rv = chown(tmp, *uid, *gid);
-                        if (rv != 0 && log != NULL) {
-                            log("failed to change directory %s owner to %d:%d (error: %d)",
-                                    LOGEMPTY(tmp), *uid, *gid, errno);
-                        }
-                    }
-#endif
-                }
-                *p = s;
-            }
-        }
+static int make_path(const char *path, unsigned int mode) {
+    char *copy = strdup(path);
+    char *p;
+    int status = 0;
 
-        /* again, only do this if the entry does not exist */
-        if (stat(tmp, &st) != 0) {
-            rv = mkdir(tmp, nmode);
-            if (rv != 0 && log != NULL) {
-                log("failed to create directory %s (error: %d)", LOGEMPTY(tmp), errno);
-            }
-#ifndef _WIN32
-            if (uid != NULL) {
-                rv = chown(tmp, *uid, *gid);
-                if (rv != 0 && log != NULL) {
-                    log("failed to change directory %s owner to %d:%d (error: %d)",
-                            LOGEMPTY(tmp), *uid, *gid, errno);
-                }
-            }
-#endif
-        }
-        free(tmp);
+    (void) mode;
+    if (copy == NULL) return -1;
+    for (p = copy; *p; p++) {
+        if (*p == '/') *p = '\\';
     }
+    p = PathSkipRootA(copy);
+    if (p == NULL) {
+        p = copy;
+        if (isalpha((unsigned char) p[0]) && p[1] == ':') p += 2;
+    }
+    while (*p) {
+        char saved;
+        struct __stat64 st;
+
+        if (*p == '\\') {
+            p++;
+            continue;
+        }
+        p += strcspn(p, "\\");
+        saved = *p;
+        *p = '\0';
+        if (_mkdir(copy) != 0) {
+            if (errno != EEXIST || _stat64(copy, &st) != 0) {
+                status = errno;
+                break;
+            }
+            if (!S_ISDIR(st.st_mode)) {
+                status = ENOTDIR;
+                break;
+            }
+        }
+        if (!saved) break;
+        *p++ = saved;
+    }
+    free(copy);
+    if (status == 0) return 0;
+    errno = status;
+    return -1;
+}
+#else
+/* Return the opened leaf so that callers can operate relative to it. */
+static int make_path(const char *path, unsigned int mode) {
+    char *copy = strdup(path), *part, *rest;
+    int fd, next;
+
+    if (copy == NULL) return -1;
+    fd = open(*path == '/' ? "/" : ".", DIRECTORY_SEARCH_FLAGS);
+    for (part = strtok_r(copy, "/\\", &rest); fd != -1 && part;
+            part = strtok_r(NULL, "/\\", &rest)) {
+        int error;
+        next = openat(fd, part, DIRECTORY_SEARCH_FLAGS);
+        if (next == -1 && errno == ENOENT) {
+            if (mkdirat(fd, part, mode) == 0) {
+                next = openat(fd, part, DIRECTORY_SEARCH_FLAGS | O_NOFOLLOW);
+            } else if (errno == EEXIST) {
+                next = openat(fd, part, DIRECTORY_SEARCH_FLAGS);
+            }
+        }
+        error = errno;
+        close(fd);
+        fd = next;
+        errno = error;
+    }
+    free(copy);
+    return fd;
+}
+#endif
+
+static int make_path_logged(const char *path, unsigned int mode, void (*log)(const char *, ...)) {
+    int result;
+
+    if (path == NULL || *path == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+    result = make_path(path, mode);
+    if (result == -1) {
+        int error = errno;
+        if (log != NULL) log("failed to create directory %s (error: %d)", path, error);
+        errno = error;
+        return -1;
+    }
+#ifndef _WIN32
+    close(result);
+#endif
     return 0;
+}
+
+int am_make_path(const char *path, void (*log)(const char *, ...)) {
+    return make_path_logged(path, 0770, log);
+}
+
+int am_make_instance_path(const char *path, am_bool_t change_owner, void (*log)(const char *, ...)) {
+    return make_path_logged(path, change_owner ? 0750 : 0770, log);
 }
 
 #ifdef _WIN32 
@@ -2288,239 +2400,206 @@ struct dirent *readdir(DIR *dp) {
     return &(dp->dent);
 }
 
-static int readdir_r(DIR *dp, struct dirent *entry, struct dirent **result) {
-    if (!dp || dp->finished) {
-        *result = NULL;
-        return 0;
-    }
-
-    if (dp->offset != 0) {
-        if (_findnext(dp->handle, &(dp->fileinfo)) < 0) {
-            dp->finished = 1;
-            *result = NULL;
-            return 0;
-        }
-    }
-    dp->offset++;
-    strncpy(dp->dent.d_name, dp->fileinfo.name, AM_URI_SIZE);
-    dp->dent.d_type = 0;
-    if (dp->fileinfo.attrib & _A_SUBDIR) {
-        dp->dent.d_type = 1;
-    }
-    dp->dent.d_ino = 1;
-    dp->dent.d_reclen = (unsigned short) strlen(dp->dent.d_name);
-    dp->dent.d_off = dp->offset;
-    memcpy(entry, &dp->dent, sizeof (*entry));
-    *result = &dp->dent;
-    return 0;
-}
-
 #endif /* _WIN32 */
 
-static int am_alphasort(const struct dirent **_a, const struct dirent **_b) {
-    struct dirent **a = (struct dirent **) _a;
-    struct dirent **b = (struct dirent **) _b;
-    int a_idx = atoi((*a)->d_name + 6); /* am_file_filter allows only 'agent_XYZ' file names here */
-    int b_idx = atoi((*b)->d_name + 6);
-    return a_idx == b_idx ? 0 : (a_idx > b_idx ? 1 : -1);
+static int next_agent_id(DIR *dir) {
+    long highest = 0;
+
+    for (;;) {
+        struct dirent *entry;
+        char *end;
+        long id;
+
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) {
+#ifdef _WIN32
+            if (errno == ENOENT) errno = 0; /* _findnext() reached the end. */
+#endif
+            if (errno != 0) return 0;
+            break;
+        }
+        if (strncasecmp(entry->d_name, "agent_", 6) != 0 ||
+                !isdigit((unsigned char) entry->d_name[6])) continue;
+        id = strtol(entry->d_name + 6, &end, 10);
+        if (*end != '\0' || errno == ERANGE) continue;
+#if LONG_MAX > INT_MAX
+        if (id > INT_MAX) continue;
+#endif
+        if (id > highest) highest = id;
+    }
+    if (highest == INT_MAX) {
+        errno = EOVERFLOW;
+        return 0;
+    }
+    return (int) highest + 1;
 }
 
-static int am_file_filter(const struct dirent *_a) {
-    return (strncasecmp(_a->d_name, "agent_", 6) == 0);
+#ifdef _WIN32
+static int make_agent_layout(const char *path, const char *sep, void (*log)(const char *, ...)) {
+    const char *parts[] = {"config", "logs\\debug", "logs\\audit"};
+    size_t i;
+
+    for (i = 0; i < sizeof (parts) / sizeof (parts[0]); i++) {
+        char *child = NULL;
+        int result;
+
+        am_asprintf(&child, "%s%s%s", path, sep, parts[i]);
+        if (child == NULL) {
+            errno = ENOMEM;
+            return -1;
+        }
+        result = am_make_path(child, log);
+        free(child);
+        if (result != 0) return -1;
+    }
+    return 0;
+}
+#else
+static int create_agent_directory_at(int parent, const char *name, int change_owner) {
+    struct stat st;
+    int fd, error;
+
+    if (change_owner) {
+        /* mkdirat does not return a handle. Protect the new entry until openat pins it. */
+        if (fstat(parent, &st) != 0) return -1;
+        if ((st.st_uid != 0 && st.st_uid != geteuid()) ||
+                ((st.st_mode & (S_IWGRP | S_IWOTH)) && !(st.st_mode & S_ISVTX))) {
+            errno = EPERM;
+            return -1;
+        }
+    }
+    /* A group-writable entry is not protected by a sticky parent on every platform. */
+    if (mkdirat(parent, name, change_owner ? 0750 : 0770) != 0) return -1;
+    fd = openat(parent, name, DIRECTORY_OPEN_FLAGS | O_NOFOLLOW);
+    if (fd == -1) {
+        error = errno;
+        unlinkat(parent, name, AT_REMOVEDIR);
+        errno = error;
+        return -1;
+    }
+    if (!change_owner) return fd;
+    if (fstat(fd, &st) != 0) {
+        error = errno;
+        unlinkat(parent, name, AT_REMOVEDIR);
+    } else {
+        if (st.st_uid == geteuid()) return fd;
+        error = EPERM;
+    }
+    close(fd);
+    errno = error;
+    return -1;
 }
 
-static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
-        int (*select)(const struct dirent *),
-        int (*compar)(const struct dirent **, const struct dirent **)) {
-    int len, used, allocated, i;
+static int make_agent_layout(int root, uid_t *uid, gid_t *gid) {
+    const char *parts[] = {"config", "logs", "debug", "audit"};
+    const size_t parents[] = {0, 0, 2, 2}; /* All but debug and audit are under the root. */
+    int dirs[] = {root, -1, -1, -1, -1};
+    size_t i, opened = 1;
+    int status = 0;
+
+    for (i = 0; i < sizeof (parts) / sizeof (parts[0]); i++) {
+        dirs[opened] = create_agent_directory_at(dirs[parents[i]], parts[i], uid != NULL);
+        if (dirs[opened] == -1) {
+            status = errno;
+            break;
+        }
+        opened++;
+    }
+    if (status == 0 && uid != NULL) {
+        /* Hand over the directories from the leaves up, after the whole tree exists. */
+        for (i = opened; i > 0; i--) {
+            if (fchown(dirs[i - 1], *uid, *gid) != 0) {
+                status = errno;
+                break;
+            }
+        }
+    }
+    for (i = 1; i < opened; i++) close(dirs[i]);
+    if (status == 0) return 0;
+    errno = status;
+    return -1;
+}
+#endif
+
+int am_create_agent_dir(const char *sep, const char *path,
+        char **created_name, char **created_name_simple,
+        uid_t *uid, gid_t *gid, void (*log)(const char *, ...)) {
     DIR *dir;
-    struct dirent *ent, *ent2, *dirbuf;
-    struct dirent **namelist = NULL;
-    struct dirent **namelist_tmp;
-    if ((dir = opendir(dirname)) == NULL) {
-        return AM_EINVAL;
-    }
-    used = 0;
-    allocated = 2;
-    namelist = malloc(allocated * sizeof (struct dirent *));
-    if (namelist == NULL) {
-        closedir(dir);
-        return AM_ENOMEM;
-    }
-    dirbuf = malloc(sizeof (struct dirent) + 255 + 1);
-    if (dirbuf == NULL) {
-        free(namelist);
-        closedir(dir);
-        return AM_ENOMEM;
-    }
-    while (readdir_r(dir, dirbuf, &ent) == 0 && ent) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
-            continue;
-        if (select != NULL && !select(ent))
-            continue;
-        len = offsetof(struct dirent, d_name) + (int) strlen(ent->d_name) + 1;
-        if ((ent2 = malloc(len)) == NULL) {
-            for (i = 0; i < used; i++) {
-                am_free(namelist[i]);
-            }
-            AM_FREE(namelist, dirbuf);
-            closedir(dir);
-            return AM_ENOMEM;
+    int id, result = AM_FILE_ERROR;
+#ifndef _WIN32
+    int parent, path_fd;
+#endif
+
+    if (created_name != NULL) *created_name = NULL;
+    if (created_name_simple != NULL) *created_name_simple = NULL;
+    if (sep == NULL || path == NULL || *path == '\0' || (uid != NULL && gid == NULL)) return AM_EINVAL;
+
+#ifdef _WIN32
+    if (am_make_instance_path(path, AM_FALSE, log) != 0) return AM_FILE_ERROR;
+    dir = opendir(path);
+#else
+    path_fd = make_path(path, uid != NULL ? 0750 : 0770);
+    if (path_fd == -1) return AM_FILE_ERROR;
+    parent = openat(path_fd, ".", DIRECTORY_OPEN_FLAGS);
+    close(path_fd);
+    if (parent == -1) return AM_FILE_ERROR;
+    dir = fdopendir(parent);
+    if (dir == NULL) close(parent);
+#endif
+    if (dir == NULL) return AM_FILE_ERROR;
+
+    for (id = next_agent_id(dir); id > 0; id++) {
+        char simple[32], *full = NULL, *simple_copy = NULL;
+        int error, layout;
+#ifndef _WIN32
+        int instance;
+#endif
+        snprintf(simple, sizeof (simple), "agent_%d", id);
+        am_asprintf(&full, "%s%s%s", path, sep, simple);
+        if (created_name_simple != NULL) simple_copy = strdup(simple);
+        if (full == NULL || (created_name_simple != NULL && simple_copy == NULL)) {
+            AM_FREE(full, simple_copy);
+            result = AM_ENOMEM;
+            break;
         }
-        if (used >= allocated) {
-            allocated *= 2;
-            namelist_tmp = realloc(namelist, allocated * sizeof (struct dirent *));
-            if (namelist_tmp == NULL) {
-                for (i = 0; i < used; i++) {
-                    am_free(namelist[i]);
-                }
-                AM_FREE(namelist, dirbuf);
-                closedir(dir);
-                return AM_ENOMEM;
-            } else {
-                namelist = namelist_tmp;
+
+#ifdef _WIN32
+        if (_mkdir(full) == 0) {
+            layout = make_agent_layout(full, sep, log);
+#else
+        instance = create_agent_directory_at(parent, simple, uid != NULL);
+        if (instance != -1) {
+            layout = make_agent_layout(instance, uid, gid);
+#endif
+            error = errno;
+            if (layout == 0) {
+#ifndef _WIN32
+                close(instance);
+#endif
+                if (created_name != NULL) *created_name = full;
+                else free(full);
+                if (created_name_simple != NULL) *created_name_simple = simple_copy;
+                result = AM_SUCCESS;
+                break;
+            }
+#ifdef _WIN32
+            am_delete_directory(full);
+#else
+            if (delete_directory_contents(instance) == 0) unlinkat(parent, simple, AT_REMOVEDIR);
+#endif
+        } else {
+            error = errno;
+            if (error == EEXIST && id < INT_MAX) {
+                AM_FREE(full, simple_copy);
+                continue;
             }
         }
-        memcpy(ent2, ent, len);
-        namelist[used++] = ent2;
+        if (log != NULL) log("failed to create directory tree %s (error: %d)", full, error);
+        AM_FREE(full, simple_copy);
+        break;
     }
-    free(dirbuf);
     closedir(dir);
-    if (compar) {
-        qsort(namelist, used, sizeof (struct dirent *),
-                (int (*)(const void *, const void *)) compar);
-    }
-    *ret_namelist = namelist;
-    return used;
-}
-
-/**
- * Create a bunch of agent directories, chown them and chgrp them if we're given that info.
- *
- * @param sep
- * @param path
- * @param created_name
- * @param created_name_simple
- * @param uid The user id who will own the directory, if not NULL
- * @param gid The group id which will own the directory, if not NULL
- * @param log Pointer to the agentadmin logger, NULL if not available
- */
-int am_create_agent_dir(const char* sep, const char* path,
-        char** created_name, char** created_name_simple,
-        uid_t* uid, gid_t* gid, void (*log)(const char *, ...)) {
-
-    struct dirent** instlist = NULL;
-    int i, n, result = AM_ERROR, idx = 0;
-    char* p = NULL;
-
-    if ((n = am_scandir(path, &instlist, am_file_filter, am_alphasort)) <= 0) {
-
-        /* report back an agent instance path and a configuration name */
-        if (created_name != NULL) {
-            am_asprintf(created_name, "%s%sagent_1", path, sep);
-        }
-        if (created_name != NULL && *created_name == NULL) {
-            return AM_ENOMEM;
-        }
-        if (created_name_simple != NULL) {
-            am_asprintf(created_name_simple, "agent_1");
-        }
-        if (created_name_simple != NULL && *created_name_simple == NULL) {
-            free(*created_name);
-            *created_name = NULL;
-            return AM_ENOMEM;
-        }
-
-        /* create directory structure */
-        if (created_name != NULL) {
-            result = am_make_path(*created_name, uid, gid, log);
-        }
-        am_asprintf(&p, "%s%sagent_1%sconfig", path, sep, sep);
-        if (p == NULL) {
-            AM_FREE(*created_name, *created_name_simple);
-            *created_name = *created_name_simple = NULL;
-            return AM_ENOMEM;
-        }
-        result = am_make_path(p, uid, gid, log);
-        free(p);
-        p = NULL;
-        am_asprintf(&p, "%s%sagent_1%slogs%sdebug", path, sep, sep, sep);
-        if (p == NULL) {
-            AM_FREE(*created_name, *created_name_simple);
-            *created_name = *created_name_simple = NULL;
-            return AM_ENOMEM;
-        }
-        result = am_make_path(p, uid, gid, log);
-        free(p);
-        p = NULL;
-        am_asprintf(&p, "%s%sagent_1%slogs%saudit", path, sep, sep, sep);
-        if (p == NULL) {
-            AM_FREE(*created_name, *created_name_simple);
-            *created_name = *created_name_simple = NULL;
-            return AM_ENOMEM;
-        }
-        result = am_make_path(p, uid, gid, log);
-        free(p);
-        am_free(instlist);
-
-        return result;
-    }
-
-    /* the same as above, but there is an agent_x directory already */
-    for (i = 0; i < n; i++) {
-        if (i == n - 1) {
-            char* id = strstr(instlist[i]->d_name, "_");
-            if (id != NULL && (idx = atoi(id + 1)) > 0) {
-                if (created_name != NULL) {
-                    am_asprintf(created_name, "%s%sagent_%d", path, sep, idx + 1);
-                }
-                if (created_name != NULL && *created_name == NULL) {
-                    return AM_ENOMEM;
-                }
-                if (created_name_simple != NULL) {
-                    am_asprintf(created_name_simple, "agent_%d", idx + 1);
-                }
-                if (created_name_simple != NULL && *created_name_simple == NULL) {
-                    free(*created_name);
-                    *created_name = NULL;
-                    return AM_ENOMEM;
-                }
-                if (created_name != NULL) {
-                    result = am_make_path(*created_name, uid, gid, log);
-                }
-                am_asprintf(&p, "%s%sagent_%d%sconfig", path, sep, idx + 1, sep);
-                if (p == NULL) {
-                    AM_FREE(*created_name, *created_name_simple);
-                    *created_name = *created_name_simple = NULL;
-                    return AM_ENOMEM;
-                }
-                result = am_make_path(p, uid, gid, log);
-                free(p);
-                p = NULL;
-                am_asprintf(&p, "%s%sagent_%d%slogs%sdebug", path, sep, idx + 1, sep, sep);
-                if (p == NULL) {
-                    AM_FREE(*created_name, *created_name_simple);
-                    *created_name = *created_name_simple = NULL;
-                    return AM_ENOMEM;
-                }
-                result = am_make_path(p, uid, gid, log);
-                free(p);
-                p = NULL;
-                am_asprintf(&p, "%s%sagent_%d%slogs%saudit", path, sep, idx + 1, sep, sep);
-                if (p == NULL) {
-                    AM_FREE(*created_name, *created_name_simple);
-                    *created_name = *created_name_simple = NULL;
-                    return AM_ENOMEM;
-                }
-                result = am_make_path(p, uid, gid, log);
-                free(p);
-                p = NULL;
-            }
-        }
-        free(instlist[i]);
-    }
-    free(instlist);
-
     return result;
 }
 

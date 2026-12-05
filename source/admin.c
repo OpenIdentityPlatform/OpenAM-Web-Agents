@@ -464,6 +464,23 @@ static int am_cleanup_instance(const char *pth, const char *name) {
     return ret;
 }
 
+static am_bool_t remove_instance_directory(const char *path) {
+    int status = am_delete_directory(path);
+    if (status == 0) return AM_TRUE;
+#ifdef _WIN32
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return AM_TRUE;
+    }
+#else
+    status = errno;
+    if (status == ENOENT) return AM_TRUE;
+#endif
+    fprintf(stderr, "\nFailed to remove instance directory %s (error: %d).\n", path, status);
+    exit_status = EXIT_FAILURE;
+    return AM_FALSE;
+}
+
 static void remove_obsolete_properties(property_map_t* property_map) {
     const char** p;
     for (p = agent_4x_obsolete_properties; *p; p++) {
@@ -1014,8 +1031,9 @@ static int create_agent_instance(int status,
     /* delete agent configuration directory in case of an error */
     if (rv != AM_SUCCESS) {
         install_log("cleaning up agent configuration and directory %s", created_name_path);
-        am_delete_directory(created_name_path);
-        am_cleanup_instance(instance_config, created_name_simple);
+        if (remove_instance_directory(created_name_path)) {
+            am_cleanup_instance(instance_config, created_name_simple);
+        }
     }
 
     AM_FREE(created_name_path, created_name_simple);
@@ -1241,12 +1259,37 @@ static void find_group(char *httpd_conf_file, gid_t **gid) {
 #endif /* _WIN32 */
 }
 
+static am_bool_t license_already_accepted(void) {
+#ifdef _WIN32
+    struct __stat64 st;
+    return _stat64(license_tracker_path, &st) == 0 && S_ISREG(st.st_mode);
+#else
+    struct stat st;
+    return stat(license_tracker_path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static am_bool_t record_license_acceptance(am_bool_t change_owner) {
+    int fd;
+
+    if (am_make_instance_path(instance_path, change_owner, install_log) != 0) return AM_FALSE;
+    /* Acceptance is recorded by the existence of the marker. */
+#ifdef _WIN32
+    fd = _open(license_tracker_path, _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE);
+#else
+    fd = open(license_tracker_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0660);
+#endif
+    if (fd == -1) return errno == EEXIST && license_already_accepted();
+    return close(fd) == 0;
+}
+
 /****************************************************************************************************************/
 
 static void install_interactive(int argc, char **argv) {
     int rv;
     int iis_status = 0;
-    am_bool_t lic_accepted = AM_FALSE, validated = AM_FALSE, am_validation_skipped = AM_FALSE;
+    am_bool_t lic_accepted = AM_FALSE, record_license = AM_FALSE;
+    am_bool_t validated = AM_FALSE, am_validation_skipped = AM_FALSE;
     char* input = NULL;
     char* agent_token = NULL;
     char lic_file_path[AM_URI_SIZE];
@@ -1302,7 +1345,7 @@ static void install_interactive(int argc, char **argv) {
     install_log("%s for %s Server interactive installation", DESCRIPTION,
             am_container_str(instance_type));
 
-    if (!file_exists(license_tracker_path)) {
+    if (!license_already_accepted()) {
         /* display a license */
         char *lic_data = load_file(lic_file_path, NULL);
         if (lic_data != NULL) {
@@ -1312,10 +1355,7 @@ static void install_interactive(int argc, char **argv) {
         input = prompt_and_read("Do you completely agree with all the terms and conditions \n"
                 "of this License Agreement (yes/no): [no]:");
         if (ISVALID(input) && strcasecmp(input, "yes") == 0) {
-            install_log("license accepted");
-            lic_accepted = AM_TRUE;
-            am_make_path(instance_path, NULL, NULL, install_log);
-            write_file(license_tracker_path, AM_SPACE_CHAR, 1);
+            record_license = lic_accepted = AM_TRUE;
         }
         am_free(input);
     } else {
@@ -1510,6 +1550,17 @@ static void install_interactive(int argc, char **argv) {
             }
         }
     } while (error == AM_TRUE);
+
+    if (record_license) {
+        if (!record_license_acceptance(uid != NULL)) {
+            fprintf(stderr, "\nFailed to record license acceptance.\n");
+            exit_status = EXIT_FAILURE;
+            AM_FREE(uid, gid);
+            am_net_options_delete(&net_options);
+            return;
+        }
+        install_log("license accepted");
+    }
 
     am_bool_t outer_loop = AM_TRUE;
 
@@ -1957,7 +2008,7 @@ static void install_interactive(int argc, char **argv) {
  */
 static void install_silent(int argc, char** argv) {
     char lic_file_path[AM_URI_SIZE];
-    am_bool_t lic_accepted = AM_FALSE, am_validation_skipped = AM_FALSE;
+    am_bool_t lic_accepted = AM_FALSE, record_license = AM_FALSE, am_validation_skipped = AM_FALSE;
 
     install_log("%s for %s server silent installation", DESCRIPTION,
             am_container_str(instance_type));
@@ -1966,14 +2017,6 @@ static void install_silent(int argc, char** argv) {
 
     snprintf(lic_file_path, sizeof(lic_file_path), "%s%s", app_path, LICENSE_FILE);
     
-    if ((argc > 8 && strcasecmp(argv[8], "--acceptLicence") == 0) ||
-            (argc > 9 && strcasecmp(argv[9], "--acceptLicence") == 0) ||
-            (argc > 10 && strcasecmp(argv[10], "--acceptLicence") == 0)) {
-        install_log("license accepted with --acceptLicence option");
-        am_make_path(instance_path, NULL, NULL, install_log);
-        write_file(license_tracker_path, AM_SPACE_CHAR, 1);
-    }
-    
     if ((argc > 8 && strcasecmp(argv[8], "--forceInstall") == 0) ||
             (argc > 9 && strcasecmp(argv[9], "--forceInstall") == 0) ||
             (argc > 10 && strcasecmp(argv[10], "--forceInstall") == 0)) {
@@ -1981,7 +2024,14 @@ static void install_silent(int argc, char** argv) {
         am_validation_skipped = AM_TRUE;
     }
 
-    if (!file_exists(license_tracker_path)) {
+    if (license_already_accepted()) {
+        lic_accepted = AM_TRUE;
+        install_log("license was accepted earlier");
+    } else if ((argc > 8 && strcasecmp(argv[8], "--acceptLicence") == 0) ||
+            (argc > 9 && strcasecmp(argv[9], "--acceptLicence") == 0) ||
+            (argc > 10 && strcasecmp(argv[10], "--acceptLicence") == 0)) {
+        record_license = lic_accepted = AM_TRUE;
+    } else {
         /* display a license */
         char *input, *lic_data = load_file(lic_file_path, NULL);
         if (lic_data != NULL) {
@@ -1991,15 +2041,9 @@ static void install_silent(int argc, char** argv) {
         input = prompt_and_read("Do you completely agree with all the terms and conditions \n"
                 "of this License Agreement (yes/no): [no]:");
         if (ISVALID(input) && strcasecmp(input, "yes") == 0) {
-            install_log("license accepted");
-            lic_accepted = AM_TRUE;
-            am_make_path(instance_path, NULL, NULL, install_log);
-            write_file(license_tracker_path, AM_SPACE_CHAR, 1);
+            record_license = lic_accepted = AM_TRUE;
         }
         am_free(input);
-    } else {
-        lic_accepted = AM_TRUE;
-        install_log("license was accepted earlier");
     }
 
     if (!lic_accepted) {
@@ -2047,6 +2091,16 @@ static void install_silent(int argc, char** argv) {
                 uid = NULL;
                 gid = NULL;
             }
+        }
+
+        if (record_license) {
+            if (!record_license_acceptance(uid != NULL)) {
+                fprintf(stderr, "\nFailed to record license acceptance.\n");
+                exit_status = EXIT_FAILURE;
+                AM_FREE(uid, gid);
+                return;
+            }
+            install_log("license accepted");
         }
 
         agent_password = load_file(argv[7], NULL);
@@ -2221,7 +2275,7 @@ static void remove_instance(int argc, char **argv) {
                     /* remove AmAgentId line */
                     am_cleanup_instance(e->web, "AmAgentId ");
                     /* delete agent instance configuration directory */
-                    am_delete_directory(e->path);
+                    if (!remove_instance_directory(e->path)) break;
                     /* remove agent instance configuration */
                     am_cleanup_instance(instance_config, e->name);
                     fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
@@ -2248,7 +2302,7 @@ static void remove_instance(int argc, char **argv) {
                     /* remove IIS module in the site (global module configuration remains) */
                     disable_module(e->web, iis_instc_file);
                     /* delete agent instance configuration directory */
-                    am_delete_directory(e->path);
+                    if (!remove_instance_directory(e->path)) break;
                     /* remove agent instance configuration */
                     am_cleanup_instance(instance_config, e->name);
                     fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
@@ -2270,7 +2324,7 @@ static void remove_instance(int argc, char **argv) {
                     fprintf(stdout, "\nRemoving %s configuration...\n", e->name);
                     unlink(vmod_path);
                     /* delete agent instance configuration directory */
-                    am_delete_directory(e->path);
+                    if (!remove_instance_directory(e->path)) break;
                     /* remove agent instance configuration */
                     am_cleanup_instance(instance_config, e->name);
                     fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
@@ -2310,13 +2364,14 @@ static void remove_global(int argc, char **argv) {
                 /* disable agent module in the Site */
                 disable_module(e->web, iis_instc_file);
                 /* delete agent instance configuration directory */
-                am_delete_directory(e->path);
+                if (!remove_instance_directory(e->path)) continue;
                 /* remove agent instance configuration */
                 am_cleanup_instance(instance_config, e->name);
             }
         }
     }
     delete_conf_entry_list(&list);
+    if (exit_status == EXIT_FAILURE) return;
     fprintf(stdout, "\nRemoving agent module from IIS Server configuration...\n");
     remove_module();
     fprintf(stdout, "\nRemoving agent module from IIS Server configuration... Done.\n");
@@ -2570,7 +2625,7 @@ int main(int argc, char **argv) {
         snprintf(log_path, sizeof (log_path), "%s.."FILE_PATH_SEP"log", app_path);
         strcpy(log_path_dir, log_path);
         if (strcmp(argv[1], "--a") != 0) {
-            am_make_path(log_path, NULL, NULL, install_log);
+            am_make_path(log_path, NULL);
         }
         strcat(log_path, FILE_PATH_SEP"install_");
         strcat(log_path, tm);
