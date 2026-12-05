@@ -858,6 +858,10 @@ static am_status_t get_request_body(am_request_t *rq) {
                     AM_LOG_ERROR(rq->instance_id, "%s unable to write to POST preservation file: %s (%d)",
                             thisfunc, file_name, GetLastError());
                     CloseHandle(fd);
+                    if (!DeleteFileA(file_name)) {
+                        AM_LOG_WARNING(rq->instance_id, "%s unable to remove incomplete POST preservation file: %s (%d)",
+                                thisfunc, file_name, GetLastError());
+                    }
                     return AM_FILE_ERROR;
                 }
 
