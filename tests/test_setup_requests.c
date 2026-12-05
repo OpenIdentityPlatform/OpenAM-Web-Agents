@@ -408,3 +408,56 @@ void test_validate_token_stops_on_post_restore_failure(void **state) {
     assert_int_equal(func_array[3](&request), AM_FAIL);
     assert_int_equal(request.status, AM_FILE_ERROR);
 }
+
+static am_status_t unexpected_post_replay(am_request_t *request, const char *text, const char *content_type) {
+    (void)request;
+    (void)text;
+    (void)content_type;
+    fail_msg("A POST replay response was sent without a restored body");
+    return AM_ERROR;
+}
+
+void test_pdp_distinguishes_restore_failure_from_missing_entry(void **state) {
+    char key[37];
+    am_state_func_t const *func_array = NULL;
+    int array_len = 0;
+    am_config_t config = { .pdp_cache_valid = 60 };
+    am_request_t request = {
+        .conf = &config,
+        .status = AM_SUCCESS,
+        .is_dummypost_url = AM_TRUE,
+        .am_set_post_data_f = fail_to_restore_post_data,
+        .am_set_custom_response_f = unexpected_post_replay,
+    };
+    am_status_t restore_status, missing_file_status;
+
+    (void)state;
+    request.ctx = &request;
+    uuid(key, sizeof (key));
+    snprintf(request.url.query, sizeof (request.url.query), "?%s", key);
+    assert_int_equal(am_cache_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
+    assert_int_equal(write_file(key, "a=b", 3), 3);
+    assert_int_equal(am_add_pdp_cache_entry(&request, key, "http://example.test/",
+            key, "application/x-www-form-urlencoded", AM_REQUEST_POST), AM_SUCCESS);
+    am_test_get_state_funcs(&func_array, &array_len);
+
+    assert_int_equal(func_array[array_len - 1](&request), AM_OK);
+    restore_status = request.status;
+    am_request_free(&request);
+    request.post_data_fn = NULL;
+    assert_int_equal(unlink(key), 0);
+
+    request.status = AM_SUCCESS;
+    assert_int_equal(am_add_pdp_cache_entry(&request, key, "http://example.test/",
+            key, "application/x-www-form-urlencoded", AM_REQUEST_POST), AM_SUCCESS);
+    assert_int_equal(func_array[array_len - 1](&request), AM_OK);
+    missing_file_status = request.status;
+
+    request.status = AM_SUCCESS;
+    assert_int_equal(func_array[array_len - 1](&request), AM_OK);
+    assert_int_equal(am_cache_shutdown(), AM_SUCCESS);
+
+    assert_int_equal(restore_status, AM_ERROR);
+    assert_int_equal(missing_file_status, AM_NOT_FOUND);
+    assert_int_equal(request.status, AM_NOT_FOUND);
+}

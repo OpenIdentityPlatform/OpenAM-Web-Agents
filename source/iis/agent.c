@@ -1129,12 +1129,18 @@ class OpenAMHttpModule : public CHttpModule{
 
         /* json handler for the rest of the unsuccessful exit statuses not processed by set_custom_response */
         if (d.is_json_url && d.status != AM_DONE && status_code > AM_HTTP_STATUS_302) {
-            char *payload = NULL;
-            int payload_sz = am_asprintf(&payload, AM_JSON_TEMPLATE_DATA,
-                    am_strerror(d.status), "\"\"", status_code);
+            char payload[256];
+            const char *fallback_message = "\"Request failed\"";
+            char *message = am_json_escape(am_strerror(d.status), NULL);
+            int payload_sz = snprintf(payload, sizeof (payload), AM_JSON_TEMPLATE_DATA,
+                    message != NULL ? message : fallback_message, "", status_code);
+            am_free(message);
+            if (payload_sz < 0 || (size_t) payload_sz >= sizeof (payload)) {
+                payload_sz = snprintf(payload, sizeof (payload), AM_JSON_TEMPLATE_DATA,
+                        fallback_message, "", status_code);
+            }
             send_custom_data(res, payload, payload_sz, "application/json", AM_HTTP_STATUS_200);
             status = RQ_NOTIFICATION_FINISH_REQUEST;
-            am_free(payload);
         }
 
         AM_LOG_DEBUG(site->GetSiteId(), "%s exit status: %s (%d), HTTP status: %d", thisfunc, am_strerror(d.status), d.status, status_code);
@@ -1155,14 +1161,18 @@ class OpenAMHttpModule : public CHttpModule{
                 PCWSTR user = utf8_decode(ctx, userName, NULL);
                 OpenAMHttpUser *httpUser = new (std::nothrow) OpenAMHttpUser(user, userPassword,
                         userPasswordCrypted, showPassword, doLogOn);
-                if (httpUser == NULL || !httpUser->GetStatus()) {
+                if (httpUser == NULL) {
+                    AM_LOG_ERROR(site->GetSiteId(), "OpenAMHttpModule(): unable to allocate IIS user object");
+                    res->SetStatus(AM_HTTP_STATUS_500, "Internal Server Error");
+                    return RQ_NOTIFICATION_FINISH_REQUEST;
+                }
+                if (!httpUser->GetStatus()) {
                     AM_LOG_ERROR(site->GetSiteId(), "OpenAMHttpModule(): failed (invalid Windows/AD user credentials). "
-                            "Responding with HTTP403 error (%lu)", httpUser == NULL ? ERROR_OUTOFMEMORY : httpUser->GetError());
+                            "Responding with HTTP403 error (%lu)", httpUser->GetError());
                     res->SetStatus(AM_HTTP_STATUS_403, "Forbidden");
                     return RQ_NOTIFICATION_FINISH_REQUEST;
-                } else {
-                    AM_LOG_DEBUG(site->GetSiteId(), "OpenAMHttpModule(): context user set to \"%s\"", userName);
                 }
+                AM_LOG_DEBUG(site->GetSiteId(), "OpenAMHttpModule(): context user set to \"%s\"", userName);
                 prov->SetUser(httpUser);
             } else {
                 AM_LOG_DEBUG(site->GetSiteId(), "OpenAMHttpModule(): context user is not available");
@@ -1231,9 +1241,11 @@ static am_status_t set_request_body(am_request_t *rq) {
             DeleteFileA(rq->post_data_fn);
             return AM_ENOMEM;
         }
+#ifdef _WIN64
         if (rq->post_data_sz > MAXDWORD) {
             return AM_EINVAL;
         }
+#endif
         DWORD body_length = (DWORD) rq->post_data_sz;
         char value[sizeof ("4294967295")];
         snprintf(value, sizeof (value), "%lu", body_length);
@@ -1525,10 +1537,12 @@ static am_status_t set_custom_response(am_request_t *rq, const char *text, const
             DWORD sent;
             char tls[64];
             size_t text_length = strlen(text);
+#ifdef _WIN64
             if (text_length > MAXDWORD) {
                 rq->status = AM_ERROR;
                 return AM_EINVAL;
             }
+#endif
             ULONG body_length = (ULONG) text_length;
             snprintf(tls, sizeof (tls), "%lu", body_length);
             if (rq->status == AM_SUCCESS || rq->status == AM_DONE) {

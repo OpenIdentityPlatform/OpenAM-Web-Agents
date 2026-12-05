@@ -2289,33 +2289,6 @@ struct dirent *readdir(DIR *dp) {
     return &(dp->dent);
 }
 
-static int readdir_r(DIR *dp, struct dirent *entry, struct dirent **result) {
-    if (!dp || dp->finished) {
-        *result = NULL;
-        return 0;
-    }
-
-    if (dp->offset != 0) {
-        if (_findnext(dp->handle, &(dp->fileinfo)) < 0) {
-            dp->finished = 1;
-            *result = NULL;
-            return 0;
-        }
-    }
-    dp->offset++;
-    strncpy(dp->dent.d_name, dp->fileinfo.name, AM_URI_SIZE);
-    dp->dent.d_type = 0;
-    if (dp->fileinfo.attrib & _A_SUBDIR) {
-        dp->dent.d_type = 1;
-    }
-    dp->dent.d_ino = 1;
-    dp->dent.d_reclen = (unsigned short) strlen(dp->dent.d_name);
-    dp->dent.d_off = dp->offset;
-    memcpy(entry, &dp->dent, sizeof (*entry));
-    *result = &dp->dent;
-    return 0;
-}
-
 #endif /* _WIN32 */
 
 static int am_alphasort(const struct dirent **_a, const struct dirent **_b) {
@@ -2335,7 +2308,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         int (*compar)(const struct dirent **, const struct dirent **)) {
     int len, used, allocated, i;
     DIR *dir;
-    struct dirent *ent, *ent2, *dirbuf;
+    struct dirent *ent, *ent2;
     struct dirent **namelist = NULL;
     struct dirent **namelist_tmp;
     if ((dir = opendir(dirname)) == NULL) {
@@ -2348,19 +2321,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         closedir(dir);
         return AM_ENOMEM;
     }
-#ifdef _WIN32
-    /* The Windows readdir_r copies one fixed-size entry with an inline name. */
-    dirbuf = malloc(sizeof (*dirbuf));
-#else
-    /* Reserve space for the name on systems with a variable-length d_name. */
-    dirbuf = malloc(sizeof (*dirbuf) + 255 + 1);
-#endif
-    if (dirbuf == NULL) {
-        free(namelist);
-        closedir(dir);
-        return AM_ENOMEM;
-    }
-    while (readdir_r(dir, dirbuf, &ent) == 0 && ent) {
+    while ((ent = readdir(dir)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
             continue;
         if (select != NULL && !select(ent))
@@ -2370,7 +2331,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
             for (i = 0; i < used; i++) {
                 am_free(namelist[i]);
             }
-            AM_FREE(namelist, dirbuf);
+            free(namelist);
             closedir(dir);
             return AM_ENOMEM;
         }
@@ -2381,7 +2342,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
                 for (i = 0; i < used; i++) {
                     am_free(namelist[i]);
                 }
-                AM_FREE(namelist, dirbuf);
+                free(namelist);
                 closedir(dir);
                 return AM_ENOMEM;
             } else {
@@ -2391,7 +2352,6 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         memcpy(ent2, ent, len);
         namelist[used++] = ent2;
     }
-    free(dirbuf);
     closedir(dir);
     if (compar) {
         qsort(namelist, used, sizeof (struct dirent *),

@@ -2354,11 +2354,12 @@ static am_return_t handle_exit(am_request_t *r) {
                             } else {
                                 AM_LOG_ERROR(r->instance_id, "%s cannot restore preserved POST body: %s",
                                         thisfunc, am_strerror(pdp_status));
+                                r->status = AM_ERROR;
                             }
                         } else {
                             AM_LOG_WARNING(r->instance_id,
                                     "%s post data preservation file %s is not available (%d)", thisfunc, file, errno);
-                            pdp_status = AM_ERROR;
+                            r->status = AM_NOT_FOUND;
                         }
                     }
                 }
@@ -2367,10 +2368,6 @@ static am_return_t handle_exit(am_request_t *r) {
                 am_remove_cache_entry(r->instance_id, key);
 
                 AM_FREE(url, file, content_type);
-
-                if (pdp_status != AM_SUCCESS) {
-                    r->status = AM_NOT_FOUND;
-                }
                 break;
             }
 
