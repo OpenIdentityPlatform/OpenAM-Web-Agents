@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -174,7 +175,7 @@ void test_simple_notification(void **state) {
     notification_handler = func_array[2];
     
     assert_int_equal(am_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
-    am_init_worker(AM_DEFAULT_AGENT_ID);
+    assert_int_equal(am_init_worker(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
     
     sleep(2); /* must wait till worker pool is all set */
     
@@ -311,7 +312,7 @@ void test_session_notification_on_policy_cache(void **state) {
     am_cache_destroy();
 
     assert_int_equal(am_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
-    am_init_worker(AM_DEFAULT_AGENT_ID);
+    assert_int_equal(am_init_worker(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
     
     sleep(2); /* must wait till worker pool is all set */
     
@@ -464,7 +465,7 @@ void test_resource_notification_on_policy_cache(void **state) {
     am_cache_destroy();
 
     assert_int_equal(am_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
-    am_init_worker(AM_DEFAULT_AGENT_ID);
+    assert_int_equal(am_init_worker(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
     
     sleep(2); /* must wait till worker pool is all set */
     

@@ -137,3 +137,12 @@ void test_init_cleanup(void **state) {
     assert_int_equal(am_remove_shm_and_locks(instance, test_log_callback, &clearup_count), AM_SUCCESS);
     assert_int_equal(clearup_count, 0);
 }
+
+void test_cache_init_after_destroy(void **state) {
+    int instance = AM_DEFAULT_AGENT_ID;
+
+    assert_int_equal(am_cache_init(instance), AM_SUCCESS);
+    am_cache_destroy();
+    assert_int_equal(am_cache_init(instance), AM_SUCCESS);
+    assert_int_equal(am_cache_shutdown(), AM_SUCCESS);
+}
