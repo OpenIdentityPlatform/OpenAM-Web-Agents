@@ -1476,6 +1476,10 @@ static char *get_site_application_pool(const char *site_id, struct iis_pool_name
                                         wcscmp(app_element_name, L"application") == 0) {
                                     char *path_str = get_property_value_byname(app_element, &path_value, AM_IIS_EPATH, VT_BSTR);
                                     BOOL is_root = path_str != NULL && strcmp(path_str, "/") == 0;
+                                    /* The bitness check uses the root application's pool.
+                                     * ACL setup also needs pools for child applications
+                                     * because they can run under different identities.
+                                     * The caller owns the collected names and list nodes. */
                                     if (pools != NULL || is_root) {
                                         char *pool_str = get_property_value_byname(app_element, &app_pool_value, AM_IIS_EPOOL, VT_BSTR);
                                         if (ISVALID(pool_str)) {

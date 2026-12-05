@@ -544,6 +544,8 @@ static DWORD open_windows_pool(am_shm_t *shm, uint64_t *size, char *opened, void
     if (error == ERROR_SUCCESS) error = am_win_security_init(&mapping_security, &access, AM_WIN_MAPPING_ACCESS);
     if (error != ERROR_SUCCESS) goto done;
 
+    /* Hold the mutex across file setup and am_shm_create()'s pool initialization.
+     * On success, am_shm_create() releases it after updating the pool header. */
     shm->h[0] = am_win_shared_mutex(shm->name[0], &mutex_security, &mutex_created);
     if (shm->h[0] == NULL) {
         error = GetLastError();
@@ -641,6 +643,7 @@ done:
         if (shm->h[3] != NULL) CloseHandle(shm->h[3]);
         if (shm->h[2] != NULL) CloseHandle(shm->h[2]);
         if (shm->h[1] != INVALID_HANDLE_VALUE) CloseHandle(shm->h[1]);
+        /* Other workers may still use the backing file when an attach fails. */
         if (file_created) DeleteFileA(shm->name[2]);
         if (shm->h[0] != NULL) {
             ReleaseMutex(shm->h[0]);
