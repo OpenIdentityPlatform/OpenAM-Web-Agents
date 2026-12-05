@@ -324,6 +324,9 @@ int am_method_str_to_num(const char *method_str);
 
 int am_init(int id);
 int am_init_worker(int id);
+#ifdef _WIN32
+int am_init_iis_worker(int id);
+#endif
 int am_shutdown(int id);
 int am_shutdown_worker();
 am_status_t am_remove_shm_and_locks(int id, void (*log_cb)(void *arg, char *name, int error), void *cb_arg);
@@ -336,6 +339,10 @@ void am_cache_destroy();
 
 void am_restart_workers();
 int am_log_init(int id);
+#ifdef _WIN32
+int am_log_init_iis(int id);
+int am_log_is_iis_worker(void);
+#endif
 void am_log_shutdown(int id);
 int am_log_cleanup(int id);
 void am_log_register_instance(unsigned long instance_id, const char *debug_log, int log_level, int log_size,

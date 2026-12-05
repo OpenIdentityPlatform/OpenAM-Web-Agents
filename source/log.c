@@ -108,8 +108,7 @@ struct log_block {
     char data[AM_LOG_MESSAGE_SIZE];
 };
 
-struct log_buffer {
-    struct log_block blocks[AM_LOG_QUEUE_SIZE];
+struct log_queue {
     volatile uint32_t read_end; /* read and write cursors */
     volatile uint32_t read_start;
     volatile uint32_t write_end;
@@ -117,7 +116,13 @@ struct log_buffer {
 
     volatile uint32_t owner; /* process id who owns the log_reader thread */
     volatile uint32_t stop; /* log_reader stop flag */
+};
 
+struct log_buffer {
+#ifndef _WIN32
+    struct log_block blocks[AM_LOG_QUEUE_SIZE];
+#endif
+    struct log_queue queue;
     volatile int32_t lock_owner[3];
     volatile uint32_t lock[3];
 
@@ -125,6 +130,7 @@ struct log_buffer {
     sem_t sem[2];
 #else
     BOOL initialized; /* protected by the named log initialization mutex */
+    uint64_t default_log_created; /* protected by the IIS log file mutex */
 #endif
 
     struct log_files {
@@ -136,6 +142,10 @@ struct log_buffer {
         int32_t max_size_audit;
         int32_t level_debug;
         int32_t level_audit;
+#ifdef _WIN32
+        uint64_t created_debug;
+        uint64_t created_audit;
+#endif
     } files[AM_MAX_INSTANCES];
 
     struct valid_url {
@@ -143,6 +153,9 @@ struct log_buffer {
         uint64_t last;
         int32_t url_index;
         int32_t running;
+#ifdef _WIN32
+        uint32_t owner;
+#endif
         char config_path[AM_PATH_SIZE];
     } valid[AM_MAX_INSTANCES];
 
@@ -150,9 +163,25 @@ struct log_buffer {
         unsigned long instance_id;
         int32_t in_progress;
     } init[AM_MAX_INSTANCES];
+
+#ifdef _WIN32
+    /* IIS mappings omit the shared ring. IIS workers own their queued records. */
+    struct log_block blocks[AM_LOG_QUEUE_SIZE];
+#endif
 };
 
+#ifdef _WIN32
+#define IIS_LOG_QUEUE_SIZE 1024
+struct iis_log_queue {
+    struct log_queue queue;
+    struct log_block blocks[IIS_LOG_QUEUE_SIZE];
+};
+#endif
+
 struct log_mutex {
+#ifdef _WIN32
+    HANDLE shared;
+#endif
     int32_t pid;
     uint32_t count;
     am_mutex_t lock;
@@ -171,11 +200,15 @@ static struct am_shared_log {
     am_event_t *log_buffer_filled;
 #ifdef _WIN32
     HANDLE mapping;
+    HANDLE file_mutex;
+    struct iis_log_queue *iis;
 #else
     int mapping;
 #endif
     am_thread_t worker;
     struct log_buffer *area;
+    struct log_queue *queue;
+    struct log_block *blocks;
     uint64_t area_size;
     struct log_mutex *mutex[3];
 } *log_handle = NULL;
@@ -196,6 +229,12 @@ static void log_mutex_lock(int type) {
     if (log_handle == NULL || (mtx = log_handle->mutex[type]) == NULL)
         return;
 
+#ifdef _WIN32
+    if (mtx->shared != NULL) {
+        WaitForSingleObject(mtx->shared, INFINITE);
+        return;
+    }
+#endif
     AM_MUTEX_LOCK(&mtx->lock);
     for (;;) {
         while (AM_ATOMIC_SWAP_32(&log_handle->area->lock[type], 1) != 0) {
@@ -228,6 +267,12 @@ static int log_mutex_trylock(int type) {
     if (log_handle == NULL || (mtx = log_handle->mutex[type]) == NULL)
         return AM_EINVAL;
 
+#ifdef _WIN32
+    if (mtx->shared != NULL) {
+        DWORD wait = WaitForSingleObject(mtx->shared, 0);
+        return wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED ? AM_SUCCESS : AM_ERROR;
+    }
+#endif
     if (
 #ifdef _WIN32
             TryEnterCriticalSection(&mtx->lock) == 0
@@ -270,6 +315,12 @@ static void log_mutex_unlock(int type) {
     if (log_handle == NULL || (mtx = log_handle->mutex[type]) == NULL)
         return;
 
+#ifdef _WIN32
+    if (mtx->shared != NULL) {
+        ReleaseMutex(mtx->shared);
+        return;
+    }
+#endif
     if (--(mtx->count) == 0) {
         while (AM_ATOMIC_SWAP_32(&log_handle->area->lock[type], 1) != 0) {
 #ifdef _WIN32
@@ -288,13 +339,13 @@ static void log_mutex_unlock(int type) {
 
 static struct log_block *get_write_block() {
     for (int i = 0; i < LOGGER_RW_RETRY_LIMIT; i++) {
-        if (log_handle == NULL || log_handle->area == NULL ||
-                AM_ATOMIC_ADD_32(&log_handle->area->stop, 0) > 0)
+        if (log_handle == NULL || log_handle->queue == NULL ||
+                AM_ATOMIC_ADD_32(&log_handle->queue->stop, 0) > 0)
             return NULL;
         /* check if there is a room to expand the cursor */
-        uint32_t index = log_handle->area->write_start;
-        struct log_block *block = log_handle->area->blocks + index;
-        if (block->next == log_handle->area->read_end) {
+        uint32_t index = log_handle->queue->write_start;
+        struct log_block *block = log_handle->blocks + index;
+        if (block->next == log_handle->queue->read_end) {
             /* nope, wait till it becomes available */
             if (wait_for_event(log_handle->log_buffer_available, LOG_WRITE_TIMEOUT) == 0)
                 continue;
@@ -302,7 +353,7 @@ static struct log_block *get_write_block() {
             return NULL;
         }
         /* try to move write cursor forward */
-        if (AM_ATOMIC_CAS_32(&log_handle->area->write_start, block->next, index) == index)
+        if (AM_ATOMIC_CAS_32(&log_handle->queue->write_start, block->next, index) == index)
             return block;
         /* it didn't work out - someone has taken that slot already, retry */
     }
@@ -311,17 +362,18 @@ static struct log_block *get_write_block() {
 
 static struct log_block *get_read_block() {
     for (int i = 0; i < LOGGER_RW_RETRY_LIMIT; i++) {
-        if (log_handle == NULL || log_handle->area == NULL ||
-                AM_ATOMIC_ADD_32(&log_handle->area->stop, 0) > 0)
+        if (log_handle == NULL || log_handle->queue == NULL)
             return NULL;
-        uint32_t index = log_handle->area->read_start;
-        struct log_block *block = log_handle->area->blocks + index;
-        if (index == log_handle->area->write_end) {
+        uint32_t index = log_handle->queue->read_start;
+        struct log_block *block = log_handle->blocks + index;
+        if (index == log_handle->queue->write_end) {
+            if (AM_ATOMIC_ADD_32(&log_handle->queue->stop, 0) > 0)
+                return NULL;
             if (wait_for_event(log_handle->log_buffer_filled, LOG_READ_TIMEOUT) == 0)
                 continue;
             return NULL;
         }
-        if (AM_ATOMIC_CAS_32(&log_handle->area->read_start, block->next, index) == index)
+        if (AM_ATOMIC_CAS_32(&log_handle->queue->read_start, block->next, index) == index)
             return block;
     }
     return NULL;
@@ -381,6 +433,14 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
         return;
     }
 
+#ifdef _WIN32
+    uint64_t *shared_created = NULL;
+    if (log_handle->iis != NULL) {
+        shared_created = instance_id == 0 ? &log_handle->area->default_log_created :
+                (is_audit ? &f->created_audit : &f->created_debug);
+    }
+#endif
+
     if (file_handle == -1) {
         /* this is a new file - try to open/create one */
         file_handle = file_open(file_name);
@@ -406,7 +466,13 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
     }
 
     fsize = st.st_size;
-#ifndef _WIN32
+#ifdef _WIN32
+    /* All IIS writers use the same rotation timestamp for each destination. */
+    if (shared_created != NULL) {
+        if (*shared_created == 0) *shared_created = file_created;
+        file_created = *shared_created;
+    }
+#else
     file_created = st.st_ctime;
 #endif
     /* store file ctime in local cache entry */
@@ -442,10 +508,12 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
                 HANDLE fh = (HANDLE) _get_osfhandle(file_handle);
                 SetFilePointer(fh, 0, NULL, FILE_BEGIN);
                 SetEndOfFile(fh);
+                file_created = time(NULL);
+                if (shared_created != NULL) *shared_created = file_created;
                 if (is_audit) {
-                    file_cache->created_audit = time(NULL);
+                    file_cache->created_audit = file_created;
                 } else {
-                    file_cache->created_debug = time(NULL);
+                    file_cache->created_debug = file_created;
                 }
             } else {
                 fprintf(stderr, "log_file_write(): could not rotate log file %s (error: %d)\n",
@@ -506,27 +574,35 @@ static void log_buffer_read(struct log_file *fc) {
 
     /* lookup file data for an instance id */
     for (i = 0; i < AM_MAX_INSTANCES; i++) {
-        file = &log_handle->area->files[i];
-        if (file->used && file->instance_id == block->instance_id) {
+        struct log_files *candidate = &log_handle->area->files[i];
+        if (candidate->used && candidate->instance_id == block->instance_id) {
+            file = candidate;
             break;
         }
     }
 
     if (file_write_enabled) {
-        /* do the actual file write op */
-        log_file_write(block->instance_id, block->data, (unsigned int) block->size, file, file_cache,
-                (block->level & AM_LOG_LEVEL_AUDIT) != 0);
+#ifdef _WIN32
+        HANDLE mutex = log_handle->file_mutex;
+        DWORD wait = mutex == NULL ? WAIT_OBJECT_0 : WaitForSingleObject(mutex, INFINITE);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+#endif
+            log_file_write(block->instance_id, block->data, (unsigned int) block->size, file, file_cache,
+                    (block->level & AM_LOG_LEVEL_AUDIT) != 0);
+#ifdef _WIN32
+            if (mutex != NULL) ReleaseMutex(mutex);
+        } else {
+            fprintf(stderr, "log_buffer_read(): cannot lock IIS log files (%lu)\n", GetLastError());
+        }
+#endif
     }
 
     /* set done flag for this block */
     block->done_read = 1;
     for (;;) {
-        if (log_handle == NULL || log_handle->area == NULL ||
-                AM_ATOMIC_ADD_32(&log_handle->area->stop, 0) > 0)
-            break;
         /* try and get the right to move the cursor */
-        uint32_t index = log_handle->area->read_end;
-        block = log_handle->area->blocks + index;
+        uint32_t index = log_handle->queue->read_end;
+        block = log_handle->blocks + index;
         if (AM_ATOMIC_CAS_32(&block->done_read, 0, 1) != 1) {
             /* some other thread has already moved cursor for us or we have
              * reached as far as it possible for us to move the cursor
@@ -534,9 +610,9 @@ static void log_buffer_read(struct log_file *fc) {
             break;
         }
         /* move cursor forward */
-        AM_ATOMIC_CAS_32(&log_handle->area->read_end, block->next, index);
+        AM_ATOMIC_CAS_32(&log_handle->queue->read_end, block->next, index);
         /* signal availability for more space */
-        if (block->prev == log_handle->area->write_start)
+        if (block->prev == log_handle->queue->write_start)
             set_event(log_handle->log_buffer_available);
     }
 }
@@ -574,11 +650,16 @@ static void *am_log_worker(void *arg) {
             free(fc);
             return NULL;
         }
-        if (AM_ATOMIC_ADD_32(&log_handle->area->stop, 0) > 0)
-            break;
+        if (AM_ATOMIC_ADD_32(&log_handle->queue->stop, 0) > 0) {
+#ifdef _WIN32
+            /* IIS owns this queue. Finish pending writes before unloading the module. */
+            if (log_handle->iis == NULL || log_handle->queue->read_start == log_handle->queue->write_end)
+#endif
+                break;
+        }
         log_buffer_read(fc);
     }
-    AM_ATOMIC_SWAP_32(&log_handle->area->owner, 0);
+    AM_ATOMIC_SWAP_32(&log_handle->queue->owner, 0);
     log_file_cache_close(fc);
     free(fc);
     return NULL;
@@ -587,18 +668,13 @@ static void *am_log_worker(void *arg) {
 am_bool_t is_process_running(unsigned long pid) {
 #ifdef _WIN32
     HANDLE proc;
-    DWORD status, exitcode = 0;
+    DWORD exitcode = 0;
     if (pid == 0)
         return AM_TRUE;
-    if (pid < 0)
-        return AM_FALSE;
     proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    status = GetLastError();
-    if (status == ERROR_ACCESS_DENIED)
-        return AM_TRUE;
     if (proc == NULL)
-        return AM_FALSE;
-    status = GetExitCodeProcess(proc, &exitcode);
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    GetExitCodeProcess(proc, &exitcode);
     CloseHandle(proc);
     return exitcode == STILL_ACTIVE;
 #else
@@ -608,14 +684,17 @@ am_bool_t is_process_running(unsigned long pid) {
 
 static void log_worker_register(int lock) {
     uint32_t pid = getpid();
+#ifdef _WIN32
+    if (log_handle->iis != NULL) return;
+#endif
     if (lock)
         log_mutex_lock(LOG_MUTEX);
-    if (log_handle->area->owner == 0 || (log_handle->area->owner != pid &&
-            !is_process_running(log_handle->area->owner))) {
+    if (log_handle->queue->owner == 0 || (log_handle->queue->owner != pid &&
+            !is_process_running(log_handle->queue->owner))) {
 
         /* register & start log-writer thread in this process */
-        log_handle->area->stop = 0;
-        log_handle->area->owner = pid;
+        log_handle->queue->stop = 0;
+        log_handle->queue->owner = pid;
 
         AM_THREAD_CREATE(log_handle->worker, am_log_worker, NULL);
 
@@ -638,12 +717,34 @@ static void log_mutex_init(am_mutex_t *mutex) {
 #endif
 }
 
-int am_log_init(int id) {
+static void log_queue_init(struct log_queue *queue, struct log_block *blocks, uint32_t count) {
+    uint32_t i;
+    for (i = 0; i < count; i++) {
+        blocks[i].prev = i == 0 ? count - 1 : i - 1;
+        blocks[i].next = i + 1 == count ? 0 : i + 1;
+    }
+    queue->write_end = queue->write_start = 1;
+}
+
+#ifdef _WIN32
+static void close_iis_log_mutexes(void) {
+    for (int i = 0; i < 3; i++) {
+        if (log_handle->mutex[i]->shared != NULL) CloseHandle(log_handle->mutex[i]->shared);
+    }
+    if (log_handle->file_mutex != NULL) CloseHandle(log_handle->file_mutex);
+}
+#endif
+
+static int log_init(int id, am_bool_t iis) {
     am_bool_t opened = AM_FALSE;
+    size_t area_size = sizeof(struct log_buffer);
 
 #define AM_LOG_EVENT_AVAILABLE      AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_avlb_ev"
 #define AM_LOG_EVENT_FILL           AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_fill_ev"
 #define AM_LOG_INIT_MUTEX           AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_init"
+#define AM_IIS_LOG_MUTEX            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_init"
+#define AM_IIS_LOG_FILE_MUTEX       AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_file"
+#define AM_IIS_LOG_STATE            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_state"
 #ifdef __sun
 #define AM_LOG_SHM_NAME_INT         "/" AM_LOG_SHM_NAME "_s"
 #else
@@ -739,7 +840,10 @@ int am_log_init(int id) {
     log_mutex_init(&log_handle->mutex[LOG_URL_MUTEX]->lock);
     log_mutex_init(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
 
-    log_handle->area_size = page_size(sizeof (struct log_buffer));
+#ifdef _WIN32
+    if (iis) area_size = offsetof(struct log_buffer, blocks);
+#endif
+    log_handle->area_size = page_size(area_size);
 
 #ifdef _WIN32
 
@@ -761,30 +865,59 @@ int am_log_init(int id) {
         error = am_win_security_init(&mutex_security, &access, SYNCHRONIZE);
     }
     if (error == ERROR_SUCCESS) {
-        init_mutex = am_win_shared_mutex(get_global_name(AM_LOG_INIT_MUTEX, id), &mutex_security, NULL);
+        init_mutex = am_win_shared_mutex(get_global_name(iis ? AM_IIS_LOG_MUTEX : AM_LOG_INIT_MUTEX, id),
+                &mutex_security, NULL);
         if (init_mutex == NULL) error = GetLastError();
     }
     if (error == ERROR_SUCCESS) {
         log_handle->mapping = am_win_shared_mapping(INVALID_HANDLE_VALUE, log_handle->area_size,
-                get_global_name(AM_LOG_SHM_NAME_INT, id), &mapping_security, &mapping_opened);
+                get_global_name(iis ? AM_IIS_LOG_STATE : AM_LOG_SHM_NAME_INT, id), &mapping_security, &mapping_opened);
         if (log_handle->mapping == NULL) error = GetLastError();
     }
     if (error == ERROR_SUCCESS) {
         log_handle->area = (struct log_buffer *) MapViewOfFile(
-                log_handle->mapping, AM_WIN_MAPPING_ACCESS, 0, 0, sizeof(struct log_buffer));
+                log_handle->mapping, AM_WIN_MAPPING_ACCESS, 0, 0, area_size);
         if (log_handle->area == NULL) error = GetLastError();
     }
     if (error == ERROR_SUCCESS) {
-        log_handle->log_buffer_available = create_named_event(get_global_name(AM_LOG_EVENT_AVAILABLE, id),
-                &event_security);
+        log_handle->log_buffer_available = create_named_event(
+                iis ? NULL : get_global_name(AM_LOG_EVENT_AVAILABLE, id), &event_security);
         if (log_handle->log_buffer_available == NULL) error = GetLastError();
     }
     if (error == ERROR_SUCCESS) {
-        log_handle->log_buffer_filled = create_named_event(get_global_name(AM_LOG_EVENT_FILL, id),
-                &event_security);
+        log_handle->log_buffer_filled = create_named_event(
+                iis ? NULL : get_global_name(AM_LOG_EVENT_FILL, id), &event_security);
         if (log_handle->log_buffer_filled == NULL) error = GetLastError();
     }
 
+    if (error == ERROR_SUCCESS && iis) {
+        static const char *names[] = {
+            AM_IIS_LOG_FILE_MUTEX,
+            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_settings",
+            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_urls",
+            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_instance_init"
+        };
+        HANDLE *handles[] = {
+            &log_handle->file_mutex,
+            &log_handle->mutex[LOG_MUTEX]->shared,
+            &log_handle->mutex[LOG_URL_MUTEX]->shared,
+            &log_handle->mutex[LOG_INIT_MUTEX]->shared
+        };
+        /* Kernel mutexes release an abandoned lock when a worker is terminated. */
+        for (int i = 0; i < sizeof(names) / sizeof(*names); i++) {
+            HANDLE mutex = am_win_shared_mutex(get_global_name(names[i], id), &mutex_security, NULL);
+            if (mutex == NULL) {
+                error = GetLastError();
+                break;
+            }
+            *handles[i] = mutex;
+            ReleaseMutex(mutex);
+        }
+        if (error == ERROR_SUCCESS) {
+            log_handle->iis = calloc(1, sizeof(*log_handle->iis));
+            if (log_handle->iis == NULL) error = ERROR_NOT_ENOUGH_MEMORY;
+        }
+    }
     am_win_security_destroy(&mutex_security);
     am_win_security_destroy(&event_security);
     am_win_security_destroy(&mapping_security);
@@ -792,6 +925,8 @@ int am_log_init(int id) {
     if (error != ERROR_SUCCESS) {
         fprintf(stderr, "am_log_init() cannot open secured log objects (%lu)\n", error);
         close_event(&log_handle->log_buffer_available);
+        close_event(&log_handle->log_buffer_filled);
+        close_iis_log_mutexes();
         if (log_handle->area != NULL) UnmapViewOfFile(log_handle->area);
         if (log_handle->mapping != NULL) CloseHandle(log_handle->mapping);
         if (init_mutex != NULL) {
@@ -866,32 +1001,15 @@ int am_log_init(int id) {
 #endif
 
     if (!opened) {
-        memset(log_handle->area, 0, sizeof (struct log_buffer));
+        memset(log_handle->area, 0, area_size);
 
 #ifndef _WIN32
         log_handle->log_buffer_available = create_named_event(NULL, &log_handle->area->sem[0]);
         log_handle->log_buffer_filled = create_named_event(NULL, &log_handle->area->sem[1]);
 #endif
 
-        /* create a double circular linked list */
-        int i = 1;
-        log_handle->area->blocks[0].next = 1;
-        log_handle->area->blocks[0].prev = AM_LOG_QUEUE_SIZE - 1;
-        for (; i < AM_LOG_QUEUE_SIZE - 1; i++) {
-            /* add block into the available list */
-            log_handle->area->blocks[i].next = i + 1;
-            log_handle->area->blocks[i].prev = i - 1;
-        }
-        log_handle->area->blocks[i].next = 0;
-        log_handle->area->blocks[i].prev = AM_LOG_QUEUE_SIZE - 2;
-
-        /* initialize the cursors */
-        log_handle->area->read_end = 0;
-        log_handle->area->read_start = 0;
-        log_handle->area->write_end = 1;
-        log_handle->area->write_start = 1;
-
-        for (i = 0; i < AM_MAX_INSTANCES; i++) {
+        if (!iis) log_queue_init(&log_handle->area->queue, log_handle->area->blocks, AM_LOG_QUEUE_SIZE);
+        for (int i = 0; i < AM_MAX_INSTANCES; i++) {
             struct log_files *f = &log_handle->area->files[i];
             f->used = AM_FALSE;
             f->instance_id = 0;
@@ -900,15 +1018,46 @@ int am_log_init(int id) {
         }
     }
 
+    log_handle->queue = &log_handle->area->queue;
+    log_handle->blocks = log_handle->area->blocks;
 #ifdef _WIN32
+    if (iis) {
+        log_handle->queue = &log_handle->iis->queue;
+        log_handle->blocks = log_handle->iis->blocks;
+        log_queue_init(log_handle->queue, log_handle->blocks, IIS_LOG_QUEUE_SIZE);
+    }
     log_handle->area->initialized = TRUE;
     ReleaseMutex(init_mutex);
     CloseHandle(init_mutex);
+    if (iis) {
+        log_handle->queue->owner = getpid();
+        AM_THREAD_CREATE(log_handle->worker, am_log_worker, NULL);
+        if (log_handle->worker == NULL) {
+            log_handle->queue->owner = 0;
+            am_log_shutdown(id);
+            return AM_ERROR;
+        }
+        return AM_SUCCESS;
+    }
 #endif
 
     log_worker_register(AM_TRUE);
     return AM_SUCCESS;
 }
+
+int am_log_init(int id) {
+    return log_init(id, AM_FALSE);
+}
+
+#ifdef _WIN32
+int am_log_init_iis(int id) {
+    return log_init(id, AM_TRUE);
+}
+
+int am_log_is_iis_worker(void) {
+    return log_handle != NULL && log_handle->iis != NULL;
+}
+#endif
 
 /**
  * This function simply returns true or false depending on whether "level" specifies we
@@ -1057,11 +1206,11 @@ void am_log_write(unsigned long instance_id, int level, const char* header, int 
     block->done_write = 1;
     for (;;) {
         if (log_handle == NULL || log_handle->area == NULL ||
-                AM_ATOMIC_ADD_32(&log_handle->area->stop, 0) > 0)
+                AM_ATOMIC_ADD_32(&log_handle->queue->stop, 0) > 0)
             break;
         /* try and get the right to move the cursor */
-        uint32_t index = log_handle->area->write_end;
-        block = log_handle->area->blocks + index;
+        uint32_t index = log_handle->queue->write_end;
+        block = log_handle->blocks + index;
         if (AM_ATOMIC_CAS_32(&block->done_write, 0, 1) != 1) {
             /* some other thread has already moved cursor for us or we have
              * reached as far as it possible for us to move the cursor
@@ -1070,10 +1219,10 @@ void am_log_write(unsigned long instance_id, int level, const char* header, int 
         }
 
         /* move cursor forward */
-        AM_ATOMIC_CAS_32(&log_handle->area->write_end, block->next, index);
+        AM_ATOMIC_CAS_32(&log_handle->queue->write_end, block->next, index);
 
         /* signal availability of more data */
-        if (block->prev == log_handle->area->read_start)
+        if (block->prev == log_handle->queue->read_start)
             set_event(log_handle->log_buffer_filled);
     }
 }
@@ -1083,8 +1232,9 @@ void am_log_shutdown(int id) {
         return;
     }
 
-    if (AM_ATOMIC_ADD_32(&log_handle->area->owner, 0) == getpid()) {
-        AM_ATOMIC_SWAP_32(&log_handle->area->stop, 1);
+    if (AM_ATOMIC_ADD_32(&log_handle->queue->owner, 0) == getpid()) {
+        AM_ATOMIC_SWAP_32(&log_handle->queue->stop, 1);
+        set_event(log_handle->log_buffer_filled);
         AM_THREAD_JOIN(log_handle->worker);
 #ifdef _WIN32
         CloseHandle(log_handle->worker);
@@ -1097,6 +1247,8 @@ void am_log_shutdown(int id) {
 #ifdef _WIN32
     UnmapViewOfFile(log_handle->area);
     CloseHandle(log_handle->mapping);
+    close_iis_log_mutexes();
+    am_free(log_handle->iis);
 #else
     munmap(log_handle->area, log_handle->area_size);
     close(log_handle->mapping);
@@ -1232,11 +1384,17 @@ int get_valid_url_all(struct url_validator_worker_data *list) {
     log_mutex_lock(LOG_URL_MUTEX);
     for (i = 0; i < AM_MAX_INSTANCES; i++) {
         struct valid_url *vf = &log_handle->area->valid[i];
-        if (vf->instance_id > 0 && ISVALID(vf->config_path)) {
+#ifdef _WIN32
+        if (log_handle->iis != NULL && vf->owner != 0 && vf->owner != (uint32_t) getpid()) {
+            if (is_process_running(vf->owner)) continue;
+            vf->owner = 0;
+            vf->running = AM_FALSE;
+        }
+#endif
+        if (vf->instance_id > 0 && ISVALID(vf->config_path) && !vf->running) {
             list[j].instance_id = vf->instance_id;
             list[j].url_index = vf->url_index;
             list[j].last = vf->last;
-            list[j].running = vf->running;
             list[j].config_path = strdup(vf->config_path);
             j++;
         }
@@ -1265,7 +1423,52 @@ void set_valid_url_index(unsigned long instance_id, int value) {
     log_mutex_unlock(LOG_URL_MUTEX);
 }
 
-void set_valid_url_instance_running(unsigned long instance_id, int value) {
+int am_url_validator_claim(unsigned long instance_id, uint64_t last) {
+    int claimed = AM_FALSE;
+    if (log_handle == NULL || log_handle->area == NULL) return AM_FALSE;
+
+    log_mutex_lock(LOG_URL_MUTEX);
+    for (int i = 0; i < AM_MAX_INSTANCES; i++) {
+        struct valid_url *vf = &log_handle->area->valid[i];
+        if (vf->instance_id != instance_id) continue;
+#ifdef _WIN32
+        if (log_handle->iis != NULL) {
+            uint32_t pid = getpid();
+            if (vf->owner != 0 && vf->owner != pid) {
+                if (is_process_running(vf->owner)) break;
+                vf->running = AM_FALSE;
+            }
+            vf->owner = pid;
+        }
+#endif
+        if (!vf->running && vf->last == last) {
+            vf->running = AM_TRUE;
+            claimed = AM_TRUE;
+        }
+        break;
+    }
+    log_mutex_unlock(LOG_URL_MUTEX);
+    return claimed;
+}
+
+#ifdef _WIN32
+void am_url_validator_release_instances(void) {
+    uint32_t pid = getpid();
+    if (!am_log_is_iis_worker()) return;
+
+    log_mutex_lock(LOG_URL_MUTEX);
+    for (int i = 0; i < AM_MAX_INSTANCES; i++) {
+        struct valid_url *vf = &log_handle->area->valid[i];
+        if (vf->owner == pid) {
+            vf->owner = 0;
+            vf->running = AM_FALSE;
+        }
+    }
+    log_mutex_unlock(LOG_URL_MUTEX);
+}
+#endif
+
+void am_url_validator_release(unsigned long instance_id) {
     int i;
     if (log_handle == NULL || log_handle->area == NULL) {
         return;
@@ -1275,7 +1478,7 @@ void set_valid_url_instance_running(unsigned long instance_id, int value) {
     for (i = 0; i < AM_MAX_INSTANCES; i++) {
         struct valid_url *vf = &log_handle->area->valid[i];
         if (vf->instance_id == instance_id) {
-            vf->running = value;
+            vf->running = AM_FALSE;
             break;
         }
     }

@@ -134,7 +134,7 @@ void test_logging(void **state) {
 
     assert_int_equal(am_log_cleanup(instance), AM_SUCCESS);
 #ifdef _WIN32
-    assert_int_equal(am_init_worker(instance), AM_SUCCESS);
+    assert_int_equal(am_init_iis_worker(instance), AM_SUCCESS);
 #else
     assert_int_equal(am_log_init(instance), AM_SUCCESS);
 #endif
@@ -143,16 +143,27 @@ void test_logging(void **state) {
     am_delete_file("temp-audit.log");
 
     am_log_register_instance(instance, "temp-debug.log", AM_LOG_LEVEL_DEBUG, 0,
-            "temp-audit.log", 0, 0x100000, "temp-agent.conf");
+            "temp-audit.log", AM_LOG_LEVEL_AUDIT, 0x100000, "temp-agent.conf");
 
     test_threaded_logging(instance, NTHREADS, NLOGS);
 
     verify_file(instance, "temp-debug.log", NTHREADS * NLOGS);
 
 #ifdef _WIN32
+    /* IIS unload must flush records already queued by this worker. */
+    AM_LOG_DEBUG(instance, "%s", "IIS SHUTDOWN DEBUG");
+    AM_LOG_AUDIT(instance, "%s", "IIS SHUTDOWN AUDIT");
     assert_int_equal(am_shutdown(instance), AM_SUCCESS);
     am_worker_pool_init_reset();
     am_net_init_ssl_reset();
+
+    char *debug = load_file("temp-debug.log", NULL);
+    char *audit = load_file("temp-audit.log", NULL);
+    assert_non_null(debug);
+    assert_non_null(audit);
+    assert_non_null(strstr(debug, "IIS SHUTDOWN DEBUG"));
+    assert_non_null(strstr(audit, "IIS SHUTDOWN AUDIT"));
+    AM_FREE(debug, audit);
 #else
     am_log_shutdown(instance);
 #endif
