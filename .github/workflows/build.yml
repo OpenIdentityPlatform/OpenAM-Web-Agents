@@ -97,9 +97,12 @@ jobs:
       - name: Prepare the Homebrew OpenSSL 4 fallback on macOS Intel
         if: runner.os == 'macOS' && matrix.platform.arch == 'x64' && matrix.target == 'apache24'
         run: |
-          brew list openssl@4 >/dev/null || brew install openssl@4
-          # Keep the opt path and remove the public symlinks used by bare library names.
-          brew unlink openssl@4
+          # Keep the opt path without exposing OpenSSL 4 through bare library names.
+          if brew list --formula --versions openssl@4 >/dev/null; then
+            brew unlink openssl@4
+          else
+            brew install --quiet --skip-link openssl@4
+          fi
       - name: Build ZIP, run unit tests and test packaged HTTPS on macOS
         if: runner.os == 'macOS'
         env:
