@@ -14,10 +14,15 @@
 # Copyright 2026 3A Systems, LLC.
 #
 
-"""Run the agent test binary against a loopback OpenAM protocol fixture."""
+"""Run the agent test binary against a loopback OpenAM protocol fixture.
+
+Set AM_TEST_TLS_CERT, AM_TEST_TLS_KEY and AM_TEST_CA_FILE to run over HTTPS.
+"""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -47,7 +52,43 @@ def login_exchange(password):
 class OpenAMHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def handle_receive_test(self):
+        prefix = "/am/receive/"
+        if not self.path.startswith(prefix):
+            return False
+        outcome = self.path[len(prefix):].split("/", 1)[0]
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.close_connection = True
+        if outcome == "timeout":
+            # Wait for the client to end the request when its read times out.
+            self.connection.settimeout(8)
+            try:
+                self.rfile.read(1)
+            except socket.timeout:
+                self.server.failed = True
+        elif outcome in ("complete", "close-delimited", "unavailable"):
+            body = b"<Response/>"
+            self.send_response(503 if outcome == "unavailable" else 200)
+            if outcome != "close-delimited":
+                self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            if outcome == "close-delimited" and isinstance(self.connection, ssl.SSLSocket):
+                # Send close_notify so the client can complete the HTTPS response.
+                self.connection.settimeout(8)
+                try:
+                    self.connection.unwrap().close()
+                except OSError:
+                    pass
+        elif outcome != "eof":
+            self.send_error(404)
+        return True
+
     def do_HEAD(self):
+        if self.handle_receive_test():
+            return
         if self.path != "/am":
             self.send_error(404)
             return
@@ -56,6 +97,8 @@ class OpenAMHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.handle_receive_test():
+            return
         server = self.server
         try:
             if server.step == len(server.exchange):
@@ -91,10 +134,18 @@ def main(command):
         sys.exit("usage: python3 openam_fixture.py TEST_BINARY [ARG ...]")
     password = os.urandom(16).hex()
     with HTTPServer(("127.0.0.1", 0), OpenAMHandler) as server:
+        scheme = "http"
+        tls_cert = os.environ.get("AM_TEST_TLS_CERT")
+        if tls_cert:
+            context = ssl.SSLContext(getattr(ssl, "PROTOCOL_TLS_SERVER", ssl.PROTOCOL_SSLv23))
+            context.load_cert_chain(tls_cert, os.environ.get("AM_TEST_TLS_KEY"))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            scheme = "https"
         server.exchange = login_exchange(password)
         server.step = 0
         server.failed = False
-        env = dict(os.environ, AM_TEST_OPENAM_URL="http://127.0.0.1:%d/am" % server.server_port,
+        url = "%s://127.0.0.1:%d/am" % (scheme, server.server_port)
+        env = dict(os.environ, AM_TEST_OPENAM_URL=url, AM_TEST_RECEIVE_URL=url + "/receive",
                    AM_TEST_AGENT_USER="fixture-agent", AM_TEST_AGENT_PASSWORD=password, AM_TEST_AGENT_REALM="/")
         env.setdefault("AM_MAX_SESSION_CACHE_SIZE", str(64 * 1024 * 1024))
         env.setdefault("AM_MAX_SHARED_POOL_SIZE", str(128 * 1024 * 1024))

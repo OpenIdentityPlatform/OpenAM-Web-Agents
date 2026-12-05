@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifndef NET_CLIENT_H
@@ -108,7 +109,7 @@ typedef struct {
 
 int am_net_sync_connect(am_net_t *n);
 int am_net_write(am_net_t *n, const char *data, size_t data_sz);
-void am_net_sync_recv(am_net_t *n, int timeout_ms);
+int am_net_sync_recv(am_net_t *n, int timeout_secs);
 int am_net_close(am_net_t *n);
 
 void am_net_options_create(am_config_t *ac, am_net_options_t *options, void (*log)(const char *, ...));
