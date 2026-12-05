@@ -913,8 +913,12 @@ static am_return_t validate_token(am_request_t *r) {
 
         /* read post data (blocking) */
         if (r->am_get_post_data_f != NULL) {
-            r->am_get_post_data_f(r);
-            status = AM_SUCCESS;
+            status = r->am_get_post_data_f(r);
+            /* Varnish reports a missing Content-Length header as AM_NOT_FOUND. */
+            if (status != AM_SUCCESS && status != AM_NOT_FOUND) {
+                r->status = status;
+                return AM_FAIL;
+            }
         }
 
         if (status == AM_SUCCESS) {
