@@ -1259,6 +1259,30 @@ static void find_group(char *httpd_conf_file, gid_t **gid) {
 #endif /* _WIN32 */
 }
 
+static am_bool_t license_already_accepted(void) {
+#ifdef _WIN32
+    struct __stat64 st;
+    return _stat64(license_tracker_path, &st) == 0 && S_ISREG(st.st_mode);
+#else
+    struct stat st;
+    return stat(license_tracker_path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static am_bool_t record_license_acceptance(void) {
+    int fd;
+
+    if (am_make_instance_path(instance_path, install_log) != 0) return AM_FALSE;
+    /* Acceptance is recorded by the existence of the marker. */
+#ifdef _WIN32
+    fd = _open(license_tracker_path, _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE);
+#else
+    fd = open(license_tracker_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0660);
+#endif
+    if (fd == -1) return errno == EEXIST && license_already_accepted();
+    return close(fd) == 0;
+}
+
 /****************************************************************************************************************/
 
 static void install_interactive(int argc, char **argv) {
@@ -1320,7 +1344,7 @@ static void install_interactive(int argc, char **argv) {
     install_log("%s for %s Server interactive installation", DESCRIPTION,
             am_container_str(instance_type));
 
-    if (!file_exists(license_tracker_path)) {
+    if (!license_already_accepted()) {
         /* display a license */
         char *lic_data = load_file(lic_file_path, NULL);
         if (lic_data != NULL) {
@@ -1330,8 +1354,7 @@ static void install_interactive(int argc, char **argv) {
         input = prompt_and_read("Do you completely agree with all the terms and conditions \n"
                 "of this License Agreement (yes/no): [no]:");
         if (ISVALID(input) && strcasecmp(input, "yes") == 0 &&
-                am_make_path(instance_path, install_log) == 0 &&
-                write_file(license_tracker_path, AM_SPACE_CHAR, 1) == 1) {
+                record_license_acceptance()) {
             install_log("license accepted");
             lic_accepted = AM_TRUE;
         }
@@ -1984,18 +2007,6 @@ static void install_silent(int argc, char** argv) {
 
     snprintf(lic_file_path, sizeof(lic_file_path), "%s%s", app_path, LICENSE_FILE);
     
-    if ((argc > 8 && strcasecmp(argv[8], "--acceptLicence") == 0) ||
-            (argc > 9 && strcasecmp(argv[9], "--acceptLicence") == 0) ||
-            (argc > 10 && strcasecmp(argv[10], "--acceptLicence") == 0)) {
-        if (am_make_path(instance_path, install_log) != 0 ||
-                write_file(license_tracker_path, AM_SPACE_CHAR, 1) != 1) {
-            fprintf(stderr, "\nFailed to record license acceptance.\n");
-            exit_status = EXIT_FAILURE;
-            return;
-        }
-        install_log("license accepted with --acceptLicence option");
-    }
-    
     if ((argc > 8 && strcasecmp(argv[8], "--forceInstall") == 0) ||
             (argc > 9 && strcasecmp(argv[9], "--forceInstall") == 0) ||
             (argc > 10 && strcasecmp(argv[10], "--forceInstall") == 0)) {
@@ -2003,7 +2014,20 @@ static void install_silent(int argc, char** argv) {
         am_validation_skipped = AM_TRUE;
     }
 
-    if (!file_exists(license_tracker_path)) {
+    if (license_already_accepted()) {
+        lic_accepted = AM_TRUE;
+        install_log("license was accepted earlier");
+    } else if ((argc > 8 && strcasecmp(argv[8], "--acceptLicence") == 0) ||
+            (argc > 9 && strcasecmp(argv[9], "--acceptLicence") == 0) ||
+            (argc > 10 && strcasecmp(argv[10], "--acceptLicence") == 0)) {
+        if (!record_license_acceptance()) {
+            fprintf(stderr, "\nFailed to record license acceptance.\n");
+            exit_status = EXIT_FAILURE;
+            return;
+        }
+        lic_accepted = AM_TRUE;
+        install_log("license accepted with --acceptLicence option");
+    } else {
         /* display a license */
         char *input, *lic_data = load_file(lic_file_path, NULL);
         if (lic_data != NULL) {
@@ -2013,15 +2037,11 @@ static void install_silent(int argc, char** argv) {
         input = prompt_and_read("Do you completely agree with all the terms and conditions \n"
                 "of this License Agreement (yes/no): [no]:");
         if (ISVALID(input) && strcasecmp(input, "yes") == 0 &&
-                am_make_path(instance_path, install_log) == 0 &&
-                write_file(license_tracker_path, AM_SPACE_CHAR, 1) == 1) {
+                record_license_acceptance()) {
             install_log("license accepted");
             lic_accepted = AM_TRUE;
         }
         am_free(input);
-    } else {
-        lic_accepted = AM_TRUE;
-        install_log("license was accepted earlier");
     }
 
     if (!lic_accepted) {

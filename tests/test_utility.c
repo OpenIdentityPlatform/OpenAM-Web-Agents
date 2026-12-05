@@ -944,16 +944,18 @@ void test_create_agent_dir_layout(void **state) {
 #endif
 
     uuid(root, sizeof (root));
-    assert_int_equal(am_make_path(root, NULL), 0);
 #ifdef _WIN32
     status = am_create_agent_dir(FILE_PATH_SEP, root, &path, &name, NULL, NULL, NULL);
 #else
-    assert_int_equal(chmod(root, 0700), 0);
-    mask = umask(0);
+    mask = umask(0002);
     status = am_create_agent_dir(FILE_PATH_SEP, root, &path, &name, &uid, &gid, NULL);
     umask(mask);
 #endif
     assert_int_equal(status, AM_SUCCESS);
+#ifndef _WIN32
+    assert_int_equal(stat(root, &st), 0);
+    assert_int_equal(st.st_mode & 0777, 0750);
+#endif
     assert_string_equal(name, "agent_1");
     for (i = 0; i < sizeof (parts) / sizeof (parts[0]); i++) {
         snprintf(child, sizeof (child), "%s/%s", path, parts[i]);
