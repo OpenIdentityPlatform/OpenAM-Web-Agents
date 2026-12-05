@@ -167,9 +167,6 @@ static void create_cookie_header(am_net_t *conn, const char *token) {
 
     if (ISVALID(conn->req_headers)) {
         AM_LOG_DEBUG(conn->instance_id, "%s request header: %s", thisfunc, conn->req_headers);
-        if (conn->options != NULL && conn->options->log != NULL) {
-            conn->options->log("%s request header: %s", thisfunc, conn->req_headers);
-        }
     }
 }
 
@@ -262,13 +259,8 @@ static int send_authcontext_request(am_net_t *conn, const char *realm, char **to
             thisfunc, post_sz, conn->url);
 #endif
     if (conn->options != NULL && conn->options->log != NULL) {
-#ifdef DEBUG
-        conn->options->log("%s sending %d bytes to %s/authservice\n%s",
-                thisfunc, post_sz, conn->url, post);
-#else
         conn->options->log("%s sending %d bytes to %s/authservice",
                 thisfunc, post_sz, conn->url);
-#endif                
     }
 
     status = am_net_write(conn, post, post_sz);
@@ -282,8 +274,7 @@ static int send_authcontext_request(am_net_t *conn, const char *realm, char **to
     AM_LOG_DEBUG(conn->instance_id, "%s response status code: %d\n%s",
             thisfunc, conn->http_status, LOGEMPTY(req_data->data));
     if (conn->options != NULL && conn->options->log != NULL) {
-        conn->options->log("%s response status code: %d\n%s", thisfunc,
-                conn->http_status, LOGEMPTY(req_data->data));
+        conn->options->log("%s response status code: %d", thisfunc, conn->http_status);
     }
 
     if (status == AM_SUCCESS && conn->http_status == 200 && ISVALID(req_data->data)) {
@@ -401,13 +392,8 @@ static int send_login_request(am_net_t *conn, char **token, const char *user, co
             thisfunc, post_sz, conn->url);
 #endif
     if (conn->options != NULL && conn->options->log != NULL) {
-#ifdef DEBUG
-        conn->options->log("%s sending %d bytes to %s/authservice\n%s",
-                thisfunc, post_sz, conn->url, post);
-#else
         conn->options->log("%s sending %d bytes to %s/authservice",
                 thisfunc, post_sz, conn->url);
-#endif                
     }
 
     status = am_net_write(conn, post, post_sz);
@@ -423,8 +409,7 @@ static int send_login_request(am_net_t *conn, char **token, const char *user, co
     AM_LOG_DEBUG(conn->instance_id, "%s authenticate response status code: %d\n%s",
             thisfunc, conn->http_status, LOGEMPTY(req_data->data));
     if (conn->options != NULL && conn->options->log != NULL) {
-        conn->options->log("%s authenticate response status code: %d\n%s", thisfunc,
-                conn->http_status, LOGEMPTY(req_data->data));
+        conn->options->log("%s authenticate response status code: %d", thisfunc, conn->http_status);
     }
 
     status = AM_EINVAL;
@@ -492,13 +477,8 @@ static int send_attribute_request(am_net_t *conn, char **token, char **pxml, siz
             thisfunc, post_sz, conn->url);
 #endif
     if (conn->options != NULL && conn->options->log != NULL) {
-#ifdef DEBUG
-        conn->options->log("%s sending %d bytes to %s/identity/xml/read\n%s",
-                thisfunc, post_sz, conn->url, post);
-#else
         conn->options->log("%s sending %d bytes to %s/identity/xml/read",
                 thisfunc, post_sz, conn->url);
-#endif                
     }
 
     status = am_net_write(conn, post, post_sz);
@@ -511,8 +491,7 @@ static int send_attribute_request(am_net_t *conn, char **token, char **pxml, siz
     AM_LOG_DEBUG(conn->instance_id, "%s response status code: %d\n%s",
             thisfunc, conn->http_status, LOGEMPTY(req_data->data));
     if (conn->options != NULL && conn->options->log != NULL) {
-        conn->options->log("%s response status code: %d\n%s", thisfunc,
-                conn->http_status, LOGEMPTY(req_data->data));
+        conn->options->log("%s response status code: %d", thisfunc, conn->http_status);
     }
 
     if (status == AM_SUCCESS && conn->http_status == 200 && ISVALID(req_data->data)) {
@@ -624,13 +603,8 @@ static int send_session_request(am_net_t *conn, char **token, const char *user_t
             thisfunc, post_sz, conn->url);
 #endif
     if (conn->options != NULL && conn->options->log != NULL) {
-#ifdef DEBUG
-        conn->options->log("%s sending %d bytes to %s/sessionservice\n%s",
-                thisfunc, post_sz, conn->url, post);
-#else
         conn->options->log("%s sending %d bytes to %s/sessionservice",
                 thisfunc, post_sz, conn->url);
-#endif                
     }
 
     status = am_net_write(conn, post, post_sz);
@@ -643,8 +617,7 @@ static int send_session_request(am_net_t *conn, char **token, const char *user_t
     AM_LOG_DEBUG(conn->instance_id, "%s response status code: %d\n%s",
             thisfunc, conn->http_status, LOGEMPTY(req_data->data));
     if (conn->options != NULL && conn->options->log != NULL) {
-        conn->options->log("%s response status code: %d\n%s", thisfunc,
-                conn->http_status, LOGEMPTY(req_data->data));
+        conn->options->log("%s response status code: %d", thisfunc, conn->http_status);
     }
 
     if (status == AM_SUCCESS && conn->http_status == 200 && ISVALID(req_data->data)) {
@@ -742,13 +715,8 @@ static int send_policychange_request(am_net_t *conn, char **token, const char *e
             thisfunc, post_sz, conn->url);
 #endif
     if (conn->options != NULL && conn->options->log != NULL) {
-#ifdef DEBUG
-        conn->options->log("%s sending %d bytes to %s/policyservice\n%s",
-                thisfunc, post_sz, conn->url, post);
-#else
         conn->options->log("%s sending %d bytes to %s/policyservice",
                 thisfunc, post_sz, conn->url);
-#endif                
     }
 
     status = am_net_write(conn, post, post_sz);
@@ -762,8 +730,7 @@ static int send_policychange_request(am_net_t *conn, char **token, const char *e
     AM_LOG_DEBUG(conn->instance_id, "%s response status code: %d\n%s",
             thisfunc, conn->http_status, LOGEMPTY(req_data->data));
     if (conn->options != NULL && conn->options->log != NULL) {
-        conn->options->log("%s response status code: %d\n%s", thisfunc,
-                conn->http_status, LOGEMPTY(req_data->data));
+        conn->options->log("%s response status code: %d", thisfunc, conn->http_status);
     }
 
     AM_LOG_DEBUG(conn->instance_id, "%s status: %s", thisfunc, am_strerror(status));
@@ -845,13 +812,8 @@ static int send_policy_request(am_net_t *conn, const char *token, const char *us
             thisfunc, post_sz, conn->url);
 #endif
     if (conn->options != NULL && conn->options->log != NULL) {
-#ifdef DEBUG
-        conn->options->log("%s sending %d bytes to %s/policyservice\n%s",
-                thisfunc, post_sz, conn->url, post);
-#else
         conn->options->log("%s sending %d bytes to %s/policyservice",
                 thisfunc, post_sz, conn->url);
-#endif                
     }
 
     status = am_net_write(conn, post, post_sz);
@@ -864,8 +826,7 @@ static int send_policy_request(am_net_t *conn, const char *token, const char *us
     AM_LOG_DEBUG(conn->instance_id, "%s response status code: %d\n%s",
             thisfunc, conn->http_status, LOGEMPTY(req_data->data));
     if (conn->options != NULL && conn->options->log != NULL) {
-        conn->options->log("%s response status code: %d\n%s", thisfunc,
-                conn->http_status, LOGEMPTY(req_data->data));
+        conn->options->log("%s response status code: %d", thisfunc, conn->http_status);
     }
 
     if (status == AM_SUCCESS && conn->http_status == 200 && ISVALID(req_data->data)) {
@@ -1235,7 +1196,7 @@ int am_agent_logout(unsigned long instance_id, const char *openam, const char *t
         if (post != NULL) {
             AM_LOG_DEBUG(instance_id, "%s sending request:\n%s", thisfunc, post);
             if (options != NULL && options->log != NULL) {
-                options->log("%s sending request:\n%s", thisfunc, post);
+                options->log("%s sending %d bytes to %s/authservice", thisfunc, post_sz, conn->url);
             }
             status = am_net_write(conn, post, post_sz);
             free(post);
@@ -1422,7 +1383,7 @@ int am_url_validate(unsigned long instance_id, const char* url, am_net_options_t
     if (get != NULL) {
         AM_LOG_DEBUG(instance_id, "%s sending request:\n%s", thisfunc, get);
         if (options != NULL && options->log != NULL) {
-            options->log("%s sending request:\n%s", thisfunc, get);
+            options->log("%s sending %d bytes (HEAD)", thisfunc, get_sz);
         }
         status = am_net_write(conn, get, get_sz);
         free(get);

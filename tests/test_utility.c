@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2015 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include <stdio.h>
@@ -682,6 +683,36 @@ void test_property_map_load() {
     printf("%s\n", data);
     free(data);
     
+    property_map_delete(map);
+}
+
+static unsigned int property_diagnostic_count;
+
+static void check_property_diagnostic(const char *format, ...) {
+    char message[256];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+
+    assert_non_null(strstr(message, "example.credential"));
+    assert_null(strstr(message, "test-secret-"));
+    ++property_diagnostic_count;
+}
+
+void test_property_map_diagnostics(void **state) {
+    property_map_t *map = property_map_create();
+    char initial[] = "example.credential = test-secret-before\n";
+    char updated[] = "example.credential = test-secret-after\n";
+
+    assert_non_null(map);
+    property_diagnostic_count = 0;
+    property_map_parse(map, "test config", AM_TRUE, check_property_diagnostic, initial, sizeof(initial) - 1);
+    property_map_parse(map, "test config", AM_TRUE, check_property_diagnostic, updated, sizeof(updated) - 1);
+
+    assert_int_equal(property_diagnostic_count, 2);
+    assert_string_equal(property_map_get_value(map, "example.credential"), "test-secret-after");
     property_map_delete(map);
 }
 

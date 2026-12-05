@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -233,13 +234,13 @@ static void property_map_parse_line(struct property_map *map, char *source, am_b
             if (override) {
                 p->value = strndup(value, value_ln);
                 if (strcmp(old_value, p->value)) {
-                    logf("%s property %s updates value '%s' to '%s'\n", source, LOGEMPTY(p->key), old_value, LOGEMPTY(p->value));
+                    logf("%s property %s updated", source, LOGEMPTY(p->key));
                 }
                 free(old_value);
             }
         } else {
             p->value = strndup(value, value_ln);
-            logf("%s property %s set to '%s'\n", source, LOGEMPTY(p->key), LOGEMPTY(p->value));
+            logf("%s property %s set", source, LOGEMPTY(p->key));
         }
     } else {
         size_t text_ln;
