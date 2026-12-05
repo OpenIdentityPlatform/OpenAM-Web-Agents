@@ -234,7 +234,13 @@ class OpenAMStoredConfig : public IHttpStoredContext{
 
             config = utf8_encode(NULL, path, NULL);
             if (config != NULL) {
-                aconf = am_get_config_file(0, config);
+                if (strlen(config) >= AM_BOOTSTRAP_PATH_SIZE) {
+                    AM_LOG_ERROR(0, "IIS configFile path exceeds %u bytes",
+                            (unsigned) AM_BOOTSTRAP_PATH_SIZE - 1);
+                    /* Leave the enabled module without a bootstrap so it refuses the request. */
+                } else {
+                    aconf = am_get_config_file(0, config);
+                }
                 free(config);
             }
 

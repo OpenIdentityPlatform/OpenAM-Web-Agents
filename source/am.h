@@ -41,6 +41,13 @@ typedef enum {
 #define AM_PATH_SIZE                256
 #endif
 
+#ifdef _WIN32
+/* IIS converts Win32 paths to UTF-8 before passing them to the agent. */
+#define AM_BOOTSTRAP_PATH_SIZE      (4 * MAX_PATH)
+#else
+#define AM_BOOTSTRAP_PATH_SIZE      AM_PATH_SIZE
+#endif
+
 #ifndef AM_HOST_SIZE
 #define AM_HOST_SIZE                256
 #endif
@@ -340,7 +347,7 @@ void am_cache_destroy();
 void am_restart_workers();
 int am_log_init(int id);
 #ifdef _WIN32
-int am_log_init_iis(int id);
+int am_log_init_worker(int id, am_bool_t iis);
 int am_log_is_iis_worker(void);
 #endif
 void am_log_shutdown(int id);

@@ -141,7 +141,7 @@ struct log_buffer {
     sem_t sem[2];
 #else
     BOOL initialized; /* protected by the named log initialization mutex */
-    uint64_t default_log_created; /* protected by the IIS log file mutex */
+    uint64_t default_log_created; /* protected by the IIS destination lock */
 #endif
 
     struct log_files {
@@ -161,13 +161,15 @@ struct log_buffer {
 
     struct valid_url {
         unsigned long instance_id;
+#ifdef _WIN32
+        DECLSPEC_ALIGN(8) volatile LONG64 last;
+        DECLSPEC_ALIGN(8) volatile LONG64 iis_state;
+#else
         uint64_t last;
+#endif
         int32_t url_index;
         int32_t running;
-#ifdef _WIN32
-        uint32_t owner;
-#endif
-        char config_path[AM_PATH_SIZE];
+        char config_path[AM_BOOTSTRAP_PATH_SIZE];
     } valid[AM_MAX_INSTANCES];
 
     struct instance_init {
@@ -183,9 +185,16 @@ struct log_buffer {
 
 #ifdef _WIN32
 #define IIS_LOG_QUEUE_SIZE 1024
+#define IIS_LOG_DRAIN_LOCK_TIMEOUT_MS 1000
 struct iis_log_queue {
     struct log_queue queue;
     struct log_block blocks[IIS_LOG_QUEUE_SIZE];
+    uint64_t lock_drain_deadline; /* maintained by this queue's writer */
+    struct iis_url_owner {
+        uint64_t generation;
+        uint32_t token;
+        am_bool_t running;
+    } owners[AM_MAX_INSTANCES];
 };
 #endif
 
@@ -211,7 +220,6 @@ static struct am_shared_log {
     am_event_t *log_buffer_filled;
 #ifdef _WIN32
     HANDLE mapping;
-    HANDLE file_mutex;
     struct iis_log_queue *iis;
 #else
     int mapping;
@@ -407,6 +415,29 @@ static am_bool_t should_rotate_time(uint64_t ct) {
 #define file_truncate _chsize_s
 #define file_stat_struct struct __stat64
 #define LOG_LINE_END "\r\n"
+
+static am_bool_t lock_iis_log_file(HANDLE file, OVERLAPPED *range, const char *path) {
+    /* A byte beyond the log data serializes aliases of the same file without locking its contents. */
+    struct iis_log_queue *iis = log_handle->iis;
+    range->OffsetHigh = 0x7fffffff;
+    for (;;) {
+        DWORD error;
+        if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, range))
+            return AM_TRUE;
+        error = GetLastError();
+        if (error != ERROR_LOCK_VIOLATION) {
+            fprintf(stderr, "log_file_write(): cannot lock %s (%lu)\n", path, error);
+            return AM_FALSE;
+        }
+        /* Bound the total time that shutdown spends waiting on contested destinations. */
+        if (AM_ATOMIC_ADD_32(&iis->queue.stop, 0) != 0) {
+            uint64_t now = GetTickCount64();
+            if (iis->lock_drain_deadline == 0) iis->lock_drain_deadline = now + IIS_LOG_DRAIN_LOCK_TIMEOUT_MS;
+            if (now >= iis->lock_drain_deadline) return AM_FALSE;
+        }
+        Sleep(20);
+    }
+}
 #else
 #define file_open(name) open(name, O_CREAT | O_WRONLY | O_APPEND, S_IWUSR | S_IRUSR | S_IRGRP)
 #define file_close close
@@ -1277,6 +1308,8 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
 
 #ifdef _WIN32
     uint64_t *shared_created = NULL;
+    HANDLE locked_file = INVALID_HANDLE_VALUE;
+    OVERLAPPED range = {0};
     if (log_handle->iis != NULL) {
         shared_created = instance_id == 0 ? &log_handle->area->default_log_created :
                 (is_audit ? &f->created_audit : &f->created_debug);
@@ -1289,14 +1322,14 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
     } else
 #endif
     {
+#ifndef _WIN32
         if (file_handle != -1) {
             stat_result = file_fstat(file_handle, &st);
-#ifndef _WIN32
             if (stat_result == 0 && st.st_nlink == 0) {
                 log_close_source(&file_handle);
             }
-#endif
         }
+#endif
         if (file_handle == -1) {
 #ifdef _WIN32
             file_handle = file_open(file_name, AM_FALSE);
@@ -1310,25 +1343,24 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
 #else
             log_recover_pending(file_name);
             file_handle = file_open(file_name);
-#endif
             if (file_handle != -1) {
                 stat_result = file_fstat(file_handle, &st);
             }
+#endif
         }
     }
     status = errno;
+#ifdef _WIN32
+    if (shared_created != NULL && file_handle != -1) {
+        locked_file = (HANDLE) _get_osfhandle(file_handle);
+        if (!lock_iis_log_file(locked_file, &range, file_name)) goto close_file;
+    }
+    if (file_handle != -1) stat_result = file_fstat(file_handle, &st);
+#endif
     if (file_handle == -1 || stat_result != 0) {
         fprintf(stderr, "log_file_write(): failed to open log file %s: (error: %d/%d)\n",
                 file_name, status, errno);
-        if (file_handle != -1) {
-            file_close(file_handle);
-        }
-        if (is_audit) {
-            file_cache->file_audit = -1;
-        } else {
-            file_cache->file_debug = -1;
-        }
-        return;
+        goto close_file;
     }
 
     fsize = st.st_size;
@@ -1374,12 +1406,26 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
         fprintf(stderr, "log_file_write(): failed to unlock log file %s: (error: %d)\n", file_name, errno);
         log_close_source(&file_handle);
     }
+#elif defined(_WIN32)
+    if (locked_file != INVALID_HANDLE_VALUE && !UnlockFileEx(locked_file, 0, 1, 0, &range)) {
+        fprintf(stderr, "log_file_write(): cannot unlock %s (%lu)\n", file_name, GetLastError());
+        goto close_file;
+    }
 #endif
     /* preserve file descriptor in local cache entry */
     if (is_audit) {
         file_cache->file_audit = file_handle;
     } else {
         file_cache->file_debug = file_handle;
+    }
+    return;
+
+close_file:
+    if (file_handle != -1) file_close(file_handle);
+    if (is_audit) {
+        file_cache->file_audit = -1;
+    } else {
+        file_cache->file_debug = -1;
     }
 }
 
@@ -1427,19 +1473,8 @@ static void log_buffer_read(struct log_file *fc) {
     }
 
     if (file_write_enabled) {
-#ifdef _WIN32
-        HANDLE mutex = log_handle->file_mutex;
-        DWORD wait = mutex == NULL ? WAIT_OBJECT_0 : WaitForSingleObject(mutex, INFINITE);
-        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
-#endif
-            log_file_write(block->instance_id, block->data, (unsigned int) block->size, file, file_cache,
-                    (block->level & AM_LOG_LEVEL_AUDIT) != 0);
-#ifdef _WIN32
-            if (mutex != NULL) ReleaseMutex(mutex);
-        } else {
-            fprintf(stderr, "log_buffer_read(): cannot lock IIS log files (%lu)\n", GetLastError());
-        }
-#endif
+        log_file_write(block->instance_id, block->data, (unsigned int) block->size, file, file_cache,
+                (block->level & AM_LOG_LEVEL_AUDIT) != 0);
     }
 
     /* set done flag for this block */
@@ -1550,17 +1585,15 @@ static void log_worker_register(int lock) {
         log_mutex_unlock(LOG_MUTEX);
 }
 
+#ifndef _WIN32
 static void log_mutex_init(am_mutex_t *mutex) {
-#ifdef _WIN32
-    InitializeCriticalSection(mutex);
-#else
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(mutex, &attr);
     pthread_mutexattr_destroy(&attr);
-#endif
 }
+#endif
 
 static void log_queue_init(struct log_queue *queue, struct log_block *blocks, uint32_t count) {
     uint32_t i;
@@ -1576,11 +1609,19 @@ static void close_iis_log_mutexes(void) {
     for (int i = 0; i < 3; i++) {
         if (log_handle->mutex[i]->shared != NULL) CloseHandle(log_handle->mutex[i]->shared);
     }
-    if (log_handle->file_mutex != NULL) CloseHandle(log_handle->file_mutex);
 }
 #endif
 
-static int log_init(int id, am_bool_t iis) {
+/* Initialise the shared settings before publishing the logger. IIS keeps its queue
+ * and notification events in each worker, while the other Windows server path
+ * elects a writer for a shared queue. The Windows initialization mutex protects
+ * mapping setup through the publication of the initialized header. */
+#ifdef _WIN32
+int am_log_init_worker(int id, am_bool_t iis) {
+#else
+int am_log_init(int id) {
+    const am_bool_t iis = AM_FALSE;
+#endif
     am_bool_t opened = AM_FALSE;
     size_t area_size = sizeof(struct log_buffer);
 
@@ -1588,7 +1629,6 @@ static int log_init(int id, am_bool_t iis) {
 #define AM_LOG_EVENT_FILL           AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_fill_ev"
 #define AM_LOG_INIT_MUTEX           AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_init"
 #define AM_IIS_LOG_MUTEX            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_init"
-#define AM_IIS_LOG_FILE_MUTEX       AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_file"
 #define AM_IIS_LOG_STATE            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_state"
 #ifdef __sun
 #define AM_LOG_SHM_NAME_INT         "/" AM_LOG_SHM_NAME "_s"
@@ -1681,9 +1721,13 @@ static int log_init(int id, am_bool_t iis) {
     log_handle->mutex[LOG_MUTEX]->pid = log_handle->mutex[LOG_URL_MUTEX]->pid =
             log_handle->mutex[LOG_INIT_MUTEX]->pid = getpid();
 
-    log_mutex_init(&log_handle->mutex[LOG_MUTEX]->lock);
-    log_mutex_init(&log_handle->mutex[LOG_URL_MUTEX]->lock);
-    log_mutex_init(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
+    for (int i = 0; i < 3; i++) {
+#ifdef _WIN32
+        InitializeCriticalSection(&log_handle->mutex[i]->lock);
+#else
+        log_mutex_init(&log_handle->mutex[i]->lock);
+#endif
+    }
 
 #ifdef _WIN32
     if (iis) area_size = offsetof(struct log_buffer, blocks);
@@ -1709,12 +1753,15 @@ static int log_init(int id, am_bool_t iis) {
     if (error == ERROR_SUCCESS) {
         error = am_win_security_init(&mutex_security, &access, SYNCHRONIZE);
     }
+    /* Keep this mutex until the settings are ready for a worker attaching to the mapping. */
     if (error == ERROR_SUCCESS) {
         init_mutex = am_win_shared_mutex(get_global_name(iis ? AM_IIS_LOG_MUTEX : AM_LOG_INIT_MUTEX, id),
                 &mutex_security, NULL);
         if (init_mutex == NULL) error = GetLastError();
     }
     if (error == ERROR_SUCCESS) {
+        /* Reopen an existing mapping with the same DACL as a newly created one.
+         * The view is still private to initialization until the header is ready. */
         log_handle->mapping = am_win_shared_mapping(INVALID_HANDLE_VALUE, log_handle->area_size,
                 get_global_name(iis ? AM_IIS_LOG_STATE : AM_LOG_SHM_NAME_INT, id), &mapping_security, &mapping_opened);
         if (log_handle->mapping == NULL) error = GetLastError();
@@ -1725,6 +1772,8 @@ static int log_init(int id, am_bool_t iis) {
         if (log_handle->area == NULL) error = GetLastError();
     }
     if (error == ERROR_SUCCESS) {
+        /* A private IIS queue must never consume another worker's event signals.
+         * Named events are only needed by the shared-queue Windows mode. */
         log_handle->log_buffer_available = create_named_event(
                 iis ? NULL : get_global_name(AM_LOG_EVENT_AVAILABLE, id), &event_security);
         if (log_handle->log_buffer_available == NULL) error = GetLastError();
@@ -1737,25 +1786,20 @@ static int log_init(int id, am_bool_t iis) {
 
     if (error == ERROR_SUCCESS && iis) {
         static const char *names[] = {
-            AM_IIS_LOG_FILE_MUTEX,
             AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_settings",
-            AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_urls",
+            NULL, /* URL validation uses atomics across IIS workers. */
             AM_GLOBAL_PREFIX AM_LOG_SHM_NAME "_iis_instance_init"
         };
-        HANDLE *handles[] = {
-            &log_handle->file_mutex,
-            &log_handle->mutex[LOG_MUTEX]->shared,
-            &log_handle->mutex[LOG_URL_MUTEX]->shared,
-            &log_handle->mutex[LOG_INIT_MUTEX]->shared
-        };
-        /* Kernel mutexes release an abandoned lock when a worker is terminated. */
+        /* Kernel mutexes protect shared settings and recover from a terminated owner.
+         * File I/O is coordinated separately when a worker opens its destination. */
         for (int i = 0; i < sizeof(names) / sizeof(*names); i++) {
+            if (names[i] == NULL) continue;
             HANDLE mutex = am_win_shared_mutex(get_global_name(names[i], id), &mutex_security, NULL);
             if (mutex == NULL) {
                 error = GetLastError();
                 break;
             }
-            *handles[i] = mutex;
+            log_handle->mutex[i]->shared = mutex;
             ReleaseMutex(mutex);
         }
         if (error == ERROR_SUCCESS) {
@@ -1845,6 +1889,8 @@ static int log_init(int id, am_bool_t iis) {
 
 #endif
 
+    /* The first process initializes the shared layout. Attachers preserve its
+     * routing settings, URL index and pending records. */
     if (!opened) {
         memset(log_handle->area, 0, area_size);
 
@@ -1866,6 +1912,7 @@ static int log_init(int id, am_bool_t iis) {
     log_handle->queue = &log_handle->area->queue;
     log_handle->blocks = log_handle->area->blocks;
 #ifdef _WIN32
+    /* The IIS queue is ready before the writer starts and stays private through shutdown. */
     if (iis) {
         log_handle->queue = &log_handle->iis->queue;
         log_handle->blocks = log_handle->iis->blocks;
@@ -1890,13 +1937,9 @@ static int log_init(int id, am_bool_t iis) {
     return AM_SUCCESS;
 }
 
-int am_log_init(int id) {
-    return log_init(id, AM_FALSE);
-}
-
 #ifdef _WIN32
-int am_log_init_iis(int id) {
-    return log_init(id, AM_TRUE);
+int am_log_init(int id) {
+    return am_log_init_worker(id, AM_FALSE);
 }
 
 int am_log_is_iis_worker(void) {
@@ -2129,6 +2172,12 @@ void am_log_register_instance(unsigned long instance_id, const char *debug_log, 
             instance_id == 0 || ISINVALID(debug_log) || ISINVALID(audit_log)) {
         return;
     }
+#ifdef _WIN32
+    if (ISVALID(config_file) && strlen(config_file) >= AM_BOOTSTRAP_PATH_SIZE) {
+        AM_LOG_ERROR(instance_id, "bootstrap path exceeds %u bytes", (unsigned) AM_BOOTSTRAP_PATH_SIZE - 1);
+        return;
+    }
+#endif
 
     log_mutex_lock(LOG_MUTEX);
 #ifdef _WIN32
@@ -2173,17 +2222,32 @@ void am_log_register_instance(unsigned long instance_id, const char *debug_log, 
 
         /* register instance in valid-url-index table */
         if (ISVALID(config_file)) {
+#ifdef _WIN32
+            am_bool_t iis = TO_BOOL(log_handle->iis != NULL);
+            if (!iis)
+#endif
+                log_mutex_lock(LOG_URL_MUTEX);
             for (i = 0; i < AM_MAX_INSTANCES; i++) {
                 struct valid_url *vf = &log_handle->area->valid[i];
                 if (vf->instance_id == 0) {
-                    vf->instance_id = instance_id;
                     vf->url_index = 0;
                     vf->running = 0;
-                    vf->last = time(NULL);
+                    vf->last = am_url_validator_now();
                     strncpy(vf->config_path, config_file, sizeof (vf->config_path) - 1);
+#ifdef _WIN32
+                    if (iis) {
+                        /* Publish the immutable bootstrap path to other IIS workers. */
+                        InterlockedExchange((volatile LONG *) &vf->instance_id, (LONG) instance_id);
+                    } else
+#endif
+                        vf->instance_id = instance_id;
                     break;
                 }
             }
+#ifdef _WIN32
+            if (!iis)
+#endif
+                log_mutex_unlock(LOG_URL_MUTEX);
         }
     } else {
         /* update instance logging level configuration */
@@ -2203,130 +2267,269 @@ void am_log_register_instance(unsigned long instance_id, const char *debug_log, 
 
 /***************************************************************************/
 
-int get_valid_url_index(unsigned long instance_id) {
-    int i, value = 0;
-    if (log_handle == NULL || log_handle->area == NULL) {
-        return value;
-    }
+uint64_t am_url_validator_now(void) {
+#ifdef _WIN32
+    if (am_log_is_iis_worker()) return GetTickCount64() / 1000;
+#endif
+    return time(NULL);
+}
 
-    log_mutex_lock(LOG_URL_MUTEX);
-    for (i = 0; i < AM_MAX_INSTANCES; i++) {
-        if (log_handle->area->valid[i].instance_id == instance_id) {
-            value = log_handle->area->valid[i].url_index;
-            break;
+static unsigned long registered_url_instance(struct valid_url *vf) {
+#ifdef _WIN32
+    if (am_log_is_iis_worker())
+        return (unsigned long) InterlockedCompareExchange((volatile LONG *) &vf->instance_id, 0, 0);
+#endif
+    return vf->instance_id;
+}
+
+static struct valid_url *find_valid_url(unsigned long instance_id) {
+    if (instance_id == 0) return NULL;
+    for (int i = 0; i < AM_MAX_INSTANCES; i++) {
+        struct valid_url *vf = &log_handle->area->valid[i];
+        if (registered_url_instance(vf) == instance_id) return vf;
+    }
+    return NULL;
+}
+
+#ifdef _WIN32
+/* IIS can suspend a worker while any of its threads is running. Keep the
+ * deadline and selected URL in one atomic word so takeover and publication
+ * need no lock owned by another process. The high bit marks a released lease. */
+#define IIS_URL_LEASE_SECONDS 30
+#define IIS_URL_LEASE_RELEASED UINT32_C(0x80000000)
+#define IIS_URL_LEASE_TIME_MASK (IIS_URL_LEASE_RELEASED - 1)
+
+static uint64_t read_url_state(volatile LONG64 *value) {
+    return (uint64_t) InterlockedCompareExchange64(value, 0, 0);
+}
+
+static am_bool_t change_url_state(volatile LONG64 *value, uint64_t old, uint64_t next) {
+    return TO_BOOL((uint64_t) InterlockedCompareExchange64(value, (LONG64) next, (LONG64) old) == old);
+}
+
+static am_bool_t change_iis_url(struct valid_url *vf, uint64_t old, uint32_t token, int index) {
+    return change_url_state(&vf->iis_state, old, ((uint64_t) token << 32) | (uint32_t) index);
+}
+
+static uint32_t iis_url_remaining(uint32_t token, uint64_t now) {
+    uint32_t remaining = (token - (uint32_t) now) & IIS_URL_LEASE_TIME_MASK;
+    return remaining < IIS_URL_LEASE_RELEASED / 2 ? remaining : 0;
+}
+
+static uint32_t iis_url_deadline(uint32_t previous, uint64_t now, am_bool_t takeover) {
+    /* Keep tokens distinct even when a lease is released and reclaimed in the same second. */
+    uint32_t remaining = previous == 0 ? 0 : iis_url_remaining(previous, now);
+    uint32_t seconds = remaining >= IIS_URL_LEASE_SECONDS ? remaining + takeover : IIS_URL_LEASE_SECONDS;
+    uint32_t deadline = (uint32_t) (now + seconds) & IIS_URL_LEASE_TIME_MASK;
+    return deadline != 0 ? deadline : 1;
+}
+
+static am_bool_t iis_url_active(uint32_t token, uint64_t now) {
+    return TO_BOOL(token != 0 && (token & IIS_URL_LEASE_RELEASED) == 0 && iis_url_remaining(token, now) != 0);
+}
+
+static struct iis_url_owner *iis_url_owner(struct valid_url *vf) {
+    return &log_handle->iis->owners[vf - log_handle->area->valid];
+}
+
+/* Serialise local tasks and their counters without holding a cross-process mutex. */
+static void lock_iis_urls(void) {
+    AM_MUTEX_LOCK(&log_handle->mutex[LOG_URL_MUTEX]->lock);
+}
+
+static void unlock_iis_urls(void) {
+    AM_MUTEX_UNLOCK(&log_handle->mutex[LOG_URL_MUTEX]->lock);
+}
+
+static int renew_iis_url(const struct url_validator_worker_data *worker, const int *index) {
+    int renewed = AM_FALSE;
+
+    lock_iis_urls();
+    struct valid_url *vf = find_valid_url(worker->instance_id);
+    if (vf != NULL) {
+        struct iis_url_owner *owner = iis_url_owner(vf);
+        uint64_t state = read_url_state(&vf->iis_state);
+        if (owner->running && owner->generation == worker->generation && owner->token == (uint32_t) (state >> 32)) {
+            uint64_t now = am_url_validator_now();
+            uint32_t token = iis_url_deadline(owner->token, now, AM_FALSE);
+            /* A slow probe can renew if the lease is still ours. A takeover changes the token. */
+            renewed = change_iis_url(vf, state, token, index != NULL ? *index : (int32_t) state);
+            if (renewed) {
+                owner->token = token;
+                if (index != NULL) {
+                    uint64_t last = read_url_state(&vf->last);
+                    while (now > last && !change_url_state(&vf->last, last, now))
+                        last = read_url_state(&vf->last);
+                }
+            }
         }
     }
+    unlock_iis_urls();
+    return renewed;
+}
+#endif
+
+int get_valid_url_index(unsigned long instance_id) {
+    int value = 0;
+    if (log_handle == NULL || log_handle->area == NULL) return value;
+#ifdef _WIN32
+    if (am_log_is_iis_worker()) {
+        struct valid_url *vf = find_valid_url(instance_id);
+        return vf != NULL ? (int32_t) read_url_state(&vf->iis_state) : 0;
+    }
+#endif
+    log_mutex_lock(LOG_URL_MUTEX);
+    struct valid_url *vf = find_valid_url(instance_id);
+    if (vf != NULL) value = vf->url_index;
     log_mutex_unlock(LOG_URL_MUTEX);
     return value;
 }
 
-int get_valid_url_all(struct url_validator_worker_data *list) {
-    int i, j = 0;
-    if (log_handle == NULL || log_handle->area == NULL || list == NULL) {
-        return AM_EINVAL;
-    }
+int am_url_validator_list(struct url_validator_worker_data *list) {
+    int j = 0;
+    if (log_handle == NULL || log_handle->area == NULL || list == NULL) return AM_EINVAL;
 
-    log_mutex_lock(LOG_URL_MUTEX);
-    for (i = 0; i < AM_MAX_INSTANCES; i++) {
-        struct valid_url *vf = &log_handle->area->valid[i];
 #ifdef _WIN32
-        if (log_handle->iis != NULL && vf->owner != 0 && vf->owner != (uint32_t) getpid()) {
-            if (is_process_running(vf->owner)) continue;
-            vf->owner = 0;
-            vf->running = AM_FALSE;
-        }
+    am_bool_t iis = TO_BOOL(am_log_is_iis_worker());
+    if (iis) lock_iis_urls();
+    else
 #endif
-        if (vf->instance_id > 0 && ISVALID(vf->config_path) && !vf->running) {
-            list[j].instance_id = vf->instance_id;
+        log_mutex_lock(LOG_URL_MUTEX);
+    for (int i = 0; i < AM_MAX_INSTANCES; i++) {
+        struct valid_url *vf = &log_handle->area->valid[i];
+        unsigned long instance_id = registered_url_instance(vf);
+        if (instance_id == 0 || ISINVALID(vf->config_path)) continue;
+#ifdef _WIN32
+        if (iis) {
+            uint64_t state = read_url_state(&vf->iis_state);
+            uint32_t token = (uint32_t) (state >> 32);
+            struct iis_url_owner *owner = iis_url_owner(vf);
+            if (owner->token != 0 && token == owner->token) {
+                if (owner->running) continue;
+            } else if (iis_url_active(token, am_url_validator_now())) {
+                continue;
+            }
+            list[j].lease_token = token;
+            list[j].url_index = (int32_t) state;
+            list[j].last = read_url_state(&vf->last);
+        } else
+#endif
+        {
+            if (vf->running) continue;
             list[j].url_index = vf->url_index;
             list[j].last = vf->last;
-            list[j].config_path = strdup(vf->config_path);
-            j++;
         }
+        list[j].instance_id = instance_id;
+        list[j].generation = 0;
+        list[j].config_path = strdup(vf->config_path);
+        j++;
     }
-    log_mutex_unlock(LOG_URL_MUTEX);
+#ifdef _WIN32
+    if (iis) unlock_iis_urls();
+    else
+#endif
+        log_mutex_unlock(LOG_URL_MUTEX);
     return j > 0 ? AM_SUCCESS : AM_NOT_FOUND;
 }
 
-/***************************************************************************/
-
-void set_valid_url_index(unsigned long instance_id, int value) {
-    int i;
-    if (log_handle == NULL || log_handle->area == NULL) {
+void am_url_validator_publish(const struct url_validator_worker_data *worker, int value) {
+    if (log_handle == NULL || log_handle->area == NULL) return;
+#ifdef _WIN32
+    if (am_log_is_iis_worker()) {
+        renew_iis_url(worker, &value);
         return;
     }
-
+#endif
     log_mutex_lock(LOG_URL_MUTEX);
-    for (i = 0; i < AM_MAX_INSTANCES; i++) {
-        struct valid_url *vf = &log_handle->area->valid[i];
-        if (vf->instance_id == instance_id) {
-            vf->url_index = value;
-            vf->last = time(NULL);
-            break;
-        }
+    struct valid_url *vf = find_valid_url(worker->instance_id);
+    if (vf != NULL && vf->running) {
+        vf->url_index = value;
+        vf->last = am_url_validator_now();
     }
     log_mutex_unlock(LOG_URL_MUTEX);
 }
 
-int am_url_validator_claim(unsigned long instance_id, uint64_t last) {
+int am_url_validator_claim(struct url_validator_worker_data *worker) {
     int claimed = AM_FALSE;
     if (log_handle == NULL || log_handle->area == NULL) return AM_FALSE;
 
-    log_mutex_lock(LOG_URL_MUTEX);
-    for (int i = 0; i < AM_MAX_INSTANCES; i++) {
-        struct valid_url *vf = &log_handle->area->valid[i];
-        if (vf->instance_id != instance_id) continue;
 #ifdef _WIN32
-        if (log_handle->iis != NULL) {
-            uint32_t pid = getpid();
-            if (vf->owner != 0 && vf->owner != pid) {
-                if (is_process_running(vf->owner)) break;
-                vf->running = AM_FALSE;
+    if (am_log_is_iis_worker()) {
+        lock_iis_urls();
+        struct valid_url *vf = find_valid_url(worker->instance_id);
+        if (vf != NULL && read_url_state(&vf->last) == worker->last) {
+            uint64_t state = read_url_state(&vf->iis_state);
+            uint32_t token = (uint32_t) (state >> 32);
+            uint64_t now = am_url_validator_now();
+            struct iis_url_owner *owner = iis_url_owner(vf);
+            am_bool_t owned = TO_BOOL(owner->token != 0 && token == owner->token);
+            if (token == worker->lease_token && (owned ? !owner->running : !iis_url_active(token, now))) {
+                uint32_t next = iis_url_deadline(token, now, TO_BOOL(!owned));
+                if (change_iis_url(vf, state, next, (int32_t) state)) {
+                    if (!owned) owner->generation++;
+                    owner->token = next;
+                    worker->generation = owner->generation;
+                    owner->running = AM_TRUE;
+                    claimed = AM_TRUE;
+                }
             }
-            vf->owner = pid;
         }
+        unlock_iis_urls();
+        return claimed;
+    }
 #endif
-        if (!vf->running && vf->last == last) {
-            vf->running = AM_TRUE;
-            claimed = AM_TRUE;
-        }
-        break;
+    log_mutex_lock(LOG_URL_MUTEX);
+    struct valid_url *vf = find_valid_url(worker->instance_id);
+    if (vf != NULL && !vf->running && (uint64_t) vf->last == worker->last) {
+        vf->running = AM_TRUE;
+        claimed = AM_TRUE;
     }
     log_mutex_unlock(LOG_URL_MUTEX);
     return claimed;
 }
 
 #ifdef _WIN32
+int am_url_validator_refresh(const struct url_validator_worker_data *worker) {
+    return !am_log_is_iis_worker() || renew_iis_url(worker, NULL);
+}
+
 void am_url_validator_release_instances(void) {
-    uint32_t pid = getpid();
     if (!am_log_is_iis_worker()) return;
 
-    log_mutex_lock(LOG_URL_MUTEX);
+    lock_iis_urls();
     for (int i = 0; i < AM_MAX_INSTANCES; i++) {
         struct valid_url *vf = &log_handle->area->valid[i];
-        if (vf->owner == pid) {
-            vf->owner = 0;
-            vf->running = AM_FALSE;
+        struct iis_url_owner *owner = &log_handle->iis->owners[i];
+        if (owner->token != 0) {
+            uint64_t state = read_url_state(&vf->iis_state);
+            if ((uint32_t) (state >> 32) == owner->token)
+                change_iis_url(vf, state, owner->token | IIS_URL_LEASE_RELEASED, (int32_t) state);
+            owner->token = 0;
+            owner->running = AM_FALSE;
         }
     }
-    log_mutex_unlock(LOG_URL_MUTEX);
+    unlock_iis_urls();
 }
 #endif
 
-void am_url_validator_release(unsigned long instance_id) {
-    int i;
-    if (log_handle == NULL || log_handle->area == NULL) {
+void am_url_validator_release(const struct url_validator_worker_data *worker) {
+    if (log_handle == NULL || log_handle->area == NULL) return;
+
+#ifdef _WIN32
+    if (am_log_is_iis_worker()) {
+        lock_iis_urls();
+        struct valid_url *vf = find_valid_url(worker->instance_id);
+        if (vf != NULL) {
+            struct iis_url_owner *owner = iis_url_owner(vf);
+            if (owner->generation == worker->generation) owner->running = AM_FALSE;
+        }
+        unlock_iis_urls();
         return;
     }
-
+#endif
     log_mutex_lock(LOG_URL_MUTEX);
-    for (i = 0; i < AM_MAX_INSTANCES; i++) {
-        struct valid_url *vf = &log_handle->area->valid[i];
-        if (vf->instance_id == instance_id) {
-            vf->running = AM_FALSE;
-            break;
-        }
-    }
+    struct valid_url *vf = find_valid_url(worker->instance_id);
+    if (vf != NULL) vf->running = AM_FALSE;
     log_mutex_unlock(LOG_URL_MUTEX);
 }
 
