@@ -65,7 +65,7 @@ static int init_worker(int id, am_bool_t iis) {
 #ifdef _WIN32
         am_net_init();
         am_worker_pool_init();
-        rv = iis ? am_log_init_iis(id) : am_log_init(id);
+        rv = am_log_init_worker(id, iis);
         if (rv != 0)
             break;
         rv = am_configuration_init(id);

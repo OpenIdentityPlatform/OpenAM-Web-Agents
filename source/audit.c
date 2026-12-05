@@ -67,7 +67,7 @@ struct am_audit {
         int interval;
         uint32_t last;
         struct offset_list_hdr list_hdr;
-        char config_file[AM_PATH_SIZE];
+        char config_file[AM_BOOTSTRAP_PATH_SIZE];
         char openam[AM_URI_SIZE];
     } config[AM_MAX_INSTANCES];
 };
@@ -412,7 +412,7 @@ static void am_audit_tick(void *arg) {
     static const char *thisfunc = "am_audit_tick():";
     struct {
         unsigned long instance_id;
-        char config_file[AM_PATH_SIZE];
+        char config_file[AM_BOOTSTRAP_PATH_SIZE];
     } due[AM_MAX_INSTANCES];
     struct am_audit *audit_data;
     int i, count = 0;
@@ -488,6 +488,10 @@ int am_audit_register_instance(am_config_t *conf) {
     int lock_status;
     am_request_t req;
     const char *openam;
+
+#ifdef _WIN32
+    if (ISVALID(conf->config) && strlen(conf->config) >= AM_BOOTSTRAP_PATH_SIZE) return AM_EINVAL;
+#endif
 
     lock_status = am_shm_lock(audit_shm);
     if (lock_status != AM_SUCCESS) {
