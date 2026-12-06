@@ -158,10 +158,12 @@ static void verify_log_rotation_failure(int marker_instance, const char *seed, s
 }
 enum log_rotation_state { LOG_RESERVED, LOG_PENDING, LOG_PUBLISHED };
 
-static void verify_log_rotation_recovery(int instance, enum log_rotation_state state) {
+static void verify_log_rotation_recovery(int instance, enum log_rotation_state state, am_bool_t search_only) {
     const char previous[] = "previous archive";
     const char pending[] = "records from an interrupted rotation";
-    char root[64], stage[192], active[96], archive[96], staged[224], probe[224], reservation[224];
+    char root[64], stage[192], active[96], staged[224], probe[224], reservation[224], candidate[224];
+    char archive[sizeof (active) + 2];
+    struct stat status;
     char *data;
 
     uuid(root, sizeof (root));
@@ -169,6 +171,7 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
     snprintf(staged, sizeof (staged), "%s/pending", stage);
     snprintf(probe, sizeof (probe), "%s/probe", stage);
     snprintf(reservation, sizeof (reservation), "%s/reservation", stage);
+    snprintf(candidate, sizeof (candidate), "%s/archive", stage);
     snprintf(active, sizeof (active), "%s/debug", root);
     snprintf(archive, sizeof (archive), "%s.1", active);
     assert_int_equal(am_make_path(stage, NULL), 0);
@@ -185,10 +188,14 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
     } else {
         assert_int_equal(write_file(staged, pending, sizeof (pending) - 1), sizeof (pending) - 1);
         if (state == LOG_PUBLISHED) {
-            char published_archive[96];
+            char published_archive[sizeof (archive)];
             /* An earlier archive may have been removed after the process stopped. */
             snprintf(published_archive, sizeof (published_archive), "%s.2", active);
             assert_int_equal(link(staged, published_archive), 0);
+            if (search_only) {
+                assert_int_equal(symlink("debug.2", candidate), 0);
+                assert_int_equal(chmod(root, 0300), 0);
+            }
         } else {
             assert_int_equal(write_file(archive, previous, sizeof (previous) - 1), sizeof (previous) - 1);
             assert_int_equal(link(staged, probe), 0);
@@ -198,6 +205,7 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
     am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, 0,
             "temp-audit.log", 0, 0, "temp-agent.conf");
     data = wait_for_log_marker(instance, active, "AFTER RESTART");
+    if (search_only) assert_int_equal(chmod(root, 0700), 0);
     if (state == LOG_RESERVED) assert_non_null(strstr(data, pending));
     free(data);
     if (state == LOG_PENDING) {
@@ -220,8 +228,43 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
     assert_false(file_exists(staged));
     assert_false(file_exists(probe));
     assert_false(file_exists(reservation));
+    assert_int_equal(lstat(candidate, &status), -1);
+    assert_int_equal(errno, ENOENT);
     snprintf(archive, sizeof (archive), "%s.3", active);
     assert_false(file_exists(archive));
+    assert_int_equal(am_delete_directory(root), 0);
+}
+
+static void verify_log_copy_recovery(int instance) {
+    const char archived[] = "records from a completed copy";
+    char root[64], stage[192], active[96], copy[224];
+    char archive[sizeof (active) + 2];
+    char *data;
+    struct stat status;
+
+    uuid(root, sizeof (root));
+    snprintf(stage, sizeof (stage), "%s/.openam-rotation-%lu/debug", root, (unsigned long) geteuid());
+    snprintf(copy, sizeof (copy), "%s/copy", stage);
+    snprintf(active, sizeof (active), "%s/debug", root);
+    snprintf(archive, sizeof (archive), "%s.1", active);
+    assert_int_equal(am_make_path(stage, NULL), 0);
+    assert_int_equal(chmod(stage, 0700), 0);
+    *strrchr(stage, '/') = '\0';
+    assert_int_equal(chmod(stage, 0700), 0);
+    assert_int_equal(write_file(archive, archived, sizeof (archived) - 1), sizeof (archived) - 1);
+    assert_int_equal(link(archive, copy), 0);
+
+    am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, 0,
+            "temp-audit.log", 0, 0, "temp-agent.conf");
+    data = wait_for_log_marker(instance, active, "AFTER COPY RESTART");
+    free(data);
+    assert_false(file_exists(copy));
+    assert_int_equal(stat(archive, &status), 0);
+    assert_int_equal(status.st_nlink, 1);
+    data = load_file(archive, NULL);
+    assert_non_null(data);
+    assert_string_equal(data, archived);
+    free(data);
     assert_int_equal(am_delete_directory(root), 0);
 }
 #endif
@@ -322,9 +365,13 @@ void test_logging(void **state) {
 
     verify_log_rotation(instance, rotated_log);
 #ifndef _WIN32
-    verify_log_rotation_recovery(instance + 3, LOG_RESERVED);
-    verify_log_rotation_recovery(instance + 4, LOG_PENDING);
-    verify_log_rotation_recovery(instance + 5, LOG_PUBLISHED);
+    verify_log_rotation_recovery(instance + 3, LOG_RESERVED, AM_FALSE);
+    verify_log_rotation_recovery(instance + 4, LOG_PENDING, AM_FALSE);
+    verify_log_rotation_recovery(instance + 5, LOG_PUBLISHED, AM_FALSE);
+#if defined(O_SEARCH) || defined(O_PATH)
+    verify_log_rotation_recovery(instance + 6, LOG_PUBLISHED, AM_TRUE);
+#endif
+    verify_log_copy_recovery(instance + 7);
 #endif
 
 #ifdef _WIN32
