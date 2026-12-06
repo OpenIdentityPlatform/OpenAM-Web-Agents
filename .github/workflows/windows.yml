@@ -96,6 +96,21 @@ jobs:
           Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'; Id=1000} -ErrorAction SilentlyContinue |
             Where-Object { $_.Properties[0].Value -eq 'agent_tests.exe' } |
             Select-Object -ExpandProperty Message
+      - name: Verify lease takeover between IIS worker processes
+        if: inputs.target == 'iis' && github.event_name == 'pull_request'
+        timeout-minutes: 8
+        shell: pwsh
+        env:
+          IIS_PACKAGE: ${{ steps.package.outputs.zip }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $iis = Install-WindowsFeature -Name Web-Server, Web-Static-Content
+          if (!$iis.Success -or $iis.RestartNeeded -eq 'Yes') {
+            throw 'The IIS role must be available without restarting the runner.'
+          }
+          Start-Service W3SVC
+          python ci/windows/test_iis_failover.py "$env:IIS_PACKAGE"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.package.outputs.zip }}
