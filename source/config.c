@@ -1810,6 +1810,7 @@ int am_get_agent_config_cache_or_local(unsigned long instance_id, const char *co
         /* An IIS worker suspended during a cache lookup can still hold this mutex. */
         if (iis) {
             int lock_status = am_shm_lock_timeout(conf, 0);
+            if (lock_status == AM_ETIMEDOUT) break;
             if (lock_status != AM_SUCCESS) return lock_status;
         } else
 #endif
@@ -1874,7 +1875,7 @@ int am_get_agent_config_cache_or_local(unsigned long instance_id, const char *co
         return AM_SUCCESS;
     } while (0);
 
-    /* there is no cache entry for this instance or cache is not (yet) available - read it from a config_file */
+    /* A busy or unavailable cache can be bypassed using the instance's bootstrap file. */
 
     *cnf = am_get_config_file(instance_id, config_file);
     if (*cnf != NULL) {

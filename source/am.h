@@ -87,6 +87,10 @@ typedef enum {
 #define AM_NET_POOL_TIMEOUT         4 /* seconds */
 #endif
 
+#ifdef _WIN32
+#define AM_IIS_URL_PROBE_TIMEOUT_MS 90000
+#endif
+
 #ifndef AM_NET_CONNECT_TIMEOUT
 #define AM_NET_CONNECT_TIMEOUT      4 /* seconds */
 #endif

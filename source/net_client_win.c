@@ -114,13 +114,15 @@ static int net_write(am_net_t *net, const char *buf, int len) {
             net->options->net_timeout : AM_NET_POOL_TIMEOUT;
 
     while (sent < len) {
+        if (am_net_wait_ms(net, -1) == 0) return AM_ETIMEDOUT;
         rv = send(net->sock, buf + sent, len - sent, 0);
         error = WSAGetLastError();
         if (rv < 0) {
             if (error == WSAEWOULDBLOCK) {
                 WSANETWORKEVENTS events;
 
-                rv = WSAWaitForMultipleEvents(1, &n->ev_net, FALSE, timeout * 1000, FALSE);
+                rv = WSAWaitForMultipleEvents(1, &n->ev_net, FALSE,
+                        am_net_wait_ms(net, timeout * 1000), FALSE);
                 if (rv == WSA_WAIT_EVENT_0 + 1) {
                     AM_LOG_DEBUG(net->instance_id, "%s socket aborted", thisfunc);
                     return -1;
@@ -166,7 +168,7 @@ void wnet_close_ssl(am_net_t *net) {
     if (net == NULL || net->ssl.ssl_handle == NULL)
         return;
     n = (struct win_net *) net->ssl.ssl_handle;
-    if (n->connected) {
+    if (n->connected && am_net_wait_ms(net, -1) != 0) {
         SecBufferDesc buff_desc;
         SecBuffer buffer;
         SECURITY_STATUS sspi_ret;
@@ -197,8 +199,8 @@ void wnet_close_ssl(am_net_t *net) {
                 AM_LOG_ERROR(net->instance_id, "%s failed to send close message", thisfunc);
             }
         }
-        n->connected = 0;
     }
+    n->connected = 0;
 
     WSACloseEvent(n->ev_net);
 
@@ -231,6 +233,7 @@ static int net_read(am_net_t *net, char *buf, int len) {
     int timeout = net->options && net->options->net_timeout > AM_NET_POOL_TIMEOUT ?
             net->options->net_timeout : AM_NET_POOL_TIMEOUT;
 
+    if (am_net_wait_ms(net, -1) == 0) return AM_ETIMEDOUT;
     rv = recv(net->sock, buf, len, 0);
     error = WSAGetLastError();
     if (rv >= 0) return rv;
@@ -241,7 +244,9 @@ static int net_read(am_net_t *net, char *buf, int len) {
     }
 
     while (1) {
-        rv = WSAWaitForMultipleEvents(1, &n->ev_net, TRUE, timeout * 1000, FALSE);
+        int wait_ms = am_net_wait_ms(net, timeout * 1000);
+        if (wait_ms == 0) return AM_ETIMEDOUT;
+        rv = WSAWaitForMultipleEvents(1, &n->ev_net, TRUE, wait_ms, FALSE);
         if (rv == WSA_WAIT_TIMEOUT) {
             AM_LOG_DEBUG(net->instance_id, "%s socket timed out", thisfunc);
             return AM_ETIMEDOUT;
@@ -397,6 +402,7 @@ static int net_client_handshake_loop(am_net_t *net, int initial) {
     }
 
     while (1) {
+        if (am_net_wait_ms(net, -1) == 0) HANDSHAKE_CLEANUP_RETURN(AM_ETIMEDOUT);
         if (n->enc_buf_size - n->enc_buf_offset < FREE_BUFFER_SIZE) {
             n->enc_buf_size = n->enc_buf_offset + FREE_BUFFER_SIZE;
             tmp = realloc(n->enc_buf, n->enc_buf_size);
@@ -683,6 +689,10 @@ int wnet_read(am_net_t *net) {
     }
 
     for (;;) {
+        if (am_net_wait_ms(net, -1) == 0) {
+            status = AM_ETIMEDOUT;
+            break;
+        }
         int rv = net_read_ssl(net, buf, read_buf_sz);
         if (rv == AM_EAGAIN) continue;
         if (rv < 0) {

@@ -926,6 +926,11 @@ static int do_net_connect(am_net_t *conn, struct request_data *req_data,
 
     am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
 
+#ifdef _WIN32
+    if (am_net_wait_ms(conn, -1) == 0) {
+        status = AM_ETIMEDOUT;
+    } else
+#endif
     if (conn->http_status == 200 && conn->proxy == AM_PROXY_CONNECTED) {
 
         /* reset url to the original request url */

@@ -110,7 +110,7 @@ void url_validator_worker(void *arg) {
     static const char *thisfunc = "url_validator_worker():";
     struct url_validator_worker_data *w = (struct url_validator_worker_data *) arg;
     am_net_options_t *net_options;
-    int i, validate_status, config_status;
+    int i, validate_status;
     am_config_t *conf = NULL;
     uint64_t current_ts;
     struct url_valid_table *e, *t;
@@ -124,12 +124,9 @@ void url_validator_worker(void *arg) {
         return;
     }
 
-    config_status = am_get_agent_config_cache_or_local(w->instance_id, w->config_path, &conf);
-    if (config_status != AM_SUCCESS) {
-        if (config_status != AM_ETIMEDOUT) {
-            AM_LOG_WARNING(w->instance_id, "%s failed to get agent configuration (%s)",
-                    thisfunc, LOGEMPTY(w->config_path));
-        }
+    if (am_get_agent_config_cache_or_local(w->instance_id, w->config_path, &conf) != AM_SUCCESS) {
+        AM_LOG_WARNING(w->instance_id, "%s failed to get agent configuration (%s)",
+                thisfunc, LOGEMPTY(w->config_path));
         am_url_validator_release(w);
         AM_FREE(w->config_path, w);
         return;
@@ -221,6 +218,9 @@ void url_validator_worker(void *arg) {
         int ok = 0, fail = 0, httpcode = 0;
 
 #ifdef _WIN32
+        if (am_log_is_iis_worker()) {
+            net_options->deadline_ms = GetTickCount64() + AM_IIS_URL_PROBE_TIMEOUT_MS;
+        }
         if (!am_url_validator_begin_probe(w)) goto done;
 #endif
         get_validation_table_entry(w, i, &ok, &fail, NULL);

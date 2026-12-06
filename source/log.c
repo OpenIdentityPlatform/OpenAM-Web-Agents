@@ -2303,7 +2303,8 @@ static struct valid_url *find_valid_url(unsigned long instance_id) {
 /* The high word identifies the lease and its deadline. The low word selects
  * a committed URL buffer and identifies the publication stored in it. */
 #define IIS_URL_LEASE_SECONDS 30
-#define IIS_URL_PROBE_HEARTBEAT_SECONDS 120
+/* Keep renewing for one additional lease interval beyond the network deadline. */
+#define IIS_URL_PROBE_HEARTBEAT_SECONDS (AM_IIS_URL_PROBE_TIMEOUT_MS / 1000 + IIS_URL_LEASE_SECONDS)
 #define IIS_URL_SLOT_BIT UINT32_C(0x80000000)
 #define IIS_URL_LEASE_RELEASED UINT32_C(0x80000000)
 #define IIS_URL_LEASE_TIME_MASK (IIS_URL_LEASE_RELEASED - 1)

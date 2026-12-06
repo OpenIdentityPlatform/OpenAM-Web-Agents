@@ -27,6 +27,9 @@ typedef struct {
     int local;
     int lb_enable;
     int net_timeout;
+#ifdef _WIN32
+    uint64_t deadline_ms; /* Absolute GetTickCount64 deadline, or zero. */
+#endif
     int keepalive;
     int cert_trust;
     int hostmap_sz;
@@ -111,6 +114,10 @@ int am_net_sync_connect(am_net_t *n);
 int am_net_write(am_net_t *n, const char *data, size_t data_sz);
 int am_net_sync_recv(am_net_t *n, int timeout_secs);
 int am_net_close(am_net_t *n);
+
+#ifdef _WIN32
+int am_net_wait_ms(const am_net_t *n, int timeout_ms);
+#endif
 
 void am_net_options_create(am_config_t *ac, am_net_options_t *options, void (*log)(const char *, ...));
 void am_net_options_delete(am_net_options_t *options);
