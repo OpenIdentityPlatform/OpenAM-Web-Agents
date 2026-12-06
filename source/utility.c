@@ -1538,6 +1538,7 @@ int char_count(const char *string, int c, int *last) {
 /**
  * Concatenate two strings into dynamic memory, setting "str" to point to the newly
  * allocated storage and "str_sz" to the allocated storage length (if not NULL).
+ * If allocation fails, the original storage is released and the outputs are cleared.
  *
  * @param str Pointer to dynamically allocated storage containing the first string
  * @param str_sz Pointer to number of characters in "*str" to copy or NULL to copy
@@ -1560,6 +1561,10 @@ am_status_t concat(char **str, size_t *str_sz, const char *s2, size_t s2sz) {
     str_tmp = realloc(*str, len + 1);
     if (str_tmp == NULL) {
         am_free(*str);
+        *str = NULL;
+        if (str_sz != NULL) {
+            *str_sz = 0;
+        }
         return AM_ENOMEM;
     } else {
         *str = str_tmp;
