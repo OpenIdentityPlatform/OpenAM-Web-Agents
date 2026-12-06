@@ -1809,7 +1809,8 @@ int am_get_agent_config_cache_or_local(unsigned long instance_id, const char *co
 #ifdef _WIN32
         /* An IIS worker suspended during a cache lookup can still hold this mutex. */
         if (iis) {
-            if (am_shm_lock_timeout(conf, 0) != AM_SUCCESS) break;
+            int lock_status = am_shm_lock_timeout(conf, 0);
+            if (lock_status != AM_SUCCESS) return lock_status;
         } else
 #endif
             if (am_shm_lock(conf) != AM_SUCCESS) break;

@@ -56,6 +56,9 @@ typedef enum {
 #define AM_PROTO_SIZE               6
 #endif
 
+/* Maximum input accepted by parse_url, including scheme, host, port and path. */
+#define AM_URL_MAX_LENGTH (AM_PROTO_SIZE + AM_HOST_SIZE + 6 + AM_URI_SIZE)
+
 #ifndef AM_HASH_TABLE_KEY_SIZE
 #define AM_HASH_TABLE_KEY_SIZE      128
 #endif

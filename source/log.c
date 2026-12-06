@@ -129,6 +129,12 @@ struct log_queue {
     volatile uint32_t stop; /* log_reader stop flag */
 };
 
+#ifdef _WIN32
+/* Each word carries the publication token so a replaced validator cannot mix
+ * its staged URL with another validator's result. */
+#define IIS_URL_WORDS ((AM_URL_MAX_LENGTH + sizeof(uint32_t)) / sizeof(uint32_t))
+#endif
+
 struct log_buffer {
 #ifndef _WIN32
     struct log_block blocks[AM_LOG_QUEUE_SIZE];
@@ -164,6 +170,7 @@ struct log_buffer {
 #ifdef _WIN32
         DECLSPEC_ALIGN(8) volatile LONG64 last;
         DECLSPEC_ALIGN(8) volatile LONG64 iis_state;
+        DECLSPEC_ALIGN(8) volatile LONG64 iis_urls[2][1 + IIS_URL_WORDS];
 #else
         uint64_t last;
 #endif
@@ -192,6 +199,7 @@ struct iis_log_queue {
     uint64_t lock_drain_deadline; /* maintained by this queue's writer */
     struct iis_url_owner {
         uint64_t generation;
+        uint64_t probe_until;
         uint32_t token;
         am_bool_t running;
     } owners[AM_MAX_INSTANCES];
@@ -2292,10 +2300,11 @@ static struct valid_url *find_valid_url(unsigned long instance_id) {
 }
 
 #ifdef _WIN32
-/* IIS can suspend a worker while any of its threads is running. Keep the
- * deadline and selected URL in one atomic word so takeover and publication
- * need no lock owned by another process. The high bit marks a released lease. */
+/* The high word identifies the lease and its deadline. The low word selects
+ * a committed URL buffer and identifies the publication stored in it. */
 #define IIS_URL_LEASE_SECONDS 30
+#define IIS_URL_PROBE_HEARTBEAT_SECONDS 120
+#define IIS_URL_SLOT_BIT UINT32_C(0x80000000)
 #define IIS_URL_LEASE_RELEASED UINT32_C(0x80000000)
 #define IIS_URL_LEASE_TIME_MASK (IIS_URL_LEASE_RELEASED - 1)
 
@@ -2307,8 +2316,8 @@ static am_bool_t change_url_state(volatile LONG64 *value, uint64_t old, uint64_t
     return TO_BOOL((uint64_t) InterlockedCompareExchange64(value, (LONG64) next, (LONG64) old) == old);
 }
 
-static am_bool_t change_iis_url(struct valid_url *vf, uint64_t old, uint32_t token, int index) {
-    return change_url_state(&vf->iis_state, old, ((uint64_t) token << 32) | (uint32_t) index);
+static am_bool_t change_iis_url(struct valid_url *vf, uint64_t old, uint32_t token, uint32_t selection) {
+    return change_url_state(&vf->iis_state, old, ((uint64_t) token << 32) | selection);
 }
 
 static uint32_t iis_url_remaining(uint32_t token, uint64_t now) {
@@ -2341,9 +2350,74 @@ static void unlock_iis_urls(void) {
     AM_MUTEX_UNLOCK(&log_handle->mutex[LOG_URL_MUTEX]->lock);
 }
 
-static int renew_iis_url(const struct url_validator_worker_data *worker, const int *index) {
-    int renewed = AM_FALSE;
+static am_bool_t extend_iis_url(struct valid_url *vf, struct iis_url_owner *owner,
+        uint64_t state, uint64_t now) {
+    uint32_t token = iis_url_deadline(owner->token, now, AM_FALSE);
+    if (!change_iis_url(vf, state, token, (uint32_t) state)) return AM_FALSE;
+    owner->token = token;
+    return AM_TRUE;
+}
 
+static am_bool_t stage_iis_url_word(struct valid_url *vf, uint64_t state,
+        volatile LONG64 *word, uint32_t selection, uint32_t part) {
+    uint64_t old;
+    /* Observe the word before checking ownership so a takeover between that
+     * check and the write cannot overwrite a newer word. */
+    do {
+        old = read_url_state(word);
+        if (read_url_state(&vf->iis_state) != state) return AM_FALSE;
+    } while (!change_url_state(word, old, ((uint64_t) selection << 32) | part));
+    return AM_TRUE;
+}
+
+static am_bool_t stage_iis_url(struct valid_url *vf, uint64_t state, uint32_t selection,
+        const char *url, int index) {
+    size_t size = strlen(url) + 1;
+    if (size > AM_URL_MAX_LENGTH + 1) return AM_FALSE;
+
+    /* Fill the inactive buffer and keep the original index for duplicate URLs. */
+    volatile LONG64 *words = vf->iis_urls[(selection & IIS_URL_SLOT_BIT) != 0];
+    if (!stage_iis_url_word(vf, state, words++, selection, (uint32_t) index)) return AM_FALSE;
+    for (size_t offset = 0; offset < size; offset += sizeof(uint32_t)) {
+        uint32_t part = 0;
+        memcpy(&part, url + offset, MIN(sizeof(part), size - offset));
+        if (!stage_iis_url_word(vf, state, words++, selection, part)) return AM_FALSE;
+    }
+    return AM_TRUE;
+}
+
+static int get_iis_url_index(struct valid_url *vf, const am_config_t *config) {
+    if (vf == NULL || config == NULL || config->naming_url_sz <= 0) return 0;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint32_t selection = (uint32_t) read_url_state(&vf->iis_state);
+        if (selection == 0) return 0;
+
+        volatile LONG64 *words = vf->iis_urls[(selection & IIS_URL_SLOT_BIT) != 0];
+        uint64_t index_word = read_url_state(words++);
+        if ((uint32_t) (index_word >> 32) != selection) continue;
+        uint32_t original_index = (uint32_t) index_word;
+        char url[IIS_URL_WORDS * sizeof(uint32_t)];
+        for (size_t i = 0; i < IIS_URL_WORDS; i++) {
+            uint64_t word = read_url_state(&words[i]);
+            uint32_t part = (uint32_t) word;
+            if ((uint32_t) (word >> 32) != selection) break;
+            memcpy(url + i * sizeof(part), &part, sizeof(part));
+            if (memchr(&part, '\0', sizeof(part)) != NULL) {
+                if (original_index < (uint32_t) config->naming_url_sz && config->naming_url[original_index] != NULL &&
+                        strcmp(url, config->naming_url[original_index]) == 0) return (int) original_index;
+                for (int index = 0; index < config->naming_url_sz; index++) {
+                    if (config->naming_url[index] != NULL && strcmp(url, config->naming_url[index]) == 0) return index;
+                }
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+static int renew_iis_url(const struct url_validator_worker_data *worker, const char *url, int index) {
+    am_bool_t renewed = AM_FALSE;
     lock_iis_urls();
     struct valid_url *vf = find_valid_url(worker->instance_id);
     if (vf != NULL) {
@@ -2351,12 +2425,16 @@ static int renew_iis_url(const struct url_validator_worker_data *worker, const i
         uint64_t state = read_url_state(&vf->iis_state);
         if (owner->running && owner->generation == worker->generation && owner->token == (uint32_t) (state >> 32)) {
             uint64_t now = am_url_validator_now();
-            uint32_t token = iis_url_deadline(owner->token, now, AM_FALSE);
-            /* A slow probe can renew if the lease is still ours. A takeover changes the token. */
-            renewed = change_iis_url(vf, state, token, index != NULL ? *index : (int32_t) state);
-            if (renewed) {
-                owner->token = token;
-                if (index != NULL) {
+            if (url == NULL) {
+                renewed = extend_iis_url(vf, owner, state, now);
+                if (renewed) owner->probe_until = now + IIS_URL_PROBE_HEARTBEAT_SECONDS;
+            } else {
+                uint32_t token = iis_url_deadline(owner->token, now, AM_TRUE);
+                uint32_t selection = token | (~(uint32_t) state & IIS_URL_SLOT_BIT);
+                renewed = stage_iis_url(vf, state, selection, url, index) &&
+                        change_iis_url(vf, state, token, selection);
+                if (renewed) {
+                    owner->token = token;
                     uint64_t last = read_url_state(&vf->last);
                     while (now > last && !change_url_state(&vf->last, last, now))
                         last = read_url_state(&vf->last);
@@ -2369,14 +2447,13 @@ static int renew_iis_url(const struct url_validator_worker_data *worker, const i
 }
 #endif
 
-int get_valid_url_index(unsigned long instance_id) {
+int get_valid_url_index(unsigned long instance_id, const am_config_t *config) {
     int value = 0;
     if (log_handle == NULL || log_handle->area == NULL) return value;
 #ifdef _WIN32
-    if (am_log_is_iis_worker()) {
-        struct valid_url *vf = find_valid_url(instance_id);
-        return vf != NULL ? (int32_t) read_url_state(&vf->iis_state) : 0;
-    }
+    if (am_log_is_iis_worker()) return get_iis_url_index(find_valid_url(instance_id), config);
+#else
+    (void) config;
 #endif
     log_mutex_lock(LOG_URL_MUTEX);
     struct valid_url *vf = find_valid_url(instance_id);
@@ -2404,13 +2481,17 @@ int am_url_validator_list(struct url_validator_worker_data *list) {
             uint64_t state = read_url_state(&vf->iis_state);
             uint32_t token = (uint32_t) (state >> 32);
             struct iis_url_owner *owner = iis_url_owner(vf);
+            uint64_t now = am_url_validator_now();
             if (owner->token != 0 && token == owner->token) {
-                if (owner->running) continue;
-            } else if (iis_url_active(token, am_url_validator_now())) {
+                if (owner->running) {
+                    /* This timer runs separately from the worker doing network I/O. */
+                    if (now < owner->probe_until) extend_iis_url(vf, owner, state, now);
+                    continue;
+                }
+            } else if (iis_url_active(token, now)) {
                 continue;
             }
             list[j].lease_token = token;
-            list[j].url_index = (int32_t) state;
             list[j].last = read_url_state(&vf->last);
         } else
 #endif
@@ -2432,18 +2513,23 @@ int am_url_validator_list(struct url_validator_worker_data *list) {
     return j > 0 ? AM_SUCCESS : AM_NOT_FOUND;
 }
 
-void am_url_validator_publish(const struct url_validator_worker_data *worker, int value) {
+void am_url_validator_publish(const struct url_validator_worker_data *worker,
+        const am_config_t *config, int index) {
     if (log_handle == NULL || log_handle->area == NULL) return;
 #ifdef _WIN32
     if (am_log_is_iis_worker()) {
-        renew_iis_url(worker, &value);
+        if (index >= 0 && index < config->naming_url_sz && ISVALID(config->naming_url[index])) {
+            renew_iis_url(worker, config->naming_url[index], index);
+        }
         return;
     }
+#else
+    (void) config;
 #endif
     log_mutex_lock(LOG_URL_MUTEX);
     struct valid_url *vf = find_valid_url(worker->instance_id);
     if (vf != NULL && vf->running) {
-        vf->url_index = value;
+        vf->url_index = index;
         vf->last = am_url_validator_now();
     }
     log_mutex_unlock(LOG_URL_MUTEX);
@@ -2465,9 +2551,10 @@ int am_url_validator_claim(struct url_validator_worker_data *worker) {
             am_bool_t owned = TO_BOOL(owner->token != 0 && token == owner->token);
             if (token == worker->lease_token && (owned ? !owner->running : !iis_url_active(token, now))) {
                 uint32_t next = iis_url_deadline(token, now, TO_BOOL(!owned));
-                if (change_iis_url(vf, state, next, (int32_t) state)) {
+                if (change_iis_url(vf, state, next, (uint32_t) state)) {
                     if (!owned) owner->generation++;
                     owner->token = next;
+                    owner->probe_until = 0;
                     worker->generation = owner->generation;
                     owner->running = AM_TRUE;
                     claimed = AM_TRUE;
@@ -2489,8 +2576,8 @@ int am_url_validator_claim(struct url_validator_worker_data *worker) {
 }
 
 #ifdef _WIN32
-int am_url_validator_refresh(const struct url_validator_worker_data *worker) {
-    return !am_log_is_iis_worker() || renew_iis_url(worker, NULL);
+int am_url_validator_begin_probe(const struct url_validator_worker_data *worker) {
+    return !am_log_is_iis_worker() || renew_iis_url(worker, NULL, 0);
 }
 
 void am_url_validator_release_instances(void) {
@@ -2503,7 +2590,7 @@ void am_url_validator_release_instances(void) {
         if (owner->token != 0) {
             uint64_t state = read_url_state(&vf->iis_state);
             if ((uint32_t) (state >> 32) == owner->token)
-                change_iis_url(vf, state, owner->token | IIS_URL_LEASE_RELEASED, (int32_t) state);
+                change_iis_url(vf, state, owner->token | IIS_URL_LEASE_RELEASED, (uint32_t) state);
             owner->token = 0;
             owner->running = AM_FALSE;
         }

@@ -452,7 +452,7 @@ int parse_url(const char *u, struct url *url) {
         url->error = AM_EINVAL;
         return AM_ERROR;
     }
-    if (strlen(u) > (AM_PROTO_SIZE + AM_HOST_SIZE + 6 + AM_URI_SIZE /* max size of all sscanf format limits */)) {
+    if (strlen(u) > AM_URL_MAX_LENGTH) {
         url->error = AM_E2BIG;
         return AM_ERROR;
     }
@@ -1769,7 +1769,7 @@ int am_session_decode(am_request_t *r) {
 
 const char *get_valid_openam_url(am_request_t *r) {
     const char *val = NULL;
-    int valid_idx = get_valid_url_index(r->instance_id);
+    int valid_idx = get_valid_url_index(r->instance_id, r->conf);
     /* find active OpenAM service URL */
     if (r->conf->naming_url_sz > 0) {
         val = valid_idx >= r->conf->naming_url_sz ?

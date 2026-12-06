@@ -110,7 +110,7 @@ void url_validator_worker(void *arg) {
     static const char *thisfunc = "url_validator_worker():";
     struct url_validator_worker_data *w = (struct url_validator_worker_data *) arg;
     am_net_options_t *net_options;
-    int i, validate_status;
+    int i, validate_status, config_status;
     am_config_t *conf = NULL;
     uint64_t current_ts;
     struct url_valid_table *e, *t;
@@ -124,9 +124,12 @@ void url_validator_worker(void *arg) {
         return;
     }
 
-    if (am_get_agent_config_cache_or_local(w->instance_id, w->config_path, &conf) != AM_SUCCESS) {
-        AM_LOG_WARNING(w->instance_id, "%s failed to get agent configuration (%s)",
-                thisfunc, LOGEMPTY(w->config_path));
+    config_status = am_get_agent_config_cache_or_local(w->instance_id, w->config_path, &conf);
+    if (config_status != AM_SUCCESS) {
+        if (config_status != AM_ETIMEDOUT) {
+            AM_LOG_WARNING(w->instance_id, "%s failed to get agent configuration (%s)",
+                    thisfunc, LOGEMPTY(w->config_path));
+        }
         am_url_validator_release(w);
         AM_FREE(w->config_path, w);
         return;
@@ -136,6 +139,9 @@ void url_validator_worker(void *arg) {
     current_ts = am_url_validator_now();
     /* this index corresponds to the naming.url multi-value index */
     current_index = w->url_index;
+#ifdef _WIN32
+    if (am_log_is_iis_worker()) current_index = get_valid_url_index(w->instance_id, conf);
+#endif
 
     if (conf->valid_level > 1 || conf->naming_url_sz < 2 || conf->naming_url_sz != conf->valid_default_url_sz ||
             (current_ts - w->last) < ping_diff) {
@@ -152,7 +158,7 @@ void url_validator_worker(void *arg) {
     if (current_index < 0 || current_index >= conf->naming_url_sz) {
         AM_LOG_WARNING(w->instance_id,
                 "%s invalid current index value, defaulting to %s", thisfunc, conf->naming_url[0]);
-        am_url_validator_publish(w, 0);
+        am_url_validator_publish(w, conf, 0);
         am_config_free(&conf);
         am_url_validator_release(w);
         AM_FREE(w->config_path, w);
@@ -215,7 +221,7 @@ void url_validator_worker(void *arg) {
         int ok = 0, fail = 0, httpcode = 0;
 
 #ifdef _WIN32
-        if (!am_url_validator_refresh(w)) goto done;
+        if (!am_url_validator_begin_probe(w)) goto done;
 #endif
         get_validation_table_entry(w, i, &ok, &fail, NULL);
 
@@ -268,10 +274,10 @@ void url_validator_worker(void *arg) {
     do {
         if (current_ok > 0) {
             if (current_index > 0 && default_ok >= conf->valid_ping_ok) {
-                am_url_validator_publish(w, conf->valid_default_url[0]);
+                am_url_validator_publish(w, conf, conf->valid_default_url[0]);
                 AM_LOG_INFO(w->instance_id, "%s fail-back to %s", thisfunc, url_list[0]);
             } else {
-                am_url_validator_publish(w, conf->valid_default_url[current_index]);
+                am_url_validator_publish(w, conf, conf->valid_default_url[current_index]);
                 AM_LOG_INFO(w->instance_id, "%s continue with %s", thisfunc, url_list[current_index]);
             }
             break;
@@ -279,7 +285,7 @@ void url_validator_worker(void *arg) {
 
         /* current index is not valid; check ping.miss.count */
         if (current_ok == 0 && current_fail <= conf->valid_ping_miss) {
-            am_url_validator_publish(w, conf->valid_default_url[current_index]);
+            am_url_validator_publish(w, conf, conf->valid_default_url[current_index]);
             AM_LOG_INFO(w->instance_id, "%s still staying with %s", thisfunc, url_list[current_index]);
             break;
         }
@@ -305,18 +311,18 @@ void url_validator_worker(void *arg) {
         if (next_ok == 0) {
             AM_LOG_WARNING(w->instance_id,
                     "%s none of the values are valid, defaulting to %s", thisfunc, url_list[0]);
-            am_url_validator_publish(w, conf->valid_default_url[0]);
+            am_url_validator_publish(w, conf, conf->valid_default_url[0]);
             break;
         }
 
         if (current_index > 0 && default_ok >= conf->valid_ping_ok) {
             AM_LOG_INFO(w->instance_id, "%s fail-back to %s", thisfunc, url_list[0]);
-            am_url_validator_publish(w, conf->valid_default_url[0]);
+            am_url_validator_publish(w, conf, conf->valid_default_url[0]);
             break;
         }
 
         AM_LOG_INFO(w->instance_id, "%s fail-over to %s", thisfunc, url_list[i]);
-        am_url_validator_publish(w, conf->valid_default_url[i]);
+        am_url_validator_publish(w, conf, conf->valid_default_url[i]);
 
     } while (0);
 
