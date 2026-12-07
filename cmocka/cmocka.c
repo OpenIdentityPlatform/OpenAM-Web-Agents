@@ -2,6 +2,7 @@
  * Copyright 2008 Google Inc.
  * Copyright 2014-2015 Andreas Schneider <asn@cryptomilk.org>
  * Copyright 2015      Jakub Hrozek <jakub.hrozek@posteo.se>
+ * Portions Copyright 2026 3A Systems, LLC.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,6 +32,7 @@
 #include <signal.h>
 #endif
 
+#include <fcntl.h>
 #include <stdint.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -56,6 +58,17 @@
 
 #include <cmocka.h>
 #include <cmocka_private.h>
+
+#ifdef _WIN32
+#include <aclapi.h>
+#include <io.h>
+#include <sddl.h>
+#else
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/acl.h>
+#endif
+#endif
 
 /* Size of guard bytes around dynamically allocated blocks. */
 #define MALLOC_GUARD_SIZE 16
@@ -1897,6 +1910,107 @@ enum cm_printf_type {
     PRINTF_TEST_SKIPPED,
 };
 
+#ifdef __APPLE__
+static int cm_create_macos_xml_report(const char *path)
+{
+    const mode_t mode = 0600;
+    filesec_t security = filesec_init();
+    acl_t acl = acl_init(0);
+    acl_flagset_t flags;
+    int fd = -1;
+
+    /* The BSD mode alone does not prevent inheritance of ACL entries. */
+    if (security != NULL && acl != NULL &&
+        acl_get_flagset_np(acl, &flags) == 0 &&
+        acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0 &&
+        filesec_set_property(security, FILESEC_MODE, &mode) == 0 &&
+        filesec_set_property(security, FILESEC_ACL, &acl) == 0) {
+        fd = openx_np(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, security);
+    }
+    if (acl != NULL) {
+        acl_free(acl);
+    }
+    if (security != NULL) {
+        filesec_free(security);
+    }
+
+    return fd;
+}
+#endif
+
+static FILE *cm_open_xml_report(const char *path)
+{
+    FILE *stream;
+    int fd;
+
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR descriptor;
+    SECURITY_ATTRIBUTES security = {sizeof(security), NULL, FALSE};
+    FILE_DISPOSITION_INFO discard = {TRUE};
+    BOOL present, defaulted;
+    PACL acl;
+    HANDLE handle;
+    DWORD status;
+
+    /* Grant access to the owner and prevent inherited permissions. */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, NULL)) {
+        return NULL;
+    }
+    if (!GetSecurityDescriptorDacl(descriptor, &present, &acl, &defaulted) ||
+        !present || acl == NULL) {
+        LocalFree(descriptor);
+        return NULL;
+    }
+
+    security.lpSecurityDescriptor = descriptor;
+    handle = CreateFileA(path, GENERIC_WRITE | WRITE_DAC | DELETE, 0, &security,
+                         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        LocalFree(descriptor);
+        return NULL;
+    }
+
+    /* EFS can inherit the parent DACL during creation. Apply ours before writing. */
+    status = SetSecurityInfo(handle, SE_FILE_OBJECT,
+                             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                             NULL, NULL, acl, NULL);
+    LocalFree(descriptor);
+    if (status != ERROR_SUCCESS) {
+        SetFileInformationByHandle(handle, FileDispositionInfo, &discard, sizeof(discard));
+        CloseHandle(handle);
+        return NULL;
+    }
+
+    fd = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_TEXT);
+    if (fd == -1) {
+        SetFileInformationByHandle(handle, FileDispositionInfo, &discard, sizeof(discard));
+        CloseHandle(handle);
+        return NULL;
+    }
+    stream = _fdopen(fd, "w");
+    if (stream == NULL) {
+        SetFileInformationByHandle(handle, FileDispositionInfo, &discard, sizeof(discard));
+        _close(fd);
+    }
+#else
+#ifdef __APPLE__
+    fd = cm_create_macos_xml_report(path);
+#else
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+#endif
+    if (fd == -1) {
+        return NULL;
+    }
+    stream = fdopen(fd, "w");
+    if (stream == NULL) {
+        close(fd);
+    }
+#endif
+
+    return stream;
+}
+
 static void cmprintf_group_finish_xml(const char *group_name,
                                       size_t total_executed,
                                       size_t total_failed,
@@ -1906,25 +2020,12 @@ static void cmprintf_group_finish_xml(const char *group_name,
                                       struct CMUnitTestState *cm_tests)
 {
     FILE *fp = stdout;
-    int file_opened = 0;
-    char *env;
+    const char *path = getenv("CMOCKA_XML_FILE");
     size_t i;
 
-    env = getenv("CMOCKA_XML_FILE");
-    if (env != NULL) {
-        char buf[1024];
-        snprintf(buf, sizeof(buf), "%s", env);
-
-        fp = fopen(buf, "r");
+    if (path != NULL) {
+        fp = cm_open_xml_report(path);
         if (fp == NULL) {
-            fp = fopen(buf, "w");
-            if (fp != NULL) {
-                file_opened = 1;
-            } else {
-                fp = stderr;
-            }
-        } else {
-            fclose(fp);
             fp = stderr;
         }
     }
@@ -1971,7 +2072,7 @@ static void cmprintf_group_finish_xml(const char *group_name,
     fprintf(fp, "  </testsuite>\n");
     fprintf(fp, "</testsuites>\n");
 
-    if (file_opened) {
+    if (fp != stdout && fp != stderr) {
         fclose(fp);
     }
 }

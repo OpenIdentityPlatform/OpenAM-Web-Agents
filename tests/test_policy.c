@@ -433,7 +433,7 @@ void test_compare_pattern_resource(void **state) {
 
     }
     am_timer_stop(&t);
-    printf("test_compare_pattern_resource: %lu evals took %lf seconds\n", c*len, am_timer_elapsed(&t));
+    printf("test_compare_pattern_resource: %zu evals took %lf seconds\n", c*len, am_timer_elapsed(&t));
 
     assert_int_equal(errs, 0);
 

@@ -1,9 +1,12 @@
 /* zutil.c -- target dependent utility functions for the compression library
  * Copyright (C) 1995-2005, 2010, 2011, 2012 Jean-loup Gailly.
+ * Portions Copyright 2026 3A Systems, LLC.
  * For conditions of distribution and use, see copyright notice in zlib.h
  */
 
 /* @(#) $Id$ */
+
+#include <stddef.h>
 
 #include "zutil.h"
 #ifndef Z_SOLO
@@ -307,8 +310,13 @@ voidpf ZLIB_INTERNAL zcalloc (opaque, items, size)
     unsigned size;
 {
     if (opaque) items += size - size; /* make compiler happy */
-    return sizeof(uInt) > 2 ? (voidpf)malloc(items * size) :
-                              (voidpf)calloc(items, size);
+    if (sizeof(uInt) > 2) {
+        if (size != 0 && items > (size_t)-1 / size) {
+            return Z_NULL;
+        }
+        return (voidpf)malloc((size_t)items * size);
+    }
+    return (voidpf)calloc(items, size);
 }
 
 void ZLIB_INTERNAL zcfree (opaque, ptr)

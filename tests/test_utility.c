@@ -83,7 +83,7 @@ static int compare(const char* actual, const char* expected, size_t expected_len
     size_t actual_len = find_marker(actual);
     
     if (actual_len != expected_len) {
-        printf("actual length and expected lengths are different (%lu vs %lu)\n",
+        printf("actual length and expected lengths are different (%zu vs %zu)\n",
                actual_len, expected_len);
 
         printf("expected: %s\nactual: %s\n", encode(expected, expected_len), encode(actual, actual_len));
@@ -808,14 +808,18 @@ void test_property_map_key_remove(void **state) {
     char keys[KEY_REMOVE_TEST_ITERATIONS][KEY_REMOVE_BUFFER_SIZE];
     
     int dups = 0, counter = 0, i;
-    
+
+    assert_non_null(map);
     for (i = 0; i < KEY_REMOVE_TEST_ITERATIONS; i++) {
         create_random_cache_key(keys [i], KEY_REMOVE_BUFFER_SIZE);
         char **addr = property_map_get_value_addr(map, keys[i]);
-        if (*addr)
+        assert_non_null(addr);
+        if (*addr) {
             dups++;
-        else
-            *addr = malloc(0);
+        } else {
+            *addr = malloc(1);
+            assert_non_null(*addr);
+        }
     }
     
     // reorder
