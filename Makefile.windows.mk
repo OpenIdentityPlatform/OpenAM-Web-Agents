@@ -36,7 +36,7 @@ RC = rc
 SHARED = /DLL
 
 CFLAGS  += /O2 /Oi /GL /Gy /GT /D _CRT_SECURE_NO_WARNINGS /wd4996 /wd4101 /wd4244 /wd4995 /wd4275 \
-	/EHa /nologo /Zi /errorReport:none /MP /Gm- /W3 /c /TC /D WIN32 /D _WIN32 /D ZLIB_WINAPI /D PCRE_STATIC
+	/EHa /nologo /Zi /errorReport:none /MP /Gm- /W3 /c /TC /D WIN32 /D _WIN32 /D ZLIB_WINAPI
 
 LDFLAGS += /SUBSYSTEM:CONSOLE /NOLOGO /INCREMENTAL:NO /errorReport:none /MANIFEST:NO \
 	/OPT:REF /OPT:ICF /LTCG /DYNAMICBASE /NXCOMPAT /DEBUG
@@ -115,7 +115,7 @@ iis:	iis32 agentadmin_iis iisclean iis64
 iisclean:
 	-$(RMALL) $(OBJDIR)$(PS)*
 	-$(RMALL) $(OBJDIR)$(PS)expat$(PS)*
-	-$(RMALL) $(OBJDIR)$(PS)pcre$(PS)*
+	-$(RMALL) $(OBJDIR)$(PS)pcre2$(PS)*
 	-$(RMALL) $(OBJDIR)$(PS)zlib$(PS)*
 	-$(RMALL) $(OBJDIR)$(PS)source$(PS)*
 	-$(RMALL) $(OBJDIR)$(PS)source$(PS)iis$(PS)*
@@ -141,6 +141,7 @@ $(OBJDIR)/64/%.$(OBJ): %.c
 OUT_OBJS_64 := $(addprefix $(OBJDIR)/64/,$(SOURCES:.c=.$(OBJ)))
 IIS_OUT_OBJS_64 := $(addprefix $(OBJDIR)/64/,$(IIS_SOURCES:.c=.$(OBJ)))
 $(IIS_OUT_OBJS_64): COMPILEOPTS += /TP
+$(addprefix $(OBJDIR)/64/,$(PCRE2_OBJECTS)): CFLAGS += /DHAVE_CONFIG_H
 	
 iis64: LDFLAGS += /MACHINE:X64
 iis64: $(OUT_OBJS_64) $(IIS_OUT_OBJS_64)

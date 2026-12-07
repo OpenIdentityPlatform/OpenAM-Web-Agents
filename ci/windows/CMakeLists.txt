@@ -17,13 +17,14 @@
 cmake_minimum_required(VERSION 3.20)
 project(WebAgentWindows LANGUAGES C CXX RC)
 get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-file(GLOB pcre "${repo}/pcre/*.c")
 file(GLOB expat "${repo}/expat/*.c")
-add_compile_definitions(WIN32 _CRT_SECURE_NO_WARNINGS HAVE_EXPAT_CONFIG_H HAVE_PCRE_CONFIG_H XML_STATIC PCRE_STATIC)
+add_compile_definitions(WIN32 _CRT_SECURE_NO_WARNINGS HAVE_EXPAT_CONFIG_H XML_STATIC)
 
 # httpd and its dependencies use the DLL CRT. The shipped agent uses the static CRT.
 if(HTTPD_SUPPORT_LIBS)
+    file(GLOB pcre "${repo}/pcre/*.c")
     add_library(pcre STATIC ${pcre})
+    target_compile_definitions(pcre PRIVATE HAVE_PCRE_CONFIG_H PCRE_STATIC)
     add_library(expat STATIC ${expat})
     target_include_directories(expat PRIVATE "${repo}/expat")
     install(TARGETS pcre expat ARCHIVE DESTINATION lib)
@@ -35,10 +36,13 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 file(GLOB core "${repo}/source/*.c")
 set(admin "${repo}/source/admin.c" "${repo}/source/admin_iis.c")
 list(REMOVE_ITEM core ${admin})
+file(GLOB pcre2 "${repo}/pcre2/*.c")
+set_source_files_properties(${pcre2} PROPERTIES COMPILE_DEFINITIONS HAVE_CONFIG_H)
 file(GLOB zlib "${repo}/zlib/*.c")
-add_library(agent_core OBJECT ${core} ${pcre} ${expat} ${zlib})
-target_compile_definitions(agent_core PUBLIC ZLIB_WINAPI AM_BINARY_LICENSE "$<$<CONFIG:Debug>:DEBUG>")
-target_include_directories(agent_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${repo}/source" "${repo}/pcre"
+add_library(agent_core OBJECT ${core} ${pcre2} ${expat} ${zlib})
+target_compile_definitions(agent_core PUBLIC ZLIB_WINAPI AM_BINARY_LICENSE PCRE2_CODE_UNIT_WIDTH=8 PCRE2_STATIC
+    "$<$<CONFIG:Debug>:DEBUG>")
+target_include_directories(agent_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${repo}/source" "${repo}/pcre2"
     "${repo}/expat" "${repo}/zlib")
 target_link_libraries(agent_core INTERFACE kernel32 user32 ws2_32 crypt32 advapi32 shlwapi shell32 secur32)
 

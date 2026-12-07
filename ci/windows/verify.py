@@ -71,7 +71,7 @@ def verify(archive, target, arch, version, prefix, probes):
         for directory in ("log", "instances"):
             if not (agent / directory).is_dir():
                 raise ValueError(f"Missing {agent / directory}")
-        for name in ("config/agent.conf.template", "legal/CDDLv1.0.txt", "legal/THIRDPARTYREADME.txt"):
+        for name in ("config/agent.conf.template", "legal/CDDLv1.0.txt", "legal/THIRDPARTYREADME.txt", "legal/PCRE2.txt"):
             require_file(agent / name)
         admin = agent / "bin/agentadmin.exe"
         check_pdb(admin.with_suffix(".pdb"))

@@ -74,8 +74,8 @@ endif
 
 PS=$(strip $(PATHSEP))
 
-CFLAGS := $(COMPILEFLAG)I.$(PS)source $(COMPILEFLAG)I.$(PS)zlib $(COMPILEFLAG)I.$(PS)expat $(COMPILEFLAG)I.$(PS)pcre \
-	  $(COMPILEFLAG)DHAVE_EXPAT_CONFIG_H $(COMPILEFLAG)DHAVE_PCRE_CONFIG_H $(COMPILEFLAG)DAM_BINARY_LICENSE
+CFLAGS := $(COMPILEFLAG)I.$(PS)source $(COMPILEFLAG)I.$(PS)zlib $(COMPILEFLAG)I.$(PS)expat $(COMPILEFLAG)I.$(PS)pcre2 \
+	  $(COMPILEFLAG)DHAVE_EXPAT_CONFIG_H $(COMPILEFLAG)DPCRE2_CODE_UNIT_WIDTH=8 $(COMPILEFLAG)DPCRE2_STATIC $(COMPILEFLAG)DAM_BINARY_LICENSE
 OBJDIR := build
 
 APACHE_SOURCES := source/apache/agent.c
@@ -86,8 +86,10 @@ VARNISH_ASM_SOURCES := source/varnish/remap_64.s
 VARNISH3_SOURCES := source/varnish3/agent.c source/varnish3/vcc_if.c
 VARNISH3_ASM_SOURCES := source/varnish3/remap_64.s
 ADMIN_SOURCES := source/admin.c source/admin_iis.c
-SOURCES := $(filter-out $(ADMIN_SOURCES), $(wildcard source/*.c)) $(wildcard expat/*.c) $(wildcard pcre/*.c) $(wildcard zlib/*.c)
+PCRE2_SOURCES := $(wildcard pcre2/*.c)
+SOURCES := $(filter-out $(ADMIN_SOURCES), $(wildcard source/*.c)) $(wildcard expat/*.c) $(PCRE2_SOURCES) $(wildcard zlib/*.c)
 OBJECTS := $(SOURCES:.c=.$(OBJ))
+PCRE2_OBJECTS := $(PCRE2_SOURCES:.c=.$(OBJ))
 OUT_OBJS := $(addprefix $(OBJDIR)/,$(OBJECTS))
 ADMIN_OBJECTS := $(ADMIN_SOURCES:.c=.$(OBJ))
 ADMIN_OUT_OBJS := $(addprefix $(OBJDIR)/,$(ADMIN_OBJECTS))
@@ -110,6 +112,8 @@ else
 endif
 TEST_SOURCES := $(wildcard cmocka/*.c) $(wildcard tests/*.c)
 TEST_OBJECTS := $(addprefix $(OBJDIR)/,$(TEST_SOURCES:.c=.$(OBJ)))
+
+$(addprefix $(OBJDIR)/,$(PCRE2_OBJECTS)): CFLAGS += $(COMPILEFLAG)DHAVE_CONFIG_H
 
 $(APACHE_OUT_OBJS): CFLAGS += $(APACHE_CPPFLAGS) $(COMPILEFLAG)Iextlib/$(OS_ARCH)_$(OS_MARCH)/apache24/include \
 	$(COMPILEFLAG)Iextlib/$(OS_ARCH)$(OS_MARCH)/apache24/include \
@@ -194,14 +198,14 @@ all: apachezip
 .PHONY: build
 build:
 	$(MKDIR) $(OBJDIR)$(PS)expat
-	$(MKDIR) $(OBJDIR)$(PS)pcre
+	$(MKDIR) $(OBJDIR)$(PS)pcre2
 	$(MKDIR) $(OBJDIR)$(PS)zlib
 	$(MKDIR) $(OBJDIR)$(PS)cmocka
 	$(MKDIR) $(OBJDIR)$(PS)tests
 	$(MKDIR) $(OBJDIR)$(PS)dist
 	$(MKDIR) $(OBJDIR)$(PS)64
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)expat
-	$(MKDIR) $(OBJDIR)$(PS)64$(PS)pcre
+	$(MKDIR) $(OBJDIR)$(PS)64$(PS)pcre2
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)zlib
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)source
 	$(MKDIR) $(OBJDIR)$(PS)source$(PS)apache
