@@ -2586,6 +2586,20 @@ int main(int argc, char **argv) {
         { "--a", archive_files },
         { NULL }
     };
+
+#ifdef SOLARIS
+    if (argc > 1 && strcmp(argv[1], "--rotate-log") == 0) {
+        if (argc != 3 || argv[2][0] != '/') {
+            fprintf(stderr, "Usage: agentadmin --rotate-log /absolute/path/to/agent.log\n");
+            return EXIT_FAILURE;
+        }
+        if (am_log_rotate_external(argv[2]) != 0) {
+            fprintf(stderr, "Could not rotate %s: %s\n", argv[2], strerror(errno));
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+#endif
     
     if (!validate_os_version()) {
 #ifdef _WIN32
@@ -2748,6 +2762,10 @@ int main(int argc, char **argv) {
             "                \"path to the agent password file\" [--changeOwner] [--acceptLicence] [--forceInstall]\n\n"
             "List configured agent instances:\n"
             " agentadmin --l\n\n"
+#ifdef SOLARIS
+            "Rotate an externally managed log as its owner:\n"
+            " agentadmin --rotate-log /absolute/path/to/agent.log\n\n"
+#endif
 #ifdef _WIN32
             "List IIS Server Sites:\n"
             " agentadmin --n\n\n"

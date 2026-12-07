@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -299,6 +300,13 @@ void remove_agent_instance_byname(const char *name) {
 
 #define HEADER_FROM_OFFSET(shm, offset) ((struct offset_list *)AM_GET_POINTER((shm)->pool, offset))
 
+static am_bool_t log_size_is_configured(int size) {
+#ifdef AM_LOG_EXTERNAL_ROTATION
+    if (size == AM_LOG_EXTERNAL_ROTATION) return AM_TRUE;
+#endif
+    return size > 0;
+}
+
 #define SAVE_NUM_VALUE(shm, hdr_offset, t, v) \
     do {\
         struct am_instance_entry_data *x = am_shm_alloc(shm, sizeof (struct am_instance_entry_data));\
@@ -369,7 +377,7 @@ static int am_create_instance_entry_data(uint32_t h, am_config_t *c, char all) {
         if (ISVALID(c->key)) {
             SAVE_CHAR_VALUE(conf, h, MAKE_TYPE(AM_CONF_KEY, 0), c->key);
         }
-        if (c->debug > 0) {
+        if (log_size_is_configured(c->debug)) {
             SAVE_NUM_VALUE(conf, h, MAKE_TYPE(AM_CONF_DEBUG, 0), c->debug);
         }
         if (c->debug_level > 0) {
@@ -378,7 +386,7 @@ static int am_create_instance_entry_data(uint32_t h, am_config_t *c, char all) {
         if (ISVALID(c->debug_file)) {
             SAVE_CHAR_VALUE(conf, h, MAKE_TYPE(AM_CONF_DEBUG_FILE, 0), c->debug_file);
         }
-        if (c->audit > 0) {
+        if (log_size_is_configured(c->audit)) {
             SAVE_NUM_VALUE(conf, h, MAKE_TYPE(AM_CONF_AUDIT, 0), c->audit);
         }
         if (ISVALID(c->audit_file)) {
@@ -1462,6 +1470,17 @@ static am_config_t *am_get_stored_agent_config(struct am_instance_entry *c) {
     return r;
 }
 
+static int merge_log_size(int bootstrap, int profile) {
+#ifdef AM_LOG_EXTERNAL_ROTATION
+    /* A local filesystem rotator is enabled through the bootstrap file. */
+    if (bootstrap == AM_LOG_EXTERNAL_ROTATION) return bootstrap;
+    if (profile == AM_LOG_EXTERNAL_ROTATION) return 0;
+#else
+    (void) bootstrap;
+#endif
+    return profile;
+}
+
 static int am_set_agent_config(unsigned long instance_id, const char *xml,
         size_t xsz, const char *token, const char *config_file, const char *name,
         am_config_t *bc, struct am_instance_entry **ie) {
@@ -1541,9 +1560,9 @@ static int am_set_agent_config(unsigned long instance_id, const char *xml,
             } else {
                 /* remote mode overrides logging and audit level bootstrap configuration */
                 bc->debug_level = cf->debug_level;
-                bc->debug = cf->debug;
+                bc->debug = merge_log_size(bc->debug, cf->debug);
                 bc->audit_level = cf->audit_level;
-                bc->audit = cf->audit;
+                bc->audit = merge_log_size(bc->audit, cf->audit);
                 cf->keepalive_disable = bc->keepalive_disable;
                 cf->secure_channel_disable = bc->secure_channel_disable;
                 cf->proxy_port = bc->proxy_port;

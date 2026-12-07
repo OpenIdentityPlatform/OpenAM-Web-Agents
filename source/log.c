@@ -665,7 +665,8 @@ static void log_close_rotation(struct log_rotation *rotation) {
     errno = error;
 }
 
-static int log_open_rotation(struct log_rotation *rotation, const char *file_name, am_bool_t create) {
+static int log_open_rotation(struct log_rotation *rotation, const char *file_name, am_bool_t create,
+        am_bool_t require_owner) {
     char staging_name[64], *name;
     const char *directory = ".";
     struct flock lock = {0};
@@ -687,6 +688,14 @@ static int log_open_rotation(struct log_rotation *rotation, const char *file_nam
     rotation->name = name;
     rotation->parent = open(directory, LOG_DIRECTORY_SEARCH | O_DIRECTORY | O_CLOEXEC);
     if (rotation->parent == -1) return -1;
+    if (require_owner) {
+        struct stat parent;
+        if (fstat(rotation->parent, &parent) != 0) return -1;
+        if (parent.st_uid != geteuid() || (parent.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            errno = EPERM;
+            return -1;
+        }
+    }
 
     snprintf(staging_name, sizeof (staging_name), ".openam-rotation-%lu", (unsigned long) geteuid());
     staging_root = log_open_staging(rotation->parent, staging_name, create);
@@ -847,7 +856,8 @@ static int log_recover_rotation(const struct log_rotation *rotation) {
     /* A previous worker may have restored the active name before it could remove pending. */
     if (fstatat(rotation->parent, rotation->name, &active, AT_SYMLINK_NOFOLLOW) == 0 &&
             log_same_file(&pending, &active)) {
-        return log_remove_pending(rotation);
+        if (log_remove_pending(rotation) != 0) return -1;
+        return log_remove_staged(rotation, "probe");
     }
     /* A matching probe means the agent has not started publication. */
     has_probe = fstatat(rotation->staging, "probe", &probe, AT_SYMLINK_NOFOLLOW) == 0;
@@ -873,7 +883,7 @@ static int log_recover_rotation(const struct log_rotation *rotation) {
 
 static void log_recover_pending(const char *file_name) {
     struct log_rotation rotation = {-1, -1, -1, NULL, NULL};
-    int result = log_open_rotation(&rotation, file_name, AM_FALSE);
+    int result = log_open_rotation(&rotation, file_name, AM_FALSE, AM_FALSE);
 
     if ((result != 0 && errno != ENOENT) ||
             (result == 0 && log_recover_rotation(&rotation) != 0)) {
@@ -883,7 +893,7 @@ static void log_recover_pending(const char *file_name) {
 }
 
 #if defined(SOLARIS) || defined(UNIT_TEST)
-static int log_copy_permissions(int reader, int archive, const struct stat *snapshot) {
+static int log_copy_permissions(int source, int archive, const struct stat *snapshot) {
     struct stat target;
     int result;
 #ifdef SOLARIS
@@ -891,20 +901,9 @@ static int log_copy_permissions(int reader, int archive, const struct stat *snap
     int error;
 
     /* Copy the Solaris ACL, including a trivial ACL that replaces inherited entries. */
-    if (facl_get(reader, 0, &acl) != 0) {
-        if (errno != EACCES && errno != EPERM) return -1;
-        /* Replace inherited entries when the source ACL is unreadable. */
-        ace_t owner = {
-            .a_who = (uid_t) -1,
-            .a_access_mask = ACE_READ_DATA | ACE_WRITE_DATA | ACE_APPEND_DATA |
-                    ACE_READ_ATTRIBUTES | ACE_READ_ACL,
-            .a_flags = ACE_OWNER,
-            .a_type = ACE_ACCESS_ALLOWED_ACE_TYPE
-        };
-        return facl(archive, ACE_SETACL, 1, &owner);
-    }
+    if (facl_get(source, 0, &acl) != 0) return -1;
 #else
-    (void) reader;
+    (void) source;
 #endif
 
     result = fstat(archive, &target);
@@ -922,6 +921,94 @@ static int log_copy_permissions(int reader, int archive, const struct stat *snap
 #endif
     if (result != 0) return -1;
     return fchmod(archive, snapshot->st_mode & 0777);
+}
+
+static int log_lock_external_file(int fd, short type) {
+    struct flock lock = {0};
+    int result;
+
+    lock.l_type = type;
+    lock.l_whence = SEEK_SET;
+    do {
+        result = fcntl(fd, type == F_UNLCK ? F_SETLK : F_SETLKW, &lock);
+    } while (result == -1 && errno == EINTR);
+    return result;
+}
+
+/* Check the pathname after acquiring the lock in case the rotator replaced it. */
+static int log_lock_external_writer(const char *file_name, int *file_handle, struct stat *snapshot) {
+    struct stat active;
+
+    for (;;) {
+        if (*file_handle == -1) {
+            *file_handle = open(file_name, O_WRONLY | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            if (*file_handle == -1) return -1;
+        }
+        if (fstat(*file_handle, snapshot) != 0) return -1;
+        if (!S_ISREG(snapshot->st_mode)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (log_lock_external_file(*file_handle, F_WRLCK) != 0 || lstat(file_name, &active) != 0) return -1;
+        if (log_same_file(snapshot, &active)) return 0;
+        log_close_source(file_handle);
+    }
+}
+
+int am_log_rotate_external(const char *file_name) {
+    struct log_rotation rotation = {-1, -1, -1, NULL, NULL};
+    struct stat original, current;
+    int source = -1, replacement = -1, result = -1, error;
+
+    if (file_name == NULL || file_name[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    if (log_open_rotation(&rotation, file_name, AM_TRUE, AM_TRUE) != 0 ||
+            log_recover_rotation(&rotation) != 0 || log_remove_staged(&rotation, "replacement") != 0) goto done;
+
+    source = openat(rotation.parent, rotation.name, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (source == -1 || fstat(source, &original) != 0) goto done;
+    if (!S_ISREG(original.st_mode) || original.st_uid != geteuid()) {
+        errno = EPERM;
+        goto done;
+    }
+    if (log_lock_external_file(source, F_WRLCK) != 0 || fstat(source, &original) != 0 ||
+            fstatat(rotation.parent, rotation.name, &current, AT_SYMLINK_NOFOLLOW) != 0) goto done;
+    if (!log_same_file(&original, &current)) {
+        errno = EAGAIN;
+        goto done;
+    }
+    if (original.st_size == 0) {
+        result = 0;
+        goto done;
+    }
+
+    replacement = openat(rotation.staging, "replacement", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (replacement == -1 || log_copy_permissions(source, replacement, &original) != 0 || fsync(replacement) != 0 ||
+            linkat(rotation.parent, rotation.name, rotation.staging, "pending", 0) != 0 ||
+            fstatat(rotation.staging, "pending", &current, AT_SYMLINK_NOFOLLOW) != 0) goto done;
+    if (!log_same_file(&original, &current)) {
+        log_remove_pending(&rotation);
+        errno = EAGAIN;
+        goto done;
+    }
+    if (linkat(rotation.staging, "pending", rotation.staging, "probe", 0) != 0) goto done;
+
+    /* Once the new active file is visible, the original is recoverable from pending. */
+    if (renameat(rotation.staging, "replacement", rotation.parent, rotation.name) != 0) goto done;
+    result = log_recover_rotation(&rotation);
+
+done:
+    error = errno;
+    if (replacement != -1) {
+        close(replacement);
+        log_remove_staged(&rotation, "replacement");
+    }
+    if (source != -1) close(source);
+    log_close_rotation(&rotation);
+    errno = error;
+    return result;
 }
 
 static int log_check_copy_source(const struct log_rotation *rotation, int source, const struct stat *snapshot) {
@@ -985,7 +1072,7 @@ static int log_rotate_staged(const char *file_name, int *file_handle, const stru
     struct stat entry, target, staged;
     int result = -1, error, reserved;
 
-    if (log_open_rotation(&rotation, file_name, AM_TRUE) != 0 || log_recover_rotation(&rotation) != 0) goto done;
+    if (log_open_rotation(&rotation, file_name, AM_TRUE, AM_FALSE) != 0 || log_recover_rotation(&rotation) != 0) goto done;
     if (fstatat(rotation.parent, rotation.name, &entry, AT_SYMLINK_NOFOLLOW) != 0 ||
             fstatat(rotation.parent, rotation.name, &target, 0) != 0) {
         if (errno == ENOENT) log_close_source(file_handle);
@@ -1134,35 +1221,40 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
         return;
     }
 
-    if (file_handle != -1) {
-        stat_result = file_fstat(file_handle, &st);
-#ifndef _WIN32
-        if (stat_result == 0 && st.st_nlink == 0) {
-            log_close_source(&file_handle);
-        }
+#if defined(SOLARIS) || (defined(UNIT_TEST) && !defined(_WIN32))
+    if (max_size == AM_LOG_EXTERNAL_ROTATION) {
+        stat_result = log_lock_external_writer(file_name, &file_handle, &st);
+    } else
 #endif
-    }
-    if (file_handle == -1) {
-#ifdef _WIN32
-        file_handle = file_open(file_name, AM_FALSE);
-        if (file_handle == -1 && errno == EACCES) {
-            /* Keep writing to logs for which the agent has no read permission. */
-            file_handle = file_open(file_name, AM_TRUE);
-        }
-        if (file_handle != -1) {
-            file_created = time(NULL);
-        }
-#else
-        log_recover_pending(file_name);
-        file_handle = file_open(file_name);
-#endif
-        status = errno;
+    {
         if (file_handle != -1) {
             stat_result = file_fstat(file_handle, &st);
+#ifndef _WIN32
+            if (stat_result == 0 && st.st_nlink == 0) {
+                log_close_source(&file_handle);
+            }
+#endif
         }
-    } else {
-        status = errno;
+        if (file_handle == -1) {
+#ifdef _WIN32
+            file_handle = file_open(file_name, AM_FALSE);
+            if (file_handle == -1 && errno == EACCES) {
+                /* Keep writing to logs for which the agent has no read permission. */
+                file_handle = file_open(file_name, AM_TRUE);
+            }
+            if (file_handle != -1) {
+                file_created = time(NULL);
+            }
+#else
+            log_recover_pending(file_name);
+            file_handle = file_open(file_name);
+#endif
+            if (file_handle != -1) {
+                stat_result = file_fstat(file_handle, &st);
+            }
+        }
     }
+    status = errno;
     if (file_handle == -1 || stat_result != 0) {
         fprintf(stderr, "log_file_write(): failed to open log file %s: (error: %d/%d)\n",
                 file_name, status, errno);
@@ -1205,6 +1297,12 @@ static void log_file_write(unsigned long instance_id, const char *data, unsigned
 #endif
         }
     }
+#if defined(SOLARIS) || (defined(UNIT_TEST) && !defined(_WIN32))
+    if (max_size == AM_LOG_EXTERNAL_ROTATION && log_lock_external_file(file_handle, F_UNLCK) != 0) {
+        fprintf(stderr, "log_file_write(): failed to unlock log file %s: (error: %d)\n", file_name, errno);
+        log_close_source(&file_handle);
+    }
+#endif
     /* preserve file descriptor in local cache entry */
     if (is_audit) {
         file_cache->file_audit = file_handle;

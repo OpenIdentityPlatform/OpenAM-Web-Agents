@@ -18,6 +18,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <setjmp.h>
+#ifdef SOLARIS
+#include <sys/acl.h>
+#endif
 
 #include "platform.h"
 #include "am.h"
@@ -296,6 +299,96 @@ static void verify_log_copy_recovery(int instance) {
     free(data);
     assert_int_equal(am_delete_directory(root), 0);
 }
+
+#ifdef SOLARIS
+static void add_log_collector_acl(const char *path, uid_t collector) {
+    ace_t entries[16];
+    int fd = open(path, O_RDONLY);
+    int count;
+
+    assert_true(fd >= 0);
+    count = facl(fd, ACE_GETACL, ARRAY_SIZE(entries) - 1, entries + 1);
+    assert_true(count > 0);
+    entries[0] = (ace_t) {
+        .a_who = collector,
+        .a_access_mask = ACE_READ_DATA,
+        .a_type = ACE_ACCESS_ALLOWED_ACE_TYPE
+    };
+    assert_int_equal(facl(fd, ACE_SETACL, count + 1, entries), 0);
+    assert_int_equal(close(fd), 0);
+}
+
+static void assert_log_collector_acl(const char *path, uid_t collector) {
+    ace_t entries[16];
+    int fd = open(path, O_RDONLY);
+    int count;
+
+    assert_true(fd >= 0);
+    count = facl(fd, ACE_GETACL, ARRAY_SIZE(entries), entries);
+    assert_int_equal(close(fd), 0);
+    assert_true(count > 0);
+    assert_int_equal(entries[0].a_who, collector);
+    assert_int_equal(entries[0].a_access_mask, ACE_READ_DATA);
+    assert_int_equal(entries[0].a_flags, 0);
+    assert_int_equal(entries[0].a_type, ACE_ACCESS_ALLOWED_ACE_TYPE);
+}
+#endif
+
+static void verify_external_log_rotation(int instance) {
+    const char before[] = "BEFORE EXTERNAL ROTATION";
+    const char after[] = "AFTER EXTERNAL ROTATION";
+    const char previous[] = "previous archive";
+    char root[64], cwd[AM_PATH_SIZE], active[AM_PATH_SIZE + sizeof (root) + sizeof ("/debug")];
+    char first[sizeof (active) + 2], second[sizeof (active) + 2];
+    struct stat original, rotated, replacement;
+    char *data;
+
+    uuid(root, sizeof (root));
+    assert_non_null(getcwd(cwd, sizeof (cwd)));
+    snprintf(active, sizeof (active), "%s/%s/debug", cwd, root);
+    snprintf(first, sizeof (first), "%s.1", active);
+    snprintf(second, sizeof (second), "%s.2", active);
+    assert_int_equal(mkdir(root, 0700), 0);
+    assert_int_equal(write_file(active, before, sizeof (before) - 1), sizeof (before) - 1);
+    assert_int_equal(chmod(active, 0640), 0);
+#ifdef SOLARIS
+    const uid_t collector = geteuid() == 60001 ? 60002 : 60001;
+    add_log_collector_acl(active, collector);
+#endif
+    assert_int_equal(stat(active, &original), 0);
+    assert_int_equal(write_file(first, previous, sizeof (previous) - 1), sizeof (previous) - 1);
+    am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, AM_LOG_EXTERNAL_ROTATION,
+            "temp-audit.log", 0, 0, "temp-agent.conf");
+    free(wait_for_log_marker(instance, active, "ACTIVE DESCRIPTOR CACHED"));
+    free(wait_for_log_marker(AM_DEFAULT_AGENT_ID, "temp-debug.log", "BEFORE ROTATOR START"));
+
+    assert_int_equal(am_log_rotate_external(active), 0);
+    assert_int_equal(stat(second, &rotated), 0);
+    assert_true(original.st_dev == rotated.st_dev && original.st_ino == rotated.st_ino);
+    assert_int_equal(stat(active, &replacement), 0);
+    assert_true(replacement.st_ino != original.st_ino);
+    assert_int_equal(replacement.st_uid, original.st_uid);
+    assert_int_equal(replacement.st_gid, original.st_gid);
+    assert_int_equal(replacement.st_mode & 0777, original.st_mode & 0777);
+#ifdef SOLARIS
+    assert_log_collector_acl(second, collector);
+    assert_log_collector_acl(active, collector);
+#endif
+
+    data = wait_for_log_marker(instance, active, after);
+    assert_null(strstr(data, before));
+    free(data);
+    data = load_file(second, NULL);
+    assert_non_null(data);
+    assert_non_null(strstr(data, before));
+    assert_null(strstr(data, after));
+    free(data);
+    data = load_file(first, NULL);
+    assert_non_null(data);
+    assert_string_equal(data, previous);
+    free(data);
+    assert_int_equal(am_delete_directory(root), 0);
+}
 #endif
 
 static void verify_log_rotation(int marker_instance, char active[AM_PATH_SIZE]) {
@@ -404,6 +497,7 @@ void test_logging(void **state) {
     verify_log_rotation_recovery(instance + 9, LOG_RENUMBERED, AM_FALSE);
     verify_log_rotation_recovery(instance + 10, LOG_PRELINKED, AM_FALSE);
     verify_log_copy_recovery(instance + 7);
+    verify_external_log_rotation(instance + 11);
 #endif
 
 #ifdef _WIN32
