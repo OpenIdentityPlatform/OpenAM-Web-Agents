@@ -47,18 +47,15 @@ jobs:
         include:
           - language: c-cpp
             runner: ubuntu-latest
-            build-mode: none
-            config: |
-              paths:
-                - source
-                - zlib
-              paths-ignore:
-                - source/iis
-          # Trace the actual PCRE2 flags instead of relying on no-build inference.
+            build-mode: manual
+          # Keep the existing PCRE2 analysis category.
           - language: c-cpp
             runner: ubuntu-latest
             build-mode: manual
             category: pcre2
+          - language: c-cpp
+            runner: macos-15-intel
+            build-mode: manual
           # Keep Win32 and x64 type sizes in separate CodeQL databases.
           - language: c-cpp
             runner: windows-latest
@@ -76,12 +73,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Prepare headers for Linux source analysis
-        if: matrix.language == 'c-cpp' && matrix.build-mode == 'none' && runner.os == 'Linux'
+      - name: Prepare Apache and Varnish headers on Linux
+        if: matrix.language == 'c-cpp' && runner.os == 'Linux' && matrix.category != 'pcre2'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apache2-dev
-          make version
+          ci/varnish.sh varnish3 --prepare-headers "$RUNNER_TEMP/varnish3"
+          ci/varnish.sh varnish4 --prepare-headers "$RUNNER_TEMP/varnish4"
+
+      - name: Prepare Apache headers on macOS
+        if: matrix.language == 'c-cpp' && runner.os == 'macOS'
+        run: |
+          brew list --formula pcre2 >/dev/null || brew install pcre2
+          ./prepare-apache.sh apache24 "$RUNNER_TEMP/apache24" 64
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
@@ -89,7 +93,24 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-and-quality
-          config: ${{ matrix.config }}
+
+      - name: Build the agent and modules on Linux
+        if: matrix.language == 'c-cpp' && runner.os == 'Linux' && matrix.category != 'pcre2'
+        run: |
+          make build version
+          make -j"$(nproc)" agentadmin apache \
+            "APACHE_CPPFLAGS=-I$(apxs -q INCLUDEDIR) $(apr-1-config --includes) $(apu-1-config --includes)"
+          make -j"$(nproc)" varnish3 \
+            "VARNISH_CPPFLAGS=-I$RUNNER_TEMP/varnish3/include -I$RUNNER_TEMP/varnish3/bin/varnishd"
+          make -j"$(nproc)" varnish \
+            "VARNISH_CPPFLAGS=-I$RUNNER_TEMP/varnish4/include -I$RUNNER_TEMP/varnish4/bin/varnishd"
+
+      - name: Build the agent and Apache module on macOS
+        if: matrix.language == 'c-cpp' && runner.os == 'macOS'
+        run: |
+          make build version
+          make -j"$(sysctl -n hw.ncpu)" agentadmin apache \
+            "APACHE_CPPFLAGS=-I$RUNNER_TEMP/apache24/include -I$RUNNER_TEMP/apache24/include/apr-1"
 
       - name: Build the bundled PCRE2 objects
         if: matrix.category == 'pcre2'
