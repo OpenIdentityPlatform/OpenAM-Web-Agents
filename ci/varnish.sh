@@ -48,7 +48,7 @@ gcc -std=gnu99 -Wall -Wextra -Werror -Isource tests/varnish/post_file.c -o "$wor
 (
     cd "$work"
     tarball=varnish-$release.tgz
-    curl -fsSL --retry 3 -o "$tarball" "https://vinyl-cache.org/downloads/$tarball"
+    curl -fsSL --retry 3 -o "$tarball" "https://www.varnish.org/downloads/$tarball"
     printf '%s  %s\n' "$digest" "$tarball" | sha256sum -c -
     tar xzf "$tarball"
     cd "$src"

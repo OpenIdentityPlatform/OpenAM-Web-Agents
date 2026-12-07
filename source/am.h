@@ -338,6 +338,10 @@ void am_restart_workers();
 int am_log_init(int id);
 void am_log_shutdown(int id);
 int am_log_cleanup(int id);
+#if defined(SOLARIS) || (defined(UNIT_TEST) && !defined(_WIN32))
+#define AM_LOG_EXTERNAL_ROTATION (-2)
+int am_log_rotate_external(const char *file_name);
+#endif
 void am_log_register_instance(unsigned long instance_id, const char *debug_log, int log_level, int log_size,
         const char *audit_log, int audit_level, int audit_size, const char *config_file);
 

@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifndef UTILITY_H
@@ -275,7 +276,8 @@ char *am_strrstr(const char *str, const char *search);
 
 int compare_property(const char *line, const char *property);
 
-int am_make_path(const char *path, uid_t* uid, gid_t* gid, void (*log)(const char *, ...));
+int am_make_path(const char *path, void (*log)(const char *, ...));
+int am_make_instance_path(const char *path, am_bool_t change_owner, void (*log)(const char *, ...));
 int am_delete_file(const char *fn);
 int am_delete_directory(const char *path);
 

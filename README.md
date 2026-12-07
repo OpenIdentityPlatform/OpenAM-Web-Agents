@@ -104,6 +104,14 @@ sh ci/build-apache.sh apache24 x64
 
 For x86, omit `/usr/bin/amd64` from the start of `PATH` and pass `x86` to the script. The ZIP is in `build/`.
 
+#### Externally managed log rotation on Solaris
+
+When Apache can write an administrator-owned ZFS log and lacks permission to create hard links or read its ACL, schedule `agentadmin --rotate-log /absolute/path/to/agent.log` under the log owner's account. To enable the mode for that log, set `com.sun.identity.agents.config.debug.file.size` for debug logs or `com.sun.identity.agents.config.local.log.size` for audit logs to `-2` in the local Apache agent bootstrap file and restart Apache. The bootstrap setting also applies to agents with a centralized profile.
+
+Before enabling it, provision a regular active log with its desired group and ACL. Apache needs access to append to the file and read its attributes. The collector needs read access. The log owner must own the containing directory and be able to create files and preserve the log's group there. Give Apache and the collector traversal access and keep directory changes under the owner's control. Schedule the command for each explicit log path and use the same command for subsequent rotations.
+
+The rotator installs a new active file with the same group and ACL, and publishes the original file as the next available `log.N`. An interrupted rotation is recovered on the next invocation. An empty active file is skipped after recovery.
+
 ### Run the unit tests separately
 
 Run `make check` on Linux or macOS, or `gmake check` in the Solaris build environment. For a 32-bit build, add `64=` to the command. The target builds the test binary in `build/unit/` and starts a local OpenAM test fixture with Python 3.
