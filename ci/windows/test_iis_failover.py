@@ -117,8 +117,9 @@ def is_suspended(pid):
 
 
 def configure_agent(conf, front, primary, alternate):
+    repository_mode = "com.sun.identity.agents.config.repository.location"
     options = {
-        "com.sun.identity.agents.config.repository.location": "local",
+        repository_mode: "local",
         "com.sun.identity.agents.config.naming.url": f"{primary} {alternate}",
         "com.sun.identity.agents.config.debug.level": "all",
         "com.sun.identity.agents.config.notenforced.url[0]": f"{front}/probe.txt",
@@ -132,10 +133,12 @@ def configure_agent(conf, front, primary, alternate):
         "com.forgerock.agents.init.retry.max": "1",
         "com.forgerock.agents.init.retry.wait": "1",
     }
-    bootstrap = conf.read_text(encoding="ascii").splitlines()
-    retained = [line for line in bootstrap if line.partition("=")[0].strip() not in options]
-    conf.write_text("\n".join(retained + [f"{key} = {value}" for key, value in options.items()]) + "\n",
-                    encoding="ascii")
+    original = conf.read_text(encoding="ascii").splitlines()
+    bootstrap = [line for line in original if line.partition("=")[0].strip() not in options]
+    # The parser reads local-only properties after the repository mode.
+    bootstrap.insert(0, f"{repository_mode} = {options.pop(repository_mode)}")
+    bootstrap.extend(f"{key} = {value}" for key, value in options.items())
+    conf.write_text("\n".join(bootstrap) + "\n", encoding="ascii")
 
 
 def verify_takeover(appcmd, pools, front, debug, primary_state, primary, alternate):
@@ -144,7 +147,8 @@ def verify_takeover(appcmd, pools, front, debug, primary_state, primary, alterna
     root_pid = command(appcmd, "list", "wp", f"/apppool.name:{pools[0]}", "/text:WP.NAME")
     if not root_pid.isdecimal():
         raise AssertionError(f"Expected a single root worker PID, got {root_pid!r}")
-    root = rf"\[{root_pid}:\d+\]"
+    # The agent logs the thread ID before the process ID.
+    root = rf"\[\d+:{root_pid}\]"
     validator = r"url_validator_worker\(\):"
     wait_for_log(debug, rf"{root}.*{validator} continue with {re.escape(primary)}")
 
@@ -152,7 +156,7 @@ def verify_takeover(appcmd, pools, front, debug, primary_state, primary, alterna
     child_pid = command(appcmd, "list", "wp", f"/apppool.name:{pools[1]}", "/text:WP.NAME")
     if not child_pid.isdecimal() or child_pid == root_pid:
         raise AssertionError(f"Expected a distinct child worker PID, got {child_pid!r}")
-    child = rf"\[{child_pid}:\d+\]"
+    child = rf"\[\d+:{child_pid}\]"
     print(f"IIS worker PIDs are root {root_pid} and child {child_pid}", flush=True)
 
     # Reset IIS inactivity, then open a primary probe shortly before its idle timeout.
@@ -210,6 +214,7 @@ def run_test(archive, directory, primary_state, primary, alternate, password):
         for pool in pools:
             command(appcmd, "add", "apppool", f"/name:{pool}", "/managedRuntimeVersion:",
                     "/processModel.identityType:ApplicationPoolIdentity",
+                    "/recycling.disallowRotationOnConfigChange:true",
                     "/recycling.periodicRestart.time:00:00:00")
             for path in (www, agent / "lib"):
                 command("icacls", path, "/grant", f"IIS AppPool\\{pool}:(OI)(CI)(RX)")
@@ -232,8 +237,10 @@ def run_test(archive, directory, primary_state, primary, alternate, password):
             verify_takeover(appcmd, pools, front, debug, primary_state, primary, alternate)
         except Exception:
             if debug.is_file():
+                diagnostics = ("am_get_agent_config():", "OpenAMHttpModule():",
+                               "url_validator_worker():", "am_url_validate():")
                 for line in debug.read_text(errors="replace").splitlines()[-120:]:
-                    if "url_validator_worker():" in line or "am_url_validate():" in line:
+                    if any(marker in line for marker in diagnostics):
                         print(line, flush=True)
             raise
     finally:
