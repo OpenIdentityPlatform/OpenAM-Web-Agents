@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2015 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifndef LOG_H
@@ -89,6 +90,8 @@ char *log_header(int log_level, int *header_sz, const char *file, int line);
     do {\
         printf(format"\n", ##__VA_ARGS__);\
     } while (0)
+
+#define AM_LOG_WARNING AM_LOG_ERROR
 
 #endif /* INTEGRATION_TEST */
 

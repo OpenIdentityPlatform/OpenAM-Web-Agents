@@ -200,58 +200,6 @@ static void reset_locks(void *cbdata, void *p) {
 
 }
 
-/*
- * next/prev power of 2 for a uint32
- *
- * (taken from https://graphics.stanford.edu/~seander/bithacks.html)
- *
- */
-uint32_t next_pow_2(uint32_t v) {
-
-    v--;
-    v |= v >> 1;
-    v |= v >> 2;
-    v |= v >> 4;
-    v |= v >> 8;
-    v |= v >> 16;
-    v++;
-
-    return v;
-
-}
-
-uint32_t prev_pow_2(uint32_t v) {
-    if (v & (v - 1))
-        return next_pow_2(v) >> 1;
-    return v;
-}
-
-/*
- * the agent cache memory size can be constrained by the AGENT_CACHE_SIZE environment variable
- *
- */
-uint32_t cache_memory_size() {
-
-    static const char                      *thisfunc = "cache_memory_size():";
-
-    char                                   *env = getenv("AM_MAX_SESSION_CACHE_SIZE");
-
-    if (env) {
-        char                               *endp = 0;
-        uint32_t                            v = strtoul(env, &endp, 0);
-
-        if (env < endp && *endp == '\0' && 0 < v && v < MAX_CACHE_MEMORY_SZ) {
-            /* whole string is digits (dec, hex or octal) not 0 and less than our hard max */
-
-            return next_pow_2(v);
-        }
-        AM_LOG_DEBUG(0, "%s cache size spec %s not used", thisfunc, LOGEMPTY(env));
-    }
-
-    return MAX_CACHE_MEMORY_SZ;
-
-}
-
 int cache_initialise(int id) {
     int rv;
     uint32_t sz = cache_memory_size();

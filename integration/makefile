@@ -1,3 +1,4 @@
+# Portions Copyright 2026 3A Systems, LLC.
 
 SRC = ../source
 
@@ -16,7 +17,7 @@ alloc: test_alloc.c alloc.o share.o shared.o
 rwlock: test_rwlock.c rwlock.o
 	$(CC) $(CFLAGS) -o rwlock test_rwlock.c rwlock.o $(LDFLAGS)
 
-agent_cache.o: $(SRC)/agent_cache.h share.o alloc.o rwlock.o
+agent_cache.o: $(SRC)/agent_cache.c $(SRC)/agent_cache.h share.o alloc.o rwlock.o
 	$(CC) -c $(CFLAGS) $(SRC)/agent_cache.c
 
 alloc.o: $(SRC)/alloc.h $(SRC)/alloc.c share.o 
@@ -30,6 +31,8 @@ share.o: $(SRC)/share.h $(SRC)/share.c
 
 shared.o: $(SRC)/shared.c
 	$(CC) -c $(CFLAGS) $(SRC)/shared.c
+
+agent_cache.o alloc.o share.o shared.o: $(SRC)/log.h
 
 all: cache alloc rwlock
 
