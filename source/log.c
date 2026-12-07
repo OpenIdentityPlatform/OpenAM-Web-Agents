@@ -742,7 +742,8 @@ static int log_restore_pending(const struct log_rotation *rotation) {
     return log_remove_pending(rotation);
 }
 
-static int log_pending_is_archived(const struct log_rotation *rotation, const struct stat *pending) {
+static int log_pending_is_archived(const struct log_rotation *rotation, const struct stat *pending,
+        am_bool_t has_probe) {
     const size_t length = strlen(rotation->name);
     char candidate[LOG_ARCHIVE_NAME_SIZE];
     struct dirent *entry;
@@ -763,19 +764,19 @@ static int log_pending_is_archived(const struct log_rotation *rotation, const st
         }
         if (fstatat(rotation->parent, candidate, &archive, AT_SYMLINK_NOFOLLOW) == 0) {
             if (log_same_file(&archive, pending)) return 1;
-        } else if (errno != ENOENT) {
+        } else if (errno != ENOENT && !(has_probe && (errno == EACCES || errno == EPERM))) {
             return -1;
         }
     } else if (errno != ENOENT) {
         return -1;
     }
 
-    /* Maintenance may have renumbered an archive. Older entries may have no candidate. */
-    if (pending->st_nlink <= 1) return 0;
+    /* A link outside staging may already belong to a numbered archive. */
+    if (pending->st_nlink <= (has_probe ? 2 : 1)) return 0;
     fd = openat(rotation->parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd == -1) {
-        /* Search-only directories still support the candidate lookup above. */
-        return size >= 0 && (errno == EACCES || errno == EPERM) ? 0 : -1;
+        /* A probe rules out previous publication by the agent. A candidate can be checked by name. */
+        return (has_probe || size >= 0) && (errno == EACCES || errno == EPERM) ? 0 : -1;
     }
     dir = fdopendir(fd);
     if (dir == NULL) {
@@ -797,7 +798,8 @@ static int log_pending_is_archived(const struct log_rotation *rotation, const st
         suffix = entry->d_name + length + 1;
         if (*suffix < '1' || *suffix > '9' || suffix[strspn(suffix, "0123456789")] != '\0') continue;
         if (fstatat(rotation->parent, entry->d_name, &archive, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT) continue;
+            /* A matching probe is readable; an inaccessible inode cannot be the pending file. */
+            if (errno == ENOENT || (has_probe && (errno == EACCES || errno == EPERM))) continue;
             result = -1;
             break;
         }
@@ -829,7 +831,8 @@ static int log_remove_reservation(const struct log_rotation *rotation, const str
 /* A pending entry keeps the original inode or symlink reachable until publication. */
 static int log_recover_rotation(const struct log_rotation *rotation) {
     struct stat pending, active, probe;
-    int reservation, published = 0;
+    int reservation, published;
+    am_bool_t has_probe;
 
     /* A copy is published before truncation, so only its private link needs recovery. */
     if (log_remove_staged(rotation, "copy") != 0 || log_remove_staged(rotation, "archive-next") != 0) return -1;
@@ -846,17 +849,22 @@ static int log_recover_rotation(const struct log_rotation *rotation) {
             log_same_file(&pending, &active)) {
         return log_remove_pending(rotation);
     }
-    /* A matching probe means the original entry was moved and publication has not started. */
-    if (fstatat(rotation->staging, "probe", &probe, AT_SYMLINK_NOFOLLOW) == 0) {
+    /* A matching probe means the agent has not started publication. */
+    has_probe = fstatat(rotation->staging, "probe", &probe, AT_SYMLINK_NOFOLLOW) == 0;
+    if (has_probe) {
         if (!log_same_file(&pending, &probe)) {
             return log_restore_pending(rotation);
         }
-    } else {
-        if (errno != ENOENT) return -1;
-        published = log_pending_is_archived(rotation, &pending);
-        if (published < 0) return -1;
+    } else if (errno != ENOENT) {
+        return -1;
     }
-    if (published || log_publish_staged(rotation, "pending", &pending) == 0) {
+    published = log_pending_is_archived(rotation, &pending, has_probe);
+    if (published < 0) return -1;
+    if (published) {
+        if (log_remove_pending(rotation) != 0) return -1;
+        return has_probe ? log_remove_staged(rotation, "probe") : 0;
+    }
+    if (log_publish_staged(rotation, "pending", &pending) == 0) {
         return log_remove_pending(rotation);
     }
     /* If the archive cannot be published, retry from the active name when it is still free. */
@@ -877,28 +885,42 @@ static void log_recover_pending(const char *file_name) {
 #if defined(SOLARIS) || defined(UNIT_TEST)
 static int log_copy_permissions(int reader, int archive, const struct stat *snapshot) {
     struct stat target;
+    int result;
 #ifdef SOLARIS
     acl_t *acl = NULL;
-    int result, error;
+    int error;
+
+    /* Copy the Solaris ACL, including a trivial ACL that replaces inherited entries. */
+    if (facl_get(reader, 0, &acl) != 0) {
+        if (errno != EACCES && errno != EPERM) return -1;
+        /* Replace inherited entries when the source ACL is unreadable. */
+        ace_t owner = {
+            .a_who = (uid_t) -1,
+            .a_access_mask = ACE_READ_DATA | ACE_WRITE_DATA | ACE_APPEND_DATA |
+                    ACE_READ_ATTRIBUTES | ACE_READ_ACL,
+            .a_flags = ACE_OWNER,
+            .a_type = ACE_ACCESS_ALLOWED_ACE_TYPE
+        };
+        return facl(archive, ACE_SETACL, 1, &owner);
+    }
 #else
     (void) reader;
 #endif
 
-    if (fstat(archive, &target) != 0 ||
-            (target.st_gid != snapshot->st_gid && fchown(archive, (uid_t) -1, snapshot->st_gid) != 0)) {
-        return -1;
+    result = fstat(archive, &target);
+    if (result == 0 && target.st_gid != snapshot->st_gid) {
+        result = fchown(archive, (uid_t) -1, snapshot->st_gid);
     }
 #ifdef SOLARIS
-    /* Copy the Solaris ACL, including a trivial ACL that replaces inherited entries. */
-    if (facl_get(reader, 0, &acl) != 0) return -1;
     if (acl != NULL) {
-        result = facl_set(archive, acl);
+        if (result == 0) result = facl_set(archive, acl);
         error = errno;
         acl_free(acl);
         errno = error;
         return result;
     }
 #endif
+    if (result != 0) return -1;
     return fchmod(archive, snapshot->st_mode & 0777);
 }
 
@@ -935,8 +957,8 @@ static int log_rotate_copy(const struct log_rotation *rotation, int source, cons
 
     archive = openat(rotation->staging, "copy", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (archive == -1) goto done;
-    if (log_copy_snapshot(reader, archive, snapshot->st_size) != 0 ||
-            log_copy_permissions(reader, archive, snapshot) != 0 || fsync(archive) != 0) goto done;
+    if (log_copy_permissions(reader, archive, snapshot) != 0 ||
+            log_copy_snapshot(reader, archive, snapshot->st_size) != 0 || fsync(archive) != 0) goto done;
     /* Copy and truncate requires one writer. Keep the active file if it changed during rotation. */
     if (log_check_copy_source(rotation, source, snapshot) != 0 ||
             log_publish_staged(rotation, "copy", NULL) != 0 ||

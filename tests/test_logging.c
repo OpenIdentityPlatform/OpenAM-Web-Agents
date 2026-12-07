@@ -156,7 +156,7 @@ static void verify_log_rotation_failure(int marker_instance, const char *seed, s
     free(data);
     am_delete_file(active);
 }
-enum log_rotation_state { LOG_RESERVED, LOG_PENDING, LOG_PUBLISHED, LOG_RENUMBERED };
+enum log_rotation_state { LOG_RESERVED, LOG_PENDING, LOG_PUBLISHED, LOG_RENUMBERED, LOG_PRELINKED };
 
 static void verify_log_rotation_recovery(int instance, enum log_rotation_state state, am_bool_t search_only) {
     const char previous[] = "previous archive";
@@ -191,13 +191,16 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
         assert_int_equal(link(active, probe), 0);
     } else {
         assert_int_equal(write_file(staged, pending, sizeof (pending) - 1), sizeof (pending) - 1);
-        if (state == LOG_PUBLISHED || state == LOG_RENUMBERED) {
+        if (state == LOG_PUBLISHED || state == LOG_RENUMBERED || state == LOG_PRELINKED) {
             char published_archive[sizeof (archive)];
-            /* Retention freed .1 and may have moved the published archive from .2 to .3. */
             snprintf(published_archive, sizeof (published_archive), "%s.%d", active,
                     state == LOG_RENUMBERED ? 3 : 2);
             assert_int_equal(link(staged, published_archive), 0);
-            if (search_only || state == LOG_RENUMBERED) {
+            if (state == LOG_PRELINKED) {
+                /* Maintenance linked the active inode before rotation moved it into staging. */
+                assert_int_equal(link(staged, probe), 0);
+            } else if (search_only || state == LOG_RENUMBERED) {
+                /* The worker recorded .2 before retention possibly moved it to .3. */
                 assert_int_equal(symlink("debug.2", candidate), 0);
             }
         } else {
@@ -399,6 +402,7 @@ void test_logging(void **state) {
     verify_log_rotation_recovery(instance + 8, LOG_PENDING, AM_TRUE);
 #endif
     verify_log_rotation_recovery(instance + 9, LOG_RENUMBERED, AM_FALSE);
+    verify_log_rotation_recovery(instance + 10, LOG_PRELINKED, AM_FALSE);
     verify_log_copy_recovery(instance + 7);
 #endif
 
