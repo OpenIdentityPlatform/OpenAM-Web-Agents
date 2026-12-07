@@ -156,23 +156,27 @@ static void verify_log_rotation_failure(int marker_instance, const char *seed, s
     free(data);
     am_delete_file(active);
 }
-enum log_rotation_state { LOG_RESERVED, LOG_PENDING, LOG_PUBLISHED };
+enum log_rotation_state { LOG_RESERVED, LOG_PENDING, LOG_PUBLISHED, LOG_RENUMBERED };
 
 static void verify_log_rotation_recovery(int instance, enum log_rotation_state state, am_bool_t search_only) {
     const char previous[] = "previous archive";
     const char pending[] = "records from an interrupted rotation";
-    char root[64], stage[192], active[96], staged[224], probe[224], reservation[224], candidate[224];
+    const int log_size = 5 * 1024 * 1024;
+    am_bool_t rotate_after_recovery = state == LOG_PENDING && search_only;
+    char root[64], directory[80], stage[192], active[96];
+    char staged[224], probe[224], reservation[224], candidate[224];
     char archive[sizeof (active) + 2];
     struct stat status;
     char *data;
 
     uuid(root, sizeof (root));
-    snprintf(stage, sizeof (stage), "%s/.openam-rotation-%lu/debug", root, (unsigned long) geteuid());
+    snprintf(directory, sizeof (directory), "%s/logs", root);
+    snprintf(stage, sizeof (stage), "%s/.openam-rotation-%lu/debug", directory, (unsigned long) geteuid());
     snprintf(staged, sizeof (staged), "%s/pending", stage);
     snprintf(probe, sizeof (probe), "%s/probe", stage);
     snprintf(reservation, sizeof (reservation), "%s/reservation", stage);
     snprintf(candidate, sizeof (candidate), "%s/archive", stage);
-    snprintf(active, sizeof (active), "%s/debug", root);
+    snprintf(active, sizeof (active), "%s/debug", directory);
     snprintf(archive, sizeof (archive), "%s.1", active);
     assert_int_equal(am_make_path(stage, NULL), 0);
     assert_int_equal(chmod(stage, 0700), 0);
@@ -187,14 +191,14 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
         assert_int_equal(link(active, probe), 0);
     } else {
         assert_int_equal(write_file(staged, pending, sizeof (pending) - 1), sizeof (pending) - 1);
-        if (state == LOG_PUBLISHED) {
+        if (state == LOG_PUBLISHED || state == LOG_RENUMBERED) {
             char published_archive[sizeof (archive)];
-            /* An earlier archive may have been removed after the process stopped. */
-            snprintf(published_archive, sizeof (published_archive), "%s.2", active);
+            /* Retention freed .1 and may have moved the published archive from .2 to .3. */
+            snprintf(published_archive, sizeof (published_archive), "%s.%d", active,
+                    state == LOG_RENUMBERED ? 3 : 2);
             assert_int_equal(link(staged, published_archive), 0);
-            if (search_only) {
+            if (search_only || state == LOG_RENUMBERED) {
                 assert_int_equal(symlink("debug.2", candidate), 0);
-                assert_int_equal(chmod(root, 0300), 0);
             }
         } else {
             assert_int_equal(write_file(archive, previous, sizeof (previous) - 1), sizeof (previous) - 1);
@@ -202,10 +206,27 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
         }
     }
 
-    am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, 0,
+    if (rotate_after_recovery) {
+        char backup[sizeof (active)];
+        int fd;
+
+        /* This link predates rotation. A replacement active log is already full. */
+        snprintf(backup, sizeof (backup), "%s/backup", root);
+        assert_int_equal(link(staged, backup), 0);
+        fd = open(active, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert_true(fd >= 0);
+        assert_int_equal(ftruncate(fd, log_size), 0);
+        assert_int_equal(close(fd), 0);
+    }
+    if (search_only) assert_int_equal(chmod(directory, 0300), 0);
+    am_log_register_instance(instance, active, AM_LOG_LEVEL_DEBUG, rotate_after_recovery ? log_size : 0,
             "temp-audit.log", 0, 0, "temp-agent.conf");
-    data = wait_for_log_marker(instance, active, "AFTER RESTART");
-    if (search_only) assert_int_equal(chmod(root, 0700), 0);
+    if (rotate_after_recovery) {
+        data = wait_for_log_marker(AM_DEFAULT_AGENT_ID, "temp-debug.log", "ROTATION AFTER RECOVERY");
+    } else {
+        data = wait_for_log_marker(instance, active, "AFTER RESTART");
+    }
+    if (search_only) assert_int_equal(chmod(directory, 0700), 0);
     if (state == LOG_RESERVED) assert_non_null(strstr(data, pending));
     free(data);
     if (state == LOG_PENDING) {
@@ -216,7 +237,7 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
     } else {
         assert_false(file_exists(archive));
     }
-    snprintf(archive, sizeof (archive), "%s.2", active);
+    snprintf(archive, sizeof (archive), "%s.%d", active, state == LOG_RENUMBERED ? 3 : 2);
     if (state != LOG_RESERVED) {
         data = load_file(archive, NULL);
         assert_non_null(data);
@@ -230,8 +251,13 @@ static void verify_log_rotation_recovery(int instance, enum log_rotation_state s
     assert_false(file_exists(reservation));
     assert_int_equal(lstat(candidate, &status), -1);
     assert_int_equal(errno, ENOENT);
-    snprintf(archive, sizeof (archive), "%s.3", active);
-    assert_false(file_exists(archive));
+    snprintf(archive, sizeof (archive), "%s.%d", active, state == LOG_RENUMBERED ? 2 : 3);
+    if (rotate_after_recovery) {
+        assert_int_equal(stat(archive, &status), 0);
+        assert_true(status.st_size > log_size);
+    } else {
+        assert_false(file_exists(archive));
+    }
     assert_int_equal(am_delete_directory(root), 0);
 }
 
@@ -370,7 +396,9 @@ void test_logging(void **state) {
     verify_log_rotation_recovery(instance + 5, LOG_PUBLISHED, AM_FALSE);
 #if defined(O_SEARCH) || defined(O_PATH)
     verify_log_rotation_recovery(instance + 6, LOG_PUBLISHED, AM_TRUE);
+    verify_log_rotation_recovery(instance + 8, LOG_PENDING, AM_TRUE);
 #endif
+    verify_log_rotation_recovery(instance + 9, LOG_RENUMBERED, AM_FALSE);
     verify_log_copy_recovery(instance + 7);
 #endif
 

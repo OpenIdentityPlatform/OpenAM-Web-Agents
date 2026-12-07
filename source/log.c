@@ -716,9 +716,12 @@ static int log_publish_staged(const struct log_rotation *rotation, const char *s
 
     for (unsigned int idx = 1; idx != 0; ++idx) {
         if (log_archive_name(archive_name, sizeof (archive_name), rotation->name, idx) != 0) return -1;
-        /* Record the candidate before publishing pending so recovery can look it up by name. */
-        if (staged != NULL && (log_remove_staged(rotation, "archive") != 0 ||
-                symlinkat(archive_name, rotation->staging, "archive") != 0)) return -1;
+        if (staged != NULL) {
+            /* Keep proof that publication has not started until the first candidate is recorded. */
+            if (symlinkat(archive_name, rotation->staging, "archive-next") != 0 ||
+                    renameat(rotation->staging, "archive-next", rotation->staging, "archive") != 0 ||
+                    (idx == 1 && log_remove_staged(rotation, "probe") != 0)) return -1;
+        }
         if (linkat(rotation->staging, staged_name, rotation->parent, archive_name, 0) == 0) return 0;
         if (errno != EEXIST) return -1;
         /* A process may have published this inode before it could remove the pending name. */
@@ -758,17 +761,22 @@ static int log_pending_is_archived(const struct log_rotation *rotation, const st
             errno = EINVAL;
             return -1;
         }
-        if (fstatat(rotation->parent, candidate, &archive, AT_SYMLINK_NOFOLLOW) != 0) {
-            return errno == ENOENT ? 0 : -1;
+        if (fstatat(rotation->parent, candidate, &archive, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (log_same_file(&archive, pending)) return 1;
+        } else if (errno != ENOENT) {
+            return -1;
         }
-        return log_same_file(&archive, pending);
+    } else if (errno != ENOENT) {
+        return -1;
     }
 
-    /* Older pending entries have no recorded candidate. */
-    if (errno != ENOENT) return -1;
+    /* Maintenance may have renumbered an archive. Older entries may have no candidate. */
     if (pending->st_nlink <= 1) return 0;
     fd = openat(rotation->parent, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd == -1) return -1;
+    if (fd == -1) {
+        /* Search-only directories still support the candidate lookup above. */
+        return size >= 0 && (errno == EACCES || errno == EPERM) ? 0 : -1;
+    }
     dir = fdopendir(fd);
     if (dir == NULL) {
         error = errno;
@@ -821,10 +829,10 @@ static int log_remove_reservation(const struct log_rotation *rotation, const str
 /* A pending entry keeps the original inode or symlink reachable until publication. */
 static int log_recover_rotation(const struct log_rotation *rotation) {
     struct stat pending, active, probe;
-    int reservation, published;
+    int reservation, published = 0;
 
     /* A copy is published before truncation, so only its private link needs recovery. */
-    if (log_remove_staged(rotation, "copy") != 0) return -1;
+    if (log_remove_staged(rotation, "copy") != 0 || log_remove_staged(rotation, "archive-next") != 0) return -1;
     if (fstatat(rotation->staging, "pending", &pending, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno != ENOENT || log_remove_reservation(rotation, NULL) != 0) return -1;
         if (log_remove_staged(rotation, "archive") != 0) return -1;
@@ -838,18 +846,16 @@ static int log_recover_rotation(const struct log_rotation *rotation) {
             log_same_file(&pending, &active)) {
         return log_remove_pending(rotation);
     }
-    /* A worker interrupted before validating its rename leaves the preflight inode here. */
+    /* A matching probe means the original entry was moved and publication has not started. */
     if (fstatat(rotation->staging, "probe", &probe, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!log_same_file(&pending, &probe)) {
             return log_restore_pending(rotation);
         }
-        if (unlinkat(rotation->staging, "probe", 0) != 0) return -1;
-        --pending.st_nlink;
-    } else if (errno != ENOENT) {
-        return -1;
+    } else {
+        if (errno != ENOENT) return -1;
+        published = log_pending_is_archived(rotation, &pending);
+        if (published < 0) return -1;
     }
-    published = log_pending_is_archived(rotation, &pending);
-    if (published < 0) return -1;
     if (published || log_publish_staged(rotation, "pending", &pending) == 0) {
         return log_remove_pending(rotation);
     }
@@ -1015,8 +1021,7 @@ static int log_rotate_staged(const char *file_name, int *file_handle, const stru
         error = errno;
     } else if (!log_same_file(&staged, &entry)) {
         error = EAGAIN;
-    } else if (unlinkat(rotation.staging, "reservation", 0) != 0 ||
-            unlinkat(rotation.staging, "probe", 0) != 0) {
+    } else if (unlinkat(rotation.staging, "reservation", 0) != 0) {
         error = errno;
     } else if (log_publish_staged(&rotation, "pending", &staged) == 0) {
         result = 0;
