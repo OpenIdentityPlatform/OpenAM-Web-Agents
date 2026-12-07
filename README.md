@@ -92,6 +92,14 @@ python ci/windows/build.py --target iis --arch x64
 
 For Apache, choose `apache22` or `apache24` and an architecture the host can run (`x86`, `x64`, or `arm64`). Both commands write the verified ZIP to `build/`.
 
+#### Upgrading the Windows shared objects
+
+Stop all IIS application pools using the agent, or stop the Apache service, before replacing the module. This releases the previous shared objects so the agent can recreate them with the current permissions. Keep the installation and its `log` directory under administrator control on a volume that supports Windows ACLs. On IIS, install the agent for each participating site with `agentadmin` so each of its application pools has an explicit inheritable grant on `log`. If you add a pool to an already installed site, grant access to `log` and the site's instance directory with `agentadmin --o` and the `IIS APPPOOL\PoolName` account. When upgrading an existing IIS installation, reapply each participating pool's grant on `log` using the updated `agentadmin --o`. This replaces the earlier full-control grant with the file access required by the worker. Grant the pools of each site access to its `instances\agent_N` directory using the same command. Then remove any explicit pool grants left by the old installer on the shared `instances` directory so they stop propagating across sites. Preserve administrator and system access. Start the participating pools after applying the grants.
+
+Each IIS worker writes its own debug and local audit records. Writers targeting the same file serialize writes and rotation. During shutdown a worker drains writable destinations and skips files that stay locked past the one-second wait budget. URL validation and remote audit processing require a pool that can read the instance's `agent.conf`.
+
+When the agent starts, it discards leftover shared-memory files under `log` after obtaining the initialization mutex. If a leftover file cannot be removed and its permissions differ from the current policy, stop the participating pools or service and have an administrator remove that file before restarting.
+
 ### Apache on Oracle Solaris 11.4
 
 Install GCC 14 and the packages listed in the [Solaris build workflow](.github/workflows/solaris.yml). Use GNU make and the Solaris linker. For x86-64, run the following commands in a fresh shell.

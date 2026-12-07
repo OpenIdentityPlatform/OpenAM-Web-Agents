@@ -164,8 +164,11 @@ struct audit_worker_data {
 struct url_validator_worker_data {
     unsigned long instance_id;
     uint64_t last;
+    uint64_t generation;
+#ifdef _WIN32
+    uint32_t lease_token;
+#endif
     int url_index;
-    int running;
     char *config_path;
 };
 
@@ -281,7 +284,7 @@ int am_make_instance_path(const char *path, am_bool_t change_owner, void (*log)(
 int am_delete_file(const char *fn);
 int am_delete_directory(const char *path);
 
-int get_valid_url_index(unsigned long instance_id);
+int get_valid_url_index(unsigned long instance_id, const am_config_t *config);
 
 int get_ttl_value(struct am_namevalue *session, const char *name, int def, int value_in_minutes);
 
@@ -304,6 +307,17 @@ int am_add_remote_audit_entry(unsigned long instance_id, const char *agent_token
         const char *user_token, const char *format, ...);
 
 int am_url_validator_init();
+uint64_t am_url_validator_now(void);
+int am_url_validator_list(struct url_validator_worker_data *list);
+int am_url_validator_claim(struct url_validator_worker_data *worker);
+void am_url_validator_publish(const struct url_validator_worker_data *worker,
+        const am_config_t *config, int index);
+void am_url_validator_release(const struct url_validator_worker_data *worker);
+#ifdef _WIN32
+int am_url_validator_begin_probe(const struct url_validator_worker_data *worker);
+void am_url_validator_stop(void);
+void am_url_validator_release_instances(void);
+#endif
 void am_url_validator_shutdown();
 
 int am_scope_to_num(const char *scope);

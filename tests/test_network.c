@@ -144,6 +144,47 @@ void test_receive_timeout_before_response(void **state) {
     check_receive_status("timeout", AM_ETIMEDOUT, 0);
 }
 
+void test_url_probe_deadline(void **state) {
+#ifdef _WIN32
+    const char *receive_url = getenv("AM_TEST_RECEIVE_URL");
+    const char *healthy_url = getenv("AM_TEST_OPENAM_URL");
+    am_net_options_t options = test_net_options();
+    char *slow_url = NULL;
+    char *named_url = NULL;
+    int httpcode = 0;
+
+    if (receive_url == NULL || healthy_url == NULL) skip();
+    am_asprintf(&slow_url, "%s/timeout", receive_url);
+    assert_non_null(slow_url);
+    const char *loopback = strstr(healthy_url, "://127.0.0.1:");
+    if (loopback != NULL) {
+        am_asprintf(&named_url, "%.*s://localhost%s", (int) (loopback - healthy_url),
+                healthy_url, loopback + strlen("://127.0.0.1"));
+        assert_non_null(named_url);
+        healthy_url = named_url;
+    }
+    options.cert_trust = AM_TRUE;
+
+    am_net_init();
+    uint64_t start = GetTickCount64();
+    options.deadline_ms = start + 500;
+    int slow_status = am_url_validate(0, slow_url, &options, &httpcode);
+    uint64_t elapsed = GetTickCount64() - start;
+    options.deadline_ms = GetTickCount64() + 3000;
+    int healthy_status = am_url_validate(0, healthy_url, &options, &httpcode);
+    am_net_shutdown();
+    am_net_init_ssl_reset();
+    AM_FREE(slow_url, named_url);
+
+    assert_int_equal(slow_status, AM_ETIMEDOUT);
+    assert_true(elapsed < 3000);
+    assert_int_equal(healthy_status, AM_SUCCESS);
+    assert_int_equal(httpcode, 200);
+#else
+    skip();
+#endif
+}
+
 void test_receive_complete_response_before_close(void **state) {
     check_receive_status("complete", AM_SUCCESS, 200);
 }

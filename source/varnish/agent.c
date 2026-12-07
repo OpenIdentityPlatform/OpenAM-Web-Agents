@@ -555,14 +555,15 @@ static am_status_t set_custom_response(am_request_t *ar, const char *text, const
 static ssize_t v1f_read_internal(const struct vrt_ctx *ctx, struct http_conn *htc, void *d, ssize_t len) {
     ssize_t i;
     unsigned char *p = d;
+    const char *pipeline = htc->pipeline_b;
     size_t l = 0;
 
-    if (htc->pipeline_b) {
-        l = htc->pipeline_e - htc->pipeline_b;
+    if (pipeline != NULL) {
+        l = htc->pipeline_e - pipeline;
         if (l > len) {
             l = len;
         }
-        memcpy(p, htc->pipeline_b, l);
+        memcpy(p, pipeline, l);
         p += l;
         len -= l;
         htc->pipeline_b += l;

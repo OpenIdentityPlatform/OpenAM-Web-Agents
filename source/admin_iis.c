@@ -46,7 +46,12 @@
 #define AM_IIS_MODULE_NAME64 AM_IIS_MODULE_NAME L"64"
 
 static BOOL add_to_modules(IAppHostWritableAdminManager* manager, BSTR config_path, const char* siteid);
-static char *get_site_application_pool(const char *site_id);
+struct iis_pool_name {
+    char *name;
+    struct iis_pool_name *next;
+};
+
+static char *get_site_application_pool(const char *site_id, struct iis_pool_name **pools);
 static char *get_property_value_byname(IAppHostElement* ahe, VARIANT* value, BSTR name, VARTYPE type);
 
 typedef void (WINAPI * GET_SYS_INFO)(LPSYSTEM_INFO);
@@ -138,7 +143,7 @@ static BOOL is_site_32bit(const char *site_id) {
     /* check if we are running on 32 or 64 bit Windows OS */
     BOOL win64bit = is_win64();
     /* get application pool name */
-    char *pool_name = get_site_application_pool(site_id);
+    char *pool_name = get_site_application_pool(site_id, NULL);
     if (ISINVALID(pool_name)) {
         /* error: default to TRUE on 32bit Windows as all application pools are 32bit, FALSE on 64bit */
         fprintf(stderr, "Failed to get application pool name for Site %s.\n", site_id);
@@ -1408,11 +1413,12 @@ int test_module(const char *siteid) {
 /**
  * Get site application pool name.
  */
-static char *get_site_application_pool(const char *site_id) {
+static char *get_site_application_pool(const char *site_id, struct iis_pool_name **pools) {
     IAppHostWritableAdminManager *admin_manager = NULL;
     IAppHostElement *root = NULL;
     IAppHostElementCollection *host_element_collection = NULL;
     HRESULT hresult;
+    BOOL found = FALSE;
     DWORD i, j, site_count = 0;
     static char app_pool[AM_URI_SIZE];
     memset(&app_pool[0], 0, sizeof (app_pool));
@@ -1425,7 +1431,7 @@ static char *get_site_application_pool(const char *site_id) {
         }
         hresult = IAppHostWritableAdminManager_GetAdminSection(admin_manager,
                 AM_IIS_SITES, AM_IIS_APPHOST, &root);
-        if (FAILED(hresult) || &root == NULL) {
+        if (FAILED(hresult) || root == NULL) {
             break;
         }
         hresult = IAppHostElement_get_Collection(root, &host_element_collection);
@@ -1436,7 +1442,7 @@ static char *get_site_application_pool(const char *site_id) {
         if (FAILED(hresult)) {
             break;
         }
-        for (i = 0; i < site_count; i++) {
+        for (i = 0; i < site_count && !found; i++) {
             IAppHostElement *site = NULL;
             VARIANT index, id_value;
             VariantInit(&index);
@@ -1449,10 +1455,11 @@ static char *get_site_application_pool(const char *site_id) {
                 if (id != NULL && strcmp(id, site_id) == 0) {
                     IAppHostElementCollection *site_element_collection = NULL;
                     DWORD app_count = 0;
+                    found = TRUE;
                     hresult = IAppHostElement_get_Collection(site, &site_element_collection);
                     if (SUCCEEDED(hresult) && site_element_collection != NULL &&
-                            SUCCEEDED(IAppHostElementCollection_get_Count(site_element_collection, &app_count))) {
-                        for (j = 0; j < app_count; j++) {
+                            SUCCEEDED(hresult = IAppHostElementCollection_get_Count(site_element_collection, &app_count))) {
+                        for (j = 0; j < app_count && SUCCEEDED(hresult); j++) {
                             IAppHostElement *app_element = NULL;
                             VARIANT app_index;
                             VariantInit(&app_index);
@@ -1468,12 +1475,36 @@ static char *get_site_application_pool(const char *site_id) {
                                 if (SUCCEEDED(hresult) && app_element_name != NULL &&
                                         wcscmp(app_element_name, L"application") == 0) {
                                     char *path_str = get_property_value_byname(app_element, &path_value, AM_IIS_EPATH, VT_BSTR);
-                                    if (path_str != NULL && strcmp(path_str, "/") == 0) {
+                                    BOOL is_root = path_str != NULL && strcmp(path_str, "/") == 0;
+                                    /* The bitness check uses the root application's pool.
+                                     * ACL setup also needs pools for child applications
+                                     * because they can run under different identities.
+                                     * The caller owns the collected names and list nodes. */
+                                    if (pools != NULL || is_root) {
                                         char *pool_str = get_property_value_byname(app_element, &app_pool_value, AM_IIS_EPOOL, VT_BSTR);
-                                        if (pool_str != NULL) {
-                                            snprintf(app_pool, sizeof (app_pool), "IIS APPPOOL\\%s", pool_str);
-                                            free(pool_str);
+                                        if (ISVALID(pool_str)) {
+                                            if (is_root) {
+                                                snprintf(app_pool, sizeof(app_pool), "IIS APPPOOL\\%s", pool_str);
+                                            }
+                                            if (pools != NULL) {
+                                                struct iis_pool_name *entry = *pools;
+                                                while (entry != NULL && _stricmp(entry->name, pool_str) != 0) {
+                                                    entry = entry->next;
+                                                }
+                                                if (entry == NULL) {
+                                                    entry = malloc(sizeof(*entry));
+                                                    if (entry == NULL) {
+                                                        hresult = E_OUTOFMEMORY;
+                                                    } else {
+                                                        entry->name = pool_str;
+                                                        pool_str = NULL;
+                                                        entry->next = *pools;
+                                                        *pools = entry;
+                                                    }
+                                                }
+                                            }
                                         }
+                                        am_free(pool_str);
                                     }
                                     am_free(path_str);
                                 }
@@ -1508,6 +1539,7 @@ static char *get_site_application_pool(const char *site_id) {
 
     if (FAILED(hresult)) {
         show_windows_error(hr_to_winerror(hresult));
+        app_pool[0] = 0;
     }
 
     if (root != NULL) {
@@ -1519,21 +1551,19 @@ static char *get_site_application_pool(const char *site_id) {
 /**
  * Add directory ACL.
  */
-int add_directory_acl(char *site_id, char *directory, char *user) {
+static int add_account_directory_acl(char *directory, char *user, int shared_log) {
     PACL acl = NULL;
     DWORD rv;
     PACL directory_acl = NULL;
     PSECURITY_DESCRIPTOR directory_secd = NULL;
     EXPLICIT_ACCESS ea[1];
-    char *app_pool_name;
     int status = AM_ERROR;
 
     if (ISINVALID(directory)) {
         return AM_EINVAL;
     }
 
-    app_pool_name = ISVALID(site_id) ? get_site_application_pool(site_id) : user;
-    if (ISINVALID(app_pool_name)) {
+    if (ISINVALID(user)) {
         return AM_ERROR;
     }
 
@@ -1547,12 +1577,13 @@ int add_directory_acl(char *site_id, char *directory, char *user) {
     }
 
     ZeroMemory(&ea, sizeof (EXPLICIT_ACCESS));
-    ea[0].grfAccessPermissions = GENERIC_ALL;
-    ea[0].grfAccessMode = GRANT_ACCESS;
+    ea[0].grfAccessPermissions = shared_log ?
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_DELETE_CHILD : GENERIC_ALL;
+    ea[0].grfAccessMode = shared_log ? SET_ACCESS : GRANT_ACCESS;
     ea[0].grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
     ea[0].Trustee.TrusteeForm = TRUSTEE_IS_NAME;
     ea[0].Trustee.TrusteeType = TRUSTEE_IS_USER;
-    ea[0].Trustee.ptstrName = (LPTSTR) app_pool_name;
+    ea[0].Trustee.ptstrName = (LPTSTR) user;
 
     rv = SetEntriesInAcl(1, ea, directory_acl, &acl);
     if (rv == ERROR_SUCCESS) {
@@ -1567,6 +1598,28 @@ int add_directory_acl(char *site_id, char *directory, char *user) {
     }
     if (directory_secd != NULL) {
         LocalFree(directory_secd);
+    }
+    return status;
+}
+
+int add_directory_acl(char *site_id, char *directory, char *user, int shared_log) {
+    struct iis_pool_name *pools = NULL;
+    char *root_pool;
+    int status;
+    if (ISINVALID(site_id)) return add_account_directory_acl(directory, user, shared_log);
+
+    root_pool = get_site_application_pool(site_id, &pools);
+    status = ISVALID(root_pool) ? AM_SUCCESS : AM_ERROR;
+    while (pools != NULL) {
+        struct iis_pool_name *pool = pools;
+        char account[AM_URI_SIZE];
+        if (status == AM_SUCCESS) {
+            snprintf(account, sizeof(account), "IIS APPPOOL\\%s", pool->name);
+            status = add_account_directory_acl(directory, account, shared_log);
+        }
+        pools = pool->next;
+        free(pool->name);
+        free(pool);
     }
     return status;
 }
@@ -1599,7 +1652,7 @@ int remove_module() {
     return 0;
 }
 
-int add_directory_acl(char *site_id, char *directory, char *user) {
+int add_directory_acl(char *site_id, char *directory, char *user, int shared_log) {
     return 0;
 }
 

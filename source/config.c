@@ -167,7 +167,7 @@ struct am_instance_entry {
     unsigned long instance_id;
     char token[AM_MAX_TOKEN_LENGTH];
     char name[AM_HASH_TABLE_KEY_SIZE]; /* agent id */
-    char config[AM_PATH_SIZE]; /* config file name */
+    char config[AM_BOOTSTRAP_PATH_SIZE];
     struct offset_list data; /* agent configuration data */
     struct offset_list lh;
 };
@@ -1608,6 +1608,13 @@ int am_get_agent_config(unsigned long instance_id, const char *config_file, am_c
     if (instance_id == 0 || cnf == NULL || ISINVALID(config_file)) {
         return AM_EINVAL;
     }
+#ifdef _WIN32
+    if (strlen(config_file) >= AM_BOOTSTRAP_PATH_SIZE) {
+        AM_LOG_ERROR(instance_id, "%s bootstrap path exceeds %u bytes",
+                thisfunc, (unsigned) AM_BOOTSTRAP_PATH_SIZE - 1);
+        return AM_EINVAL;
+    }
+#endif
     if (conf == NULL) {
         AM_LOG_ERROR(instance_id, "%s unable to fetch agent configuration (shared memory error)",
                 thisfunc);
@@ -1794,8 +1801,20 @@ int am_get_agent_config_cache_or_local(unsigned long instance_id, const char *co
         return AM_EINVAL;
     }
 
+#ifdef _WIN32
+    am_bool_t iis = TO_BOOL(am_log_is_iis_worker());
+#endif
     do {
-        if (conf == NULL || am_shm_lock(conf) != AM_SUCCESS) break;
+        if (conf == NULL) break;
+#ifdef _WIN32
+        /* An IIS worker suspended during a cache lookup can still hold this mutex. */
+        if (iis) {
+            int lock_status = am_shm_lock_timeout(conf, 0);
+            if (lock_status == AM_ETIMEDOUT) break;
+            if (lock_status != AM_SUCCESS) return lock_status;
+        } else
+#endif
+            if (am_shm_lock(conf) != AM_SUCCESS) break;
 
         /* try to get instance configuration from cache */
 
@@ -1811,6 +1830,14 @@ int am_get_agent_config_cache_or_local(unsigned long instance_id, const char *co
             uint64_t ts = entry->ts;
             ts += (*cnf)->config_valid;
             if (difftime(time(NULL), ts) >= 0) {
+#ifdef _WIN32
+                if (iis) {
+                    /* Let request processing evict the cache entry and take the init mutex. */
+                    am_shm_unlock(conf);
+                    am_config_free(cnf);
+                    break;
+                }
+#endif
                 char tsc[32], tsu[32];
                 struct tm created, until;
                 localtime_r((const time_t *) &entry->ts, &created);
@@ -1848,7 +1875,7 @@ int am_get_agent_config_cache_or_local(unsigned long instance_id, const char *co
         return AM_SUCCESS;
     } while (0);
 
-    /* there is no cache entry for this instance or cache is not (yet) available - read it from a config_file */
+    /* A busy or unavailable cache can be bypassed using the instance's bootstrap file. */
 
     *cnf = am_get_config_file(instance_id, config_file);
     if (*cnf != NULL) {

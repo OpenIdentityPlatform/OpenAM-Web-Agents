@@ -41,6 +41,13 @@ typedef enum {
 #define AM_PATH_SIZE                256
 #endif
 
+#ifdef _WIN32
+/* IIS converts Win32 paths to UTF-8 before passing them to the agent. */
+#define AM_BOOTSTRAP_PATH_SIZE      (4 * MAX_PATH)
+#else
+#define AM_BOOTSTRAP_PATH_SIZE      AM_PATH_SIZE
+#endif
+
 #ifndef AM_HOST_SIZE
 #define AM_HOST_SIZE                256
 #endif
@@ -48,6 +55,9 @@ typedef enum {
 #ifndef AM_PROTO_SIZE
 #define AM_PROTO_SIZE               6
 #endif
+
+/* Maximum input accepted by parse_url, including scheme, host, port and path. */
+#define AM_URL_MAX_LENGTH (AM_PROTO_SIZE + AM_HOST_SIZE + 6 + AM_URI_SIZE)
 
 #ifndef AM_HASH_TABLE_KEY_SIZE
 #define AM_HASH_TABLE_KEY_SIZE      128
@@ -75,6 +85,10 @@ typedef enum {
 
 #ifndef AM_NET_POOL_TIMEOUT
 #define AM_NET_POOL_TIMEOUT         4 /* seconds */
+#endif
+
+#ifdef _WIN32
+#define AM_IIS_URL_PROBE_TIMEOUT_MS 90000
 #endif
 
 #ifndef AM_NET_CONNECT_TIMEOUT
@@ -324,6 +338,9 @@ int am_method_str_to_num(const char *method_str);
 
 int am_init(int id);
 int am_init_worker(int id);
+#ifdef _WIN32
+int am_init_iis_worker(int id);
+#endif
 int am_shutdown(int id);
 int am_shutdown_worker();
 am_status_t am_remove_shm_and_locks(int id, void (*log_cb)(void *arg, char *name, int error), void *cb_arg);
@@ -336,6 +353,10 @@ void am_cache_destroy();
 
 void am_restart_workers();
 int am_log_init(int id);
+#ifdef _WIN32
+int am_log_init_worker(int id, am_bool_t iis);
+int am_log_is_iis_worker(void);
+#endif
 void am_log_shutdown(int id);
 int am_log_cleanup(int id);
 #if defined(SOLARIS) || (defined(UNIT_TEST) && !defined(_WIN32))

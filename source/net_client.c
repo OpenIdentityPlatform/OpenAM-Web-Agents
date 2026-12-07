@@ -312,6 +312,9 @@ void am_net_options_create(am_config_t *conf, am_net_options_t *options, void (*
     options->local = conf->local;
     options->lb_enable = conf->lb_enable;
     options->net_timeout = conf->net_timeout;
+#ifdef _WIN32
+    options->deadline_ms = 0;
+#endif
     options->cert_trust = conf->cert_trust;
     options->keepalive = !conf->keepalive_disable;
     options->cert_key_pass_sz = conf->cert_key_pass_sz;
@@ -415,14 +418,161 @@ static int poll_with_interrupt(POLLFD fds[], int nfds, int msec) {
     return ev;
 }
 
-/**
- * create a non-blocking socket and connect to remote server
- */
+#ifdef _WIN32
+/* Clamp each wait to the time remaining in the whole IIS probe. */
+int am_net_wait_ms(const am_net_t *n, int timeout_ms) {
+    if (n->options == NULL || n->options->deadline_ms == 0) return timeout_ms;
+
+    uint64_t now = GetTickCount64();
+    if (now >= n->options->deadline_ms) return 0;
+    uint64_t remaining = n->options->deadline_ms - now;
+    return timeout_ms >= 0 && (uint64_t) timeout_ms <= remaining ?
+            timeout_ms : (int) MIN(remaining, INT_MAX);
+}
+
+static int resolve_before_deadline(am_net_t *n, const char *host, const char *port,
+        const struct addrinfo *hints, ADDRINFOEXW **addresses) {
+    typedef INT (WSAAPI *resolve_result_fn)(LPOVERLAPPED);
+    typedef INT (WSAAPI *cancel_resolve_fn)(LPHANDLE);
+    HMODULE winsock = GetModuleHandleW(L"ws2_32.dll");
+    if (winsock == NULL) return WSAEOPNOTSUPP;
+    resolve_result_fn resolve_result = (resolve_result_fn) GetProcAddress(winsock, "GetAddrInfoExOverlappedResult");
+    cancel_resolve_fn cancel_resolve = (cancel_resolve_fn) GetProcAddress(winsock, "GetAddrInfoExCancel");
+    if (resolve_result == NULL || cancel_resolve == NULL) return WSAEOPNOTSUPP;
+
+    WCHAR wide_host[AM_HOST_SIZE + 1], wide_port[7];
+    ADDRINFOEXW extended = {0};
+
+    if (!MultiByteToWideChar(CP_ACP, 0, host, -1, wide_host, sizeof(wide_host) / sizeof(*wide_host)) ||
+            !MultiByteToWideChar(CP_ACP, 0, port, -1, wide_port, sizeof(wide_port) / sizeof(*wide_port))) {
+        return WSAHOST_NOT_FOUND;
+    }
+    /* The decimal port needs no service flags. GetAddrInfoExW lacks AI_NUMERICSERV support. */
+    extended.ai_family = hints->ai_family;
+    extended.ai_socktype = hints->ai_socktype;
+    extended.ai_protocol = hints->ai_protocol;
+
+    if (am_net_wait_ms(n, -1) == 0) return WSAETIMEDOUT;
+
+    OVERLAPPED operation = {0};
+    HANDLE query = NULL;
+    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (operation.hEvent == NULL) return WSA_NOT_ENOUGH_MEMORY;
+
+    int status = GetAddrInfoExW(wide_host, wide_port, NS_ALL, NULL,
+            &extended, addresses, NULL, &operation, NULL, &query);
+    if (status == WSA_IO_PENDING) {
+        DWORD wait = WaitForSingleObject(operation.hEvent, am_net_wait_ms(n, -1));
+        if (wait == WAIT_OBJECT_0) {
+            status = resolve_result(&operation);
+        } else {
+            cancel_resolve(&query);
+            /* Completion releases Winsock's references to the caller's buffers.
+             * A provider can continue resolving privately after cancellation. */
+            WaitForSingleObject(operation.hEvent, INFINITE);
+            status = wait == WAIT_TIMEOUT ? WSAETIMEDOUT : WSAEFAULT;
+        }
+    }
+    CloseHandle(operation.hEvent);
+    return status;
+}
+#else
+#define am_net_wait_ms(n, timeout_ms) (timeout_ms)
+#endif
+
+/* Return true when this address ends the search, with the result in n->error. */
+static am_bool_t connect_address(am_net_t *n, int family, int socktype, int protocol,
+        const struct sockaddr *address, SOCKLEN_T address_len, int timeout_ms) {
+    static const char *thisfunc = "sync_connect():";
+    const char *ip_version = family == AF_INET ? "IPv4" : "IPv6";
+    int err, on = 1;
+    am_bool_t stop = AM_FALSE;
+
+    if (am_net_wait_ms(n, -1) == 0) {
+        n->error = AM_ETIMEDOUT;
+        return AM_TRUE;
+    }
+    if (family != AF_INET && family != AF_INET6 &&
+            socktype != SOCK_STREAM && protocol != IPPROTO_TCP) return AM_FALSE;
+
+    n->sock = socket(family, socktype, protocol);
+    if (n->sock == INVALID_SOCKET) {
+        AM_LOG_ERROR(n->instance_id, "%s cannot create socket while connecting to %s:%d",
+                thisfunc, n->uv.host, n->uv.port);
+        net_log_error(n->instance_id, net_error());
+        return AM_FALSE;
+    }
+    if (setsockopt(n->sock, IPPROTO_TCP, TCP_NODELAY, (void *) &on, sizeof (on)) < 0) {
+        net_log_error(n->instance_id, net_error());
+    }
+    if (setsockopt(n->sock, SOL_SOCKET, SO_REUSEADDR, (void *) &on, sizeof (on)) < 0) {
+        net_log_error(n->instance_id, net_error());
+    }
+#ifdef SO_NOSIGPIPE
+    if (setsockopt(n->sock, SOL_SOCKET, SO_NOSIGPIPE, (void *) &on, sizeof (on)) < 0) {
+        net_log_error(n->instance_id, net_error());
+    }
+#endif
+    if (set_nonblocking(n, 1) != 0) {
+        n->error = AM_EPERM;
+        goto close_socket;
+    }
+
+    err = connect(n->sock, address, address_len);
+    if (err == INVALID_SOCKET && net_in_progress(net_error())) {
+        POLLFD fd = {0};
+        fd.fd = n->sock;
+        fd.events = connect_ev;
+
+        int polled = sockpoll(&fd, 1, am_net_wait_ms(n, timeout_ms));
+        if (polled > 0 && (fd.revents & connected_ev)) {
+            int socket_error = 0;
+            SOCKLEN_T size = sizeof (socket_error);
+            err = getsockopt(n->sock, SOL_SOCKET, SO_ERROR, (char *) &socket_error, &size);
+            if (err != 0 || socket_error != 0) {
+                net_log_error(n->instance_id, socket_error);
+                n->error = AM_ECONNREFUSED;
+                goto close_socket;
+            }
+        } else {
+            if (polled == 0) {
+                AM_LOG_WARNING(n->instance_id, "%s timeout connecting to %s:%d (%s)",
+                        thisfunc, n->uv.host, n->uv.port, ip_version);
+            }
+            n->error = AM_ETIMEDOUT;
+            stop = TO_BOOL(polled != 0);
+            goto close_socket;
+        }
+    }
+
+    if (err == 0) {
+        AM_LOG_DEBUG(n->instance_id, "%s connected to %s:%d (%s)",
+                thisfunc, n->uv.host, n->uv.port, ip_version);
+        n->error = AM_SUCCESS;
+        if (!n->uv.ssl) return AM_TRUE;
+#ifdef _WIN32
+        if (n->options != NULL && !n->options->secure_channel_disable) return AM_TRUE;
+#endif
+        net_connect_ssl(n);
+        if (n->ssl.error == AM_SUCCESS) return AM_TRUE;
+
+        AM_LOG_ERROR(n->instance_id, "%s SSL/TLS connection to %s:%d (%s) failed (%s)",
+                thisfunc, n->uv.host, n->uv.port, ip_version, am_strerror(n->ssl.error));
+        n->error = n->ssl.error;
+        stop = AM_TRUE;
+    }
+
+close_socket:
+    net_close_socket(n->sock);
+    n->sock = INVALID_SOCKET;
+    return stop;
+}
+
 static void sync_connect(am_net_t *n) {
     static const char *thisfunc = "sync_connect():";
     struct in6_addr serveraddr;
-    struct addrinfo *rp, hints;
-    int i, err = 0, on = 1;
+    struct addrinfo hints;
+    int i, err;
     char port[7];
     am_timer_t tmr;
     int timeout = AM_NET_CONNECT_TIMEOUT;
@@ -469,147 +619,45 @@ static void sync_connect(am_net_t *n) {
 
     snprintf(port, sizeof (port), "%d", n->uv.port);
 
-    /* do network address and service translation */
     am_timer_start(&tmr);
-    if ((err = getaddrinfo(ip_address, port, &hints, &n->ra)) != 0) {
-        n->error = AM_EHOSTUNREACH;
-        am_timer_stop(&tmr);
-        am_timer_report(n->instance_id, &tmr, "getaddrinfo");
-        return;
+#ifdef _WIN32
+    ADDRINFOEXW *addresses = NULL;
+    if (n->options != NULL && n->options->deadline_ms != 0 && !(hints.ai_flags & AI_NUMERICHOST)) {
+        err = resolve_before_deadline(n, ip_address, port, &hints, &addresses);
+        /* Server 2008 R2 has no cancellable Winsock resolver. */
+        if (err == WSAEOPNOTSUPP) err = getaddrinfo(ip_address, port, &hints, &n->ra);
+    } else
+#endif
+    {
+        err = getaddrinfo(ip_address, port, &hints, &n->ra);
     }
-
     am_timer_stop(&tmr);
     am_timer_report(n->instance_id, &tmr, "getaddrinfo");
 
-    /* run through resulting addrinfo list to see if we can connect to */
-    for (rp = n->ra; rp != NULL; rp = rp->ai_next) {
-
-        if (rp->ai_family != AF_INET && rp->ai_family != AF_INET6 &&
-                rp->ai_socktype != SOCK_STREAM && rp->ai_protocol != IPPROTO_TCP) continue;
-
-        if ((n->sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol)) == INVALID_SOCKET) {
-            AM_LOG_ERROR(n->instance_id,
-                    "%s cannot create socket while connecting to %s:%d",
-                    thisfunc, n->uv.host, n->uv.port);
-            net_log_error(n->instance_id, net_error());
-            continue;
-        }
-
-        if (setsockopt(n->sock, IPPROTO_TCP, TCP_NODELAY, (void *) &on, sizeof (on)) < 0) {
-            net_log_error(n->instance_id, net_error());
-        }
-        if (setsockopt(n->sock, SOL_SOCKET, SO_REUSEADDR, (void *) &on, sizeof (on)) < 0) {
-            net_log_error(n->instance_id, net_error());
-        }
-#ifdef SO_NOSIGPIPE
-        if (setsockopt(n->sock, SOL_SOCKET, SO_NOSIGPIPE, (void *) &on, sizeof (on)) < 0) {
-            net_log_error(n->instance_id, net_error());
-        }
-#endif
-        if (set_nonblocking(n, 1) != 0) {
-            n->error = AM_EPERM;
-            continue;
-        }
-
-        err = connect(n->sock, rp->ai_addr, (SOCKLEN_T) rp->ai_addrlen);
-        if (err == 0) {
-            /* success - we got connection */
-            AM_LOG_DEBUG(n->instance_id, "%s connected to %s:%d (%s)",
-                    thisfunc, n->uv.host, n->uv.port,
-                    rp->ai_family == AF_INET ? "IPv4" : "IPv6");
-            n->error = 0;
-            if (n->uv.ssl) {
-                /* socket should be talking over ssl/tls - wire it up */
+    if (am_net_wait_ms(n, -1) == 0) {
+        n->error = AM_ETIMEDOUT;
+    } else if (err != 0) {
 #ifdef _WIN32
-                if (n->options == NULL || n->options->secure_channel_disable) {
-                    net_connect_ssl(n);
-                } else {
-                    n->ssl.error = AM_SUCCESS;
-                }
+        n->error = err == WSAETIMEDOUT ? AM_ETIMEDOUT : AM_EHOSTUNREACH;
 #else
-                net_connect_ssl(n);
+        n->error = AM_EHOSTUNREACH;
 #endif
-                if (n->ssl.error != AM_SUCCESS) {
-                    AM_LOG_ERROR(n->instance_id,
-                            "%s SSL/TLS connection to %s:%d (%s) failed (%s)",
-                            thisfunc, n->uv.host, n->uv.port,
-                            rp->ai_family == AF_INET ? "IPv4" : "IPv6",
-                            am_strerror(n->ssl.error));
-                    net_close_socket(n->sock);
-                    n->sock = INVALID_SOCKET;
-                    n->error = n->ssl.error;
-                    break;
-                }
-            }
-            /* success */
-            return;
-        }
-
-        /* non blocking socket - poll it and try again */
-        if (err == INVALID_SOCKET && net_in_progress(net_error())) {
-            POLLFD fds[1];
-            memset(fds, 0, sizeof (fds));
-            fds[0].fd = n->sock;
-            fds[0].events = connect_ev;
-            fds[0].revents = 0;
-
-            err = sockpoll(fds, 1, timeout > 0 ? timeout * 1000 : -1);
-            if (err > 0 && fds[0].revents & connected_ev) {
-                int pe = 0;
-                SOCKLEN_T pe_sz = sizeof (pe);
-                /* double check for any so_errors */
-                err = getsockopt(n->sock, SOL_SOCKET, SO_ERROR, (char *) &pe, &pe_sz);
-                if (err == 0 && pe == 0) {
-                    AM_LOG_DEBUG(n->instance_id, "%s connected to %s:%d (%s)",
-                            thisfunc, n->uv.host, n->uv.port,
-                            rp->ai_family == AF_INET ? "IPv4" : "IPv6");
-
-                    n->error = 0;
-                    if (n->uv.ssl) {
+    } else {
+        const int timeout_ms = timeout > 0 ? timeout * 1000 : -1;
 #ifdef _WIN32
-                        if (n->options == NULL || n->options->secure_channel_disable) {
-                            net_connect_ssl(n);
-                        } else {
-                            n->ssl.error = AM_SUCCESS;
-                        }
-#else
-                        net_connect_ssl(n);
-#endif
-                        if (n->ssl.error != AM_SUCCESS) {
-                            AM_LOG_ERROR(n->instance_id,
-                                    "%s SSL/TLS connection to %s:%d (%s) failed (%s)",
-                                    thisfunc, n->uv.host, n->uv.port,
-                                    rp->ai_family == AF_INET ? "IPv4" : "IPv6",
-                                    am_strerror(n->ssl.error));
-                            net_close_socket(n->sock);
-                            n->sock = INVALID_SOCKET;
-                            n->error = n->ssl.error;
-                            break;
-                        }
-                    }
-                    /* success */
-                    return;
-                }
-                net_log_error(n->instance_id, pe);
-                n->error = AM_ECONNREFUSED;
-            } else if (err == 0) {
-                AM_LOG_WARNING(n->instance_id,
-                        "%s timeout connecting to %s:%d (%s)",
-                        thisfunc, n->uv.host, n->uv.port,
-                        rp->ai_family == AF_INET ? "IPv4" : "IPv6");
-                n->error = AM_ETIMEDOUT;
-            } else {
-                int pe = 0;
-                SOCKLEN_T pe_sz = sizeof (pe);
-                err = getsockopt(n->sock, SOL_SOCKET, SO_ERROR, (char *) &pe, &pe_sz);
-                n->error = AM_ETIMEDOUT;
-                break;
-            }
+        for (const ADDRINFOEXW *rp = addresses; rp != NULL; rp = rp->ai_next) {
+            if (connect_address(n, rp->ai_family, rp->ai_socktype, rp->ai_protocol,
+                    rp->ai_addr, (SOCKLEN_T) rp->ai_addrlen, timeout_ms)) break;
         }
-
-        net_close_socket(n->sock);
-        n->sock = INVALID_SOCKET;
+#endif
+        for (const struct addrinfo *rp = n->ra; rp != NULL; rp = rp->ai_next) {
+            if (connect_address(n, rp->ai_family, rp->ai_socktype, rp->ai_protocol,
+                    rp->ai_addr, (SOCKLEN_T) rp->ai_addrlen, timeout_ms)) break;
+        }
     }
+#ifdef _WIN32
+    if (addresses != NULL) FreeAddrInfoExW(addresses);
+#endif
 }
 
 /**
@@ -665,9 +713,10 @@ int am_net_sync_connect(am_net_t *n) {
 
     sync_connect(n);
 #ifdef _WIN32
-    if (n->uv.ssl && n->options != NULL && !n->options->secure_channel_disable) {
+    if (n->error == AM_SUCCESS && n->uv.ssl && n->options != NULL && !n->options->secure_channel_disable) {
         sync_connect_win(n);
     }
+    if (am_net_wait_ms(n, -1) == 0) n->error = AM_ETIMEDOUT;
 #endif
     return n->error;
 }
@@ -700,6 +749,7 @@ static int am_net_write_internal(am_net_t *n, const char *data, size_t data_sz) 
 #endif
         er = getsockopt(n->sock, SOL_SOCKET, SO_ERROR, (void *) &error, &errlen);
         while (sent < (int) len) {
+            if (am_net_wait_ms(n, -1) == 0) return AM_ETIMEDOUT;
             int rv = send(n->sock, buf + sent, (int) len - sent, flags);
             if (rv < 0) {
                 if (net_in_progress(net_error())) {
@@ -708,9 +758,9 @@ static int am_net_write_internal(am_net_t *n, const char *data, size_t data_sz) 
                     fds[0].fd = n->sock;
                     fds[0].events = connect_ev;
                     fds[0].revents = 0;
-                    if (sockpoll(fds, 1, -1) == -1) {
-                        break;
-                    }
+                    int polled = sockpoll(fds, 1, am_net_wait_ms(n, -1));
+                    if (polled == 0) return AM_ETIMEDOUT;
+                    if (polled < 0) break;
                     continue;
                 }
                 break;
@@ -741,17 +791,18 @@ static int get_req_method(const char *data, size_t data_sz) {
 
 int am_net_write(am_net_t *n, const char *data, size_t data_sz) {
     if (n == NULL || data == NULL || data_sz == 0) return AM_EINVAL;
+    if (am_net_wait_ms(n, -1) == 0) return AM_ETIMEDOUT;
     n->req_method = get_req_method(data, data_sz);
 #ifdef _WIN32
+    int status;
     if (n->uv.ssl && n->options != NULL && !n->options->secure_channel_disable) {
-        int status;
-        if (n->error != 0) {
-            return n->error;
-        }
+        if (n->error != 0) return n->error;
         status = wnet_write(n, data, (int) data_sz);
-        return status > 0 ? AM_SUCCESS : status;
+        if (status > 0) status = AM_SUCCESS;
+    } else {
+        status = am_net_write_internal(n, data, data_sz);
     }
-    return am_net_write_internal(n, data, data_sz);
+    return am_net_wait_ms(n, -1) == 0 ? AM_ETIMEDOUT : status;
 #else
     return am_net_write_internal(n, data, data_sz);
 #endif
@@ -772,7 +823,9 @@ static int am_net_sync_recv_internal(am_net_t *n, int timeout_secs) {
     for (;;) {
         int ev, got;
         fd.revents = 0;
-        ev = poll_with_interrupt(&fd, 1, poll_msec);
+        int wait_ms = am_net_wait_ms(n, poll_msec);
+        ev = wait_ms == 0 && am_net_wait_ms(n, -1) == 0 ?
+                0 : poll_with_interrupt(&fd, 1, wait_ms);
         if (ev == 0) {
             AM_LOG_WARNING(n->instance_id,
                     "am_net_sync_recv(): timeout waiting for a response from a server");
@@ -835,6 +888,7 @@ int am_net_sync_recv(am_net_t *n, int timeout_secs) {
     {
         status = am_net_sync_recv_internal(n, timeout_secs);
     }
+    if (am_net_wait_ms(n, -1) == 0) status = AM_ETIMEDOUT;
     n->error = status;
     if (status != AM_SUCCESS && n->on_close) n->on_close(n->data, status);
     return status;

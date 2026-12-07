@@ -290,8 +290,8 @@ char *match_group(pcre *x, int capture_groups, const char *subject, size_t *len)
 
     /* pcre itself needs space in the max_capture_groups */
     int max_capture_groups = (capture_groups + 1) * 3;
-    size_t k = 0, slen = *len;
-    int i, substring_len, rc, ret_len = 0;
+    size_t k = 0, slen = *len, ret_len = 0;
+    int i, rc;
     unsigned int offset = 0;
     char* result = NULL;
     int* ovector;
@@ -305,9 +305,12 @@ char *match_group(pcre *x, int capture_groups, const char *subject, size_t *len)
     while (offset < slen && (rc = pcre_exec(x, 0, subject, (int) slen, offset, 0, ovector, max_capture_groups)) >= 0) {
         for (i = 1 /* skip the first pair: "identify the portion of the subject string matched by the entire pattern" */;
                 i < rc; ++i) {
-            char *rslt, *ret_tmp;
-            if ((substring_len = pcre_get_substring(subject, ovector, rc, i, (const char **) &rslt)) > 0) {
-                ret_tmp = realloc(result, ret_len + substring_len + 1);
+            const char *rslt = NULL;
+            int substring_len = pcre_get_substring(subject, ovector, rc, i, &rslt);
+            if (substring_len > 0) {
+                size_t substring_size = (size_t) substring_len;
+                char *ret_tmp = ret_len > SIZE_MAX - substring_size - 1 ? NULL
+                        : realloc(result, ret_len + substring_size + 1);
                 if (ret_tmp == NULL) {
                     am_free(result);
                     pcre_free_substring(rslt);
@@ -319,9 +322,9 @@ char *match_group(pcre *x, int capture_groups, const char *subject, size_t *len)
                 /* return value is stored as:
                  * key\0value\0...
                  */
-                memcpy(result + ret_len, rslt, substring_len);
-                result[ret_len + substring_len] = '\0';
-                ret_len += substring_len + 1;
+                memcpy(result + ret_len, rslt, substring_size);
+                result[ret_len + substring_size] = '\0';
+                ret_len += substring_size + 1;
                 k++;
             }
             pcre_free_substring(rslt);
@@ -452,7 +455,7 @@ int parse_url(const char *u, struct url *url) {
         url->error = AM_EINVAL;
         return AM_ERROR;
     }
-    if (strlen(u) > (AM_PROTO_SIZE + AM_HOST_SIZE + 6 + AM_URI_SIZE /* max size of all sscanf format limits */)) {
+    if (strlen(u) > AM_URL_MAX_LENGTH) {
         url->error = AM_E2BIG;
         return AM_ERROR;
     }
@@ -1703,21 +1706,15 @@ int am_session_decode(am_request_t *r) {
                 unsigned char *raw = c;
                 size_t l = ssz;
 
-                while (l > 0) {
-                    uint16_t sz;
-                    uint8_t len[2]; /* network byte order */
+                while (l >= 2) {
+                    size_t sz = ((size_t) raw[0] << 8) | raw[1]; /* network byte order */
 
-                    memcpy(len, raw, sizeof (len));
-                    if (is_big_endian()) {
-                        sz = (*((uint16_t *) len));
-                    } else {
-                        sz = len[1] | len[0] << 8;
-                    }
-
-                    l -= sizeof (len);
-                    raw += sizeof (len);
+                    l -= 2;
+                    raw += 2;
+                    if (sz > l) break;
 
                     if (nv % 2 == 0) {
+                        if (sz < 2) break;
                         if (memcmp(raw, "SI", 2) == 0) {
                             ty = AM_SI;
                         } else if (memcmp(raw, "SK", 2) == 0) {
@@ -1769,7 +1766,7 @@ int am_session_decode(am_request_t *r) {
 
 const char *get_valid_openam_url(am_request_t *r) {
     const char *val = NULL;
-    int valid_idx = get_valid_url_index(r->instance_id);
+    int valid_idx = get_valid_url_index(r->instance_id, r->conf);
     /* find active OpenAM service URL */
     if (r->conf->naming_url_sz > 0) {
         val = valid_idx >= r->conf->naming_url_sz ?

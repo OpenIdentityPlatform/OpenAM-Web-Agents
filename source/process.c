@@ -1912,7 +1912,7 @@ static char *find_active_login_server(am_request_t *r, char add_goto_value) {
     char *cdsso_elements = NULL;
     char *login_url = NULL;
     const char *url = r->overridden_url;
-    int valid_idx = get_valid_url_index(r->instance_id);
+    int valid_idx = get_valid_url_index(r->instance_id, r->conf);
 
     if (r->conf->cdsso_enable) {
         long msec = 0;
@@ -2157,7 +2157,7 @@ static am_return_t handle_exit(am_request_t *r) {
                 }
 
                 /* do OpenAM logout redirect with a goto value of logout_redirect_url */
-                valid_idx = get_valid_url_index(r->instance_id);
+                valid_idx = get_valid_url_index(r->instance_id, r->conf);
                 if (r->conf->openam_logout_map_sz > 0) {
                     am_config_map_t *m = (valid_idx >= r->conf->openam_logout_map_sz) ?
                             &r->conf->openam_logout_map[0] : &r->conf->openam_logout_map[valid_idx];

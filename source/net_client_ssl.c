@@ -620,6 +620,9 @@ static void write_bio_to_socket(am_net_t *n) {
             p = buf;
             remaining = hasread;
             while (remaining) {
+#ifdef _WIN32
+                if (am_net_wait_ms(n, -1) == 0) break;
+#endif
                 len = send(n->sock, p, remaining, 0);
                 if (len <= 0) {
 #ifdef _WIN32
@@ -861,6 +864,12 @@ static int read_data_after_handshake(am_net_t *n) {
     }
 
     for (;;) {
+#ifdef _WIN32
+        if (am_net_wait_ms(n, -1) == 0) {
+            status = AM_ETIMEDOUT;
+            break;
+        }
+#endif
         int ret = SSL_read(n->ssl.ssl_handle, buf, AM_SSL_BUFFER_SZ);
         if (ret <= 0) {
             int err = SSL_get_error(n->ssl.ssl_handle, ret);
@@ -895,6 +904,9 @@ static int read_data_after_handshake(am_net_t *n) {
 void net_write_ssl(am_net_t *n) {
     int err, ret = 0, written = 0;
     do {
+#ifdef _WIN32
+        if (am_net_wait_ms(n, -1) == 0) break;
+#endif
         ret = SSL_write(n->ssl.ssl_handle, n->ssl.request_data + written,
                 (int) n->ssl.request_data_sz - written);
         if (ret == 0) {

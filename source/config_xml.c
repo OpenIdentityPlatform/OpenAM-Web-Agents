@@ -12,7 +12,10 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
+
+#include <limits.h>
 
 #include "platform.h"
 #include "am.h"
@@ -500,7 +503,8 @@ static void character_data(void *userData, const char *val, int len) {
     if (!ISVALID(ctx->current_name) || ctx->setting_value == 0 || len <= 0 ||
             strncmp(val, "[]=", len) == 0 || strncmp(val, "[0]=", len) == 0) return;
 
-    tmp = realloc(ctx->data, ctx->data_sz + len + 1);
+    tmp = ctx->data_sz > INT_MAX - len - 1 ? NULL
+            : realloc(ctx->data, (size_t) ctx->data_sz + (size_t) len + 1);
     if (tmp == NULL) {
         am_free(ctx->data);
         ctx->data = NULL;
@@ -509,7 +513,7 @@ static void character_data(void *userData, const char *val, int len) {
         return;
     }
     ctx->data = tmp;
-    memcpy(ctx->data + ctx->data_sz, val, len);
+    memcpy(ctx->data + ctx->data_sz, val, (size_t) len);
     ctx->data_sz += len;
     ctx->data[ctx->data_sz] = 0;
 }

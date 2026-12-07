@@ -98,7 +98,7 @@ int disable_module(const char *, const char *);
 int test_module(const char *);
 int install_module(const char *, const char *);
 int remove_module();
-int add_directory_acl(char *site_id, char *directory, char *user);
+int add_directory_acl(char *site_id, char *directory, char *user, int shared_log);
 
 static const char *am_container_str(int v) {
     switch (v) {
@@ -931,13 +931,15 @@ static int create_agent_instance(int status,
             }
             
             if (rv == AM_SUCCESS) {
-                /* add read/write ACL to the agent instances directory */
-                rv = add_directory_acl((char *) web_conf_path, (char *) instance_path, NULL);
-                install_log("agent instance directory %s ACL (site %s) update status: %s", instance_path,
+                /* Grant the site's pools access to this agent instance. */
+                rv = add_directory_acl((char *) web_conf_path, created_name_path, NULL, AM_FALSE);
+                install_log("agent instance directory %s ACL (site %s) update status: %s", created_name_path,
                         web_conf_path, am_strerror(rv));
+            }
 
+            if (rv == AM_SUCCESS) {
                 /* add read/write ACL to the agent log directory */
-                rv = add_directory_acl((char *) web_conf_path, (char *) log_path_dir, NULL);
+                rv = add_directory_acl((char *) web_conf_path, (char *) log_path_dir, NULL, AM_TRUE);
                 install_log("agent log directory %s ACL (site %s) update status: %s", log_path_dir,
                         web_conf_path, am_strerror(rv));
             }
@@ -2542,7 +2544,20 @@ static void archive_files(int argc, char **argv) {
 static void modify_ownership(int argc, char **argv) {
     int rv;
     if (argc == 4) {
-        rv = add_directory_acl(NULL, argv[3], argv[2]);
+        int shared_log = AM_FALSE;
+#ifdef _WIN32
+        static const char pool_prefix[] = "IIS APPPOOL\\";
+        char requested[AM_URI_SIZE], agent_log[AM_URI_SIZE];
+        DWORD requested_size = GetFullPathNameA(argv[3], sizeof(requested), requested, NULL);
+        DWORD log_size = GetFullPathNameA(log_path_dir, sizeof(agent_log), agent_log, NULL);
+        if (requested_size > 0 && requested_size < sizeof(requested) && log_size > 0 && log_size < sizeof(agent_log)) {
+            PathRemoveBackslashA(requested);
+            PathRemoveBackslashA(agent_log);
+            shared_log = _stricmp(requested, agent_log) == 0 &&
+                    _strnicmp(argv[2], pool_prefix, sizeof(pool_prefix) - 1) == 0;
+        }
+#endif
+        rv = add_directory_acl(NULL, argv[3], argv[2], shared_log);
         fprintf(stdout, "\nAdding \"%s\" to \"%s\" ACLs with status: %s.\n",
                 argv[2], argv[3], am_strerror(rv));
         if (rv != AM_SUCCESS) {

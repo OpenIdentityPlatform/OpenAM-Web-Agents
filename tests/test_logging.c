@@ -37,6 +37,47 @@ struct log_range {
 #ifdef _WIN32
 void am_worker_pool_init_reset(void);
 void am_net_init_ssl_reset(void);
+
+struct config_lookup {
+    unsigned long instance;
+    const char *path;
+    am_config_t *config;
+    int status;
+};
+
+static DWORD WINAPI lookup_config(LPVOID arg) {
+    struct config_lookup *lookup = arg;
+    lookup->status = am_get_agent_config_cache_or_local(lookup->instance, lookup->path, &lookup->config);
+    return 0;
+}
+
+static void check_busy_config_cache(unsigned long instance) {
+    const char *path = "temp-validator.conf";
+    const char contents[] = "com.sun.identity.agents.config.repository.location = local\n"
+            "com.sun.identity.agents.config.naming.url = http://localhost/am\n";
+    struct config_lookup lookup = { instance, path, NULL, AM_ERROR };
+    am_shm_t *segment = am_shm_create(get_global_name(AM_CONFIG_SHM_NAME, instance),
+            4096, AM_FALSE, NULL, NULL);
+    assert_non_null(segment);
+    assert_int_equal(segment->error, AM_SUCCESS);
+    assert_int_equal(write_file(path, contents, sizeof(contents) - 1), sizeof(contents) - 1);
+    assert_int_equal(am_shm_lock(segment), AM_SUCCESS);
+    HANDLE worker = CreateThread(NULL, 0, lookup_config, &lookup, 0, NULL);
+    DWORD waited = worker != NULL ? WaitForSingleObject(worker, 5000) : WAIT_FAILED;
+    am_shm_unlock(segment);
+    if (worker != NULL) {
+        WaitForSingleObject(worker, INFINITE);
+        CloseHandle(worker);
+    }
+    am_shm_shutdown(segment);
+    am_delete_file(path);
+    assert_int_equal(waited, WAIT_OBJECT_0);
+    assert_int_equal(lookup.status, AM_SUCCESS);
+    assert_non_null(lookup.config);
+    assert_int_equal(lookup.config->naming_url_sz, 1);
+    assert_string_equal(lookup.config->naming_url[0], "http://localhost/am");
+    am_config_free(&lookup.config);
+}
 #endif
 
 /*
@@ -467,10 +508,16 @@ static void verify_log_rotation(int marker_instance, char active[AM_PATH_SIZE]) 
 void test_logging(void **state) {
     int instance = AM_DEFAULT_AGENT_ID;
     char rotated_log[AM_PATH_SIZE];
+    const char *config_path = "temp-agent.conf";
 
     assert_int_equal(am_log_cleanup(instance), AM_SUCCESS);
 #ifdef _WIN32
-    assert_int_equal(am_init_worker(instance), AM_SUCCESS);
+    assert_int_equal(am_init_iis_worker(instance), AM_SUCCESS);
+    check_busy_config_cache(instance);
+    char long_config_path[MAX_PATH];
+    memset(long_config_path, 'a', sizeof(long_config_path) - 1);
+    long_config_path[sizeof(long_config_path) - 1] = '\0';
+    config_path = long_config_path;
 #else
     assert_int_equal(am_log_init(instance), AM_SUCCESS);
 #endif
@@ -479,7 +526,42 @@ void test_logging(void **state) {
     am_delete_file("temp-audit.log");
 
     am_log_register_instance(instance, "temp-debug.log", AM_LOG_LEVEL_DEBUG, 0,
-            "temp-audit.log", 0, 0x100000, "temp-agent.conf");
+            "temp-audit.log", AM_LOG_LEVEL_AUDIT, 0x100000, config_path);
+
+#ifdef _WIN32
+    struct url_validator_worker_data sites[AM_MAX_INSTANCES] = {0};
+    assert_int_equal(am_url_validator_list(sites), AM_SUCCESS);
+    assert_string_equal(sites[0].config_path, long_config_path);
+    char *urls[] = {"http://first.example.test", "http://second.example.test", "http://third.example.test"};
+    char *reordered_urls[] = {urls[0], urls[2], urls[1]};
+    char *duplicate_urls[] = {urls[1], urls[1], urls[2]};
+    char *other_urls[] = {urls[0], urls[2], "http://fourth.example.test"};
+    am_config_t config = {0};
+    config.naming_url_sz = 3;
+    config.naming_url = urls;
+    assert_true(am_url_validator_claim(&sites[0]));
+    am_url_validator_publish(&sites[0], &config, 1);
+    assert_int_equal(get_valid_url_index(instance, &config), 1);
+    config.naming_url = reordered_urls;
+    assert_int_equal(get_valid_url_index(instance, &config), 2);
+    config.naming_url = duplicate_urls;
+    assert_int_equal(get_valid_url_index(instance, &config), 1);
+    config.naming_url = other_urls;
+    assert_int_equal(get_valid_url_index(instance, &config), 0);
+    config.naming_url = urls;
+    am_url_validator_release_instances();
+
+    struct url_validator_worker_data current[AM_MAX_INSTANCES] = {0};
+    assert_int_equal(am_url_validator_list(current), AM_SUCCESS);
+    assert_true(am_url_validator_claim(&current[0]));
+    am_url_validator_publish(&sites[0], &config, 0);
+    am_url_validator_release(&sites[0]);
+    assert_true(am_url_validator_begin_probe(&current[0]));
+    assert_int_equal(get_valid_url_index(instance, &config), 1);
+    am_url_validator_release(&current[0]);
+    free(sites[0].config_path);
+    free(current[0].config_path);
+#endif
 
     test_threaded_logging(instance, NTHREADS, NLOGS);
 
@@ -501,9 +583,20 @@ void test_logging(void **state) {
 #endif
 
 #ifdef _WIN32
+    /* IIS unload must flush records already queued by this worker. */
+    AM_LOG_DEBUG(instance, "%s", "IIS SHUTDOWN DEBUG");
+    AM_LOG_AUDIT(instance, "%s", "IIS SHUTDOWN AUDIT");
     assert_int_equal(am_shutdown(instance), AM_SUCCESS);
     am_worker_pool_init_reset();
     am_net_init_ssl_reset();
+
+    char *debug = load_file("temp-debug.log", NULL);
+    char *audit = load_file("temp-audit.log", NULL);
+    assert_non_null(debug);
+    assert_non_null(audit);
+    assert_non_null(strstr(debug, "IIS SHUTDOWN DEBUG"));
+    assert_non_null(strstr(audit, "IIS SHUTDOWN AUDIT"));
+    AM_FREE(debug, audit);
 #else
     am_log_shutdown(instance);
 #endif
