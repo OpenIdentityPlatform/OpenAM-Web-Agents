@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -1537,6 +1538,7 @@ int char_count(const char *string, int c, int *last) {
 /**
  * Concatenate two strings into dynamic memory, setting "str" to point to the newly
  * allocated storage and "str_sz" to the allocated storage length (if not NULL).
+ * If allocation fails, the original storage is released and the outputs are cleared.
  *
  * @param str Pointer to dynamically allocated storage containing the first string
  * @param str_sz Pointer to number of characters in "*str" to copy or NULL to copy
@@ -1559,6 +1561,10 @@ am_status_t concat(char **str, size_t *str_sz, const char *s2, size_t s2sz) {
     str_tmp = realloc(*str, len + 1);
     if (str_tmp == NULL) {
         am_free(*str);
+        *str = NULL;
+        if (str_sz != NULL) {
+            *str_sz = 0;
+        }
         return AM_ENOMEM;
     } else {
         *str = str_tmp;
@@ -2288,33 +2294,6 @@ struct dirent *readdir(DIR *dp) {
     return &(dp->dent);
 }
 
-static int readdir_r(DIR *dp, struct dirent *entry, struct dirent **result) {
-    if (!dp || dp->finished) {
-        *result = NULL;
-        return 0;
-    }
-
-    if (dp->offset != 0) {
-        if (_findnext(dp->handle, &(dp->fileinfo)) < 0) {
-            dp->finished = 1;
-            *result = NULL;
-            return 0;
-        }
-    }
-    dp->offset++;
-    strncpy(dp->dent.d_name, dp->fileinfo.name, AM_URI_SIZE);
-    dp->dent.d_type = 0;
-    if (dp->fileinfo.attrib & _A_SUBDIR) {
-        dp->dent.d_type = 1;
-    }
-    dp->dent.d_ino = 1;
-    dp->dent.d_reclen = (unsigned short) strlen(dp->dent.d_name);
-    dp->dent.d_off = dp->offset;
-    memcpy(entry, &dp->dent, sizeof (*entry));
-    *result = &dp->dent;
-    return 0;
-}
-
 #endif /* _WIN32 */
 
 static int am_alphasort(const struct dirent **_a, const struct dirent **_b) {
@@ -2334,7 +2313,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         int (*compar)(const struct dirent **, const struct dirent **)) {
     int len, used, allocated, i;
     DIR *dir;
-    struct dirent *ent, *ent2, *dirbuf;
+    struct dirent *ent, *ent2;
     struct dirent **namelist = NULL;
     struct dirent **namelist_tmp;
     if ((dir = opendir(dirname)) == NULL) {
@@ -2347,13 +2326,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         closedir(dir);
         return AM_ENOMEM;
     }
-    dirbuf = malloc(sizeof (struct dirent) + 255 + 1);
-    if (dirbuf == NULL) {
-        free(namelist);
-        closedir(dir);
-        return AM_ENOMEM;
-    }
-    while (readdir_r(dir, dirbuf, &ent) == 0 && ent) {
+    while ((ent = readdir(dir)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
             continue;
         if (select != NULL && !select(ent))
@@ -2363,7 +2336,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
             for (i = 0; i < used; i++) {
                 am_free(namelist[i]);
             }
-            AM_FREE(namelist, dirbuf);
+            free(namelist);
             closedir(dir);
             return AM_ENOMEM;
         }
@@ -2374,7 +2347,7 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
                 for (i = 0; i < used; i++) {
                     am_free(namelist[i]);
                 }
-                AM_FREE(namelist, dirbuf);
+                free(namelist);
                 closedir(dir);
                 return AM_ENOMEM;
             } else {
@@ -2384,7 +2357,6 @@ static int am_scandir(const char *dirname, struct dirent ***ret_namelist,
         memcpy(ent2, ent, len);
         namelist[used++] = ent2;
     }
-    free(dirbuf);
     closedir(dir);
     if (compar) {
         qsort(namelist, used, sizeof (struct dirent *),

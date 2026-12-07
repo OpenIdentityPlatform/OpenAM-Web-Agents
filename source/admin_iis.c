@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #ifdef _WIN32
@@ -58,15 +59,15 @@ static DWORD hr_to_winerror(HRESULT hr) {
 }
 
 static void show_windows_error(DWORD err) {
-    LPVOID e = NULL;
+    LPSTR e = NULL;
     if (FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-            NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPTSTR) & e, 0, NULL) != 0) {
+            NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR) &e, 0, NULL) != 0) {
         char *p = strchr(e, '\r');
         if (p != NULL)
             *p = '\0';
-        fprintf(stderr, "%s (error: %#x)\n", e, err);
+        fprintf(stderr, "%s (error: %#lx)\n", e, err);
     } else {
-        fprintf(stderr, "[Could not find a description for error %#x]\n", err);
+        fprintf(stderr, "[Could not find a description for error %#lx]\n", err);
     }
     if (e) LocalFree(e);
 }
@@ -249,7 +250,7 @@ static char *get_property_value_byname(IAppHostElement* ahe, VARIANT* value, BST
     if (type == VT_BOOL) {
         am_asprintf(&ret, "%s", value->boolVal == VARIANT_TRUE ? "true" : "false");
     } else if (type == VT_UI4) {
-        am_asprintf(&ret, "%d", value->ulVal);
+        am_asprintf(&ret, "%lu", value->ulVal);
     } else {
         int len = SysStringLen(value->bstrVal);
         ret = utf8_encode(value->bstrVal, &len);
@@ -292,7 +293,7 @@ void list_iis_sites(int argc, char **argv) {
             break;
         }
 
-        fprintf(stdout, "\nNumber of Sites: %d\n\n", num);
+        fprintf(stdout, "\nNumber of Sites: %lu\n\n", num);
 
         for (i = 0; i < num; i++) {
             VARIANT index, value;
@@ -406,13 +407,13 @@ static BOOL get_property(IAppHostElement* element, BSTR name, VARIANT* value) {
  * Get indexed AppHostElementCollection property value.
  */
 static BOOL get_from_collection_idx(IAppHostElementCollection* collection,
-        BSTR property_key, BSTR property_value, short* index) {
+        BSTR property_key, BSTR property_value, DWORD* index) {
     IAppHostElement* element = NULL;
-    USHORT i;
+    DWORD i;
     DWORD count;
     HRESULT hresult;
 
-    *index = -1;
+    *index = MAXDWORD;
     do {
         hresult = IAppHostElementCollection_get_Count(collection, &count);
         if (FAILED(hresult)) {
@@ -423,12 +424,12 @@ static BOOL get_from_collection_idx(IAppHostElementCollection* collection,
         for (i = 0; i < count; ++i) {
             VARIANT var_value, idx;
             VariantInit(&idx);
-            idx.vt = VT_I2;
-            idx.iVal = i;
+            idx.vt = VT_UINT;
+            idx.uintVal = i;
             hresult = IAppHostElementCollection_get_Item(collection, idx, &element);
             VariantClear(&idx);
             if (FAILED(hresult)) {
-                fprintf(stderr, "Unable to get item (%d).\n", i);
+                fprintf(stderr, "Unable to get item (%lu).\n", i);
                 break;
             }
 
@@ -464,17 +465,17 @@ static BOOL get_from_collection_idx(IAppHostElementCollection* collection,
  */
 static BOOL get_from_collection(IAppHostElementCollection* collection,
         BSTR property_key, BSTR property_value, IAppHostElement** element) {
-    short idx;
+    DWORD idx;
     HRESULT hresult;
     if (!get_from_collection_idx(collection, property_key, property_value, &idx)) {
         fprintf(stderr, "Failed to get child from collection.\n");
     }
 
-    if (idx != -1) {
+    if (idx != MAXDWORD) {
         VARIANT idx_var;
         VariantInit(&idx_var);
-        idx_var.vt = VT_I2;
-        idx_var.iVal = idx;
+        idx_var.vt = VT_UINT;
+        idx_var.uintVal = idx;
         hresult = IAppHostElementCollection_get_Item(collection, idx_var, element);
         VariantClear(&idx_var);
         if (FAILED(hresult)) {
@@ -771,8 +772,8 @@ static BOOL remove_from_modules(IAppHostWritableAdminManager* manager, BSTR conf
     IAppHostProperty* name_property = NULL;
     HRESULT hresult;
     BOOL result = FALSE;
-    short sitemap_index;
-    DWORD rv = 0;
+    DWORD sitemap_index;
+    BOOL rv;
     do {
         hresult = IAppHostWritableAdminManager_GetAdminSection(manager, section,
                 config_path, &parent);
@@ -790,12 +791,12 @@ static BOOL remove_from_modules(IAppHostWritableAdminManager* manager, BSTR conf
         rv = get_from_collection_idx(collection, AM_IIS_ENAME, AM_IIS_MODULE_NAME, &sitemap_index);
         if (rv) {
             if (test_only) {
-                result = sitemap_index != -1;
-            } else if (sitemap_index != -1) {
+                result = sitemap_index != MAXDWORD;
+            } else if (sitemap_index != MAXDWORD) {
                 VARIANT var_index;
                 VariantInit(&var_index);
-                var_index.vt = VT_I2;
-                var_index.iVal = sitemap_index;
+                var_index.vt = VT_UINT;
+                var_index.uintVal = sitemap_index;
                 hresult = IAppHostElementCollection_DeleteElement(collection, var_index);
                 if (FAILED(hresult)) {
                     fprintf(stderr, "Failed to remove OpenAM module.\n");
@@ -808,12 +809,12 @@ static BOOL remove_from_modules(IAppHostWritableAdminManager* manager, BSTR conf
         rv = get_from_collection_idx(collection, AM_IIS_ENAME, AM_IIS_MODULE_NAME64, &sitemap_index);
         if (rv) {
             if (test_only) {
-                result = sitemap_index != -1;
-            } else if (sitemap_index != -1) {
+                result = sitemap_index != MAXDWORD;
+            } else if (sitemap_index != MAXDWORD) {
                 VARIANT var_index;
                 VariantInit(&var_index);
-                var_index.vt = VT_I2;
-                var_index.iVal = sitemap_index;
+                var_index.vt = VT_UINT;
+                var_index.uintVal = sitemap_index;
                 hresult = IAppHostElementCollection_DeleteElement(collection, var_index);
                 if (FAILED(hresult)) {
                     fprintf(stderr, "Failed to remove OpenAM module.\n");

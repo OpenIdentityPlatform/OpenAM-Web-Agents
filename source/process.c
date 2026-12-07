@@ -958,7 +958,13 @@ static am_return_t validate_token(am_request_t *r) {
             } else if (r->post_data_sz > 0) {
                 /* not a LARES/SAML post, preserve original post data for a replay in the agent(filter) */
                 if (r->am_set_post_data_f != NULL) {
-                    r->am_set_post_data_f(r);
+                    am_status_t post_status = r->am_set_post_data_f(r);
+                    if (post_status != AM_SUCCESS) {
+                        AM_LOG_ERROR(r->instance_id, "%s cannot restore POST body: %s",
+                                thisfunc, am_strerror(post_status));
+                        r->status = post_status;
+                        return AM_FAIL;
+                    }
                 }
             }
         }
@@ -1679,7 +1685,7 @@ static void do_cookie_set_generic(am_request_t *r, const char *prefix, const cha
                         gmtime_r(&raw, &now)
 #endif
                         );
-                am_asprintf(&cookie, "%s;Max-Age=%d;Expires=%s", cookie, sec, time_string);
+                am_asprintf(&cookie, "%s;Max-Age=%ld;Expires=%s", cookie, sec, time_string);
             }
         }
     }
@@ -2342,14 +2348,22 @@ static am_return_t handle_exit(am_request_t *r) {
                             am_free(r->post_data_fn);
                             r->post_data_fn = strdup(file); /* will be released with am_request_t cleanup */
 
-                            if (r->am_set_post_data_f != NULL) {
-                                r->am_set_post_data_f(r);
+                            if (r->post_data_fn == NULL) {
+                                pdp_status = AM_ENOMEM;
+                            } else if (r->am_set_post_data_f != NULL) {
+                                pdp_status = r->am_set_post_data_f(r);
                             }
-                            r->am_set_custom_response_f(r, AM_SPACE_CHAR, content_type);
+                            if (pdp_status == AM_SUCCESS) {
+                                r->am_set_custom_response_f(r, AM_SPACE_CHAR, content_type);
+                            } else {
+                                AM_LOG_ERROR(r->instance_id, "%s cannot restore preserved POST body: %s",
+                                        thisfunc, am_strerror(pdp_status));
+                                r->status = AM_ERROR;
+                            }
                         } else {
                             AM_LOG_WARNING(r->instance_id,
                                     "%s post data preservation file %s is not available (%d)", thisfunc, file, errno);
-                            pdp_status = AM_ERROR;
+                            r->status = AM_NOT_FOUND;
                         }
                     }
                 }
@@ -2358,10 +2372,6 @@ static am_return_t handle_exit(am_request_t *r) {
                 am_remove_cache_entry(r->instance_id, key);
 
                 AM_FREE(url, file, content_type);
-
-                if (pdp_status != AM_SUCCESS) {
-                    r->status = AM_NOT_FOUND;
-                }
                 break;
             }
 
