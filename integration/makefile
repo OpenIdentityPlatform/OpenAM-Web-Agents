@@ -32,7 +32,7 @@ share.o: $(SRC)/share.h $(SRC)/share.c
 shared.o: $(SRC)/shared.c
 	$(CC) -c $(CFLAGS) $(SRC)/shared.c
 
-agent_cache.o alloc.o share.o shared.o: $(SRC)/log.h
+agent_cache.o alloc.o rwlock.o share.o shared.o: $(SRC)/log.h
 
 all: cache alloc rwlock
 
