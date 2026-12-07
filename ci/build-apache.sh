@@ -68,6 +68,7 @@ test -x "$dir/bin/agentadmin"
 "$dir/bin/agentadmin" --v > "$scratch/version"
 cat "$scratch/version"
 grep -Fx " Version: $version" "$scratch/version"
+python3 tests/package_archive.py "$dir/bin/agentadmin"
 cat > "$scratch/httpd.conf" <<EOF
 ServerRoot "$scratch"
 ServerName localhost
