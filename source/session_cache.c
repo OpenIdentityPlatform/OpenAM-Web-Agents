@@ -153,7 +153,7 @@ static int cache_fetch_readable(uint32_t hash, char *key, void **data_addr, uint
 
     if (ctx.error) {
         status = ctx.error;
-    } else if (cache_get_readlocked_ptr(hash, data_addr, sz_addr, ctx.data, time(0), key_equality)) {
+    } else if (cache_get_readlocked_ptr(hash, data_addr, sz_addr, ctx.data, time(NULL), key_equality)) {
         status = AM_NOT_FOUND;
     }
 
@@ -276,7 +276,7 @@ int am_add_pdp_cache_entry(am_request_t *request, const char *key, const char *u
 
     uint32_t                             hash = am_hash(key);
 
-    int64_t                              expires = time(0) + request->conf->pdp_cache_valid;
+    int64_t                              expires = time(NULL) + request->conf->pdp_cache_valid;
 
     cache_object_ctx_init(&ctx);
     cache_object_write_key(&ctx, (char *)key);
@@ -413,7 +413,7 @@ int am_add_session_policy_cache_entry(am_request_t *request, const char *key, st
 
     if (ctx.error) {
         status = ctx.error;
-    } else if (cache_add(hash, ctx.data, ctx.data_size, time(0) + ttl, key_equality)) {
+    } else if (cache_add(hash, ctx.data, ctx.data_size, time(NULL) + ttl, key_equality)) {
         status = AM_ERROR;
     } else {
         status = AM_SUCCESS;

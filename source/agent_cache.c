@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 
@@ -163,7 +164,7 @@ static void reset_stats(void *cbdata, void *p) {
 
     memset(stats, 0, sizeof(struct stats));
 
-    stats->basetime = time(0);
+    stats->basetime = time(NULL);
     
     AM_LOG_DEBUG(0, "%s cache stats reset", thisfunc);
 }
@@ -550,7 +551,7 @@ void cache_purge_expired_entries(pid_t pid) {
     for (i = 0; i < HASH_SZ; i++) {
         if (cache_readlock_p(i, pid)) {
             if (~(ofs = hashtable[i])) {
-                n += purge_expired_entries(pid, i, agent_memory_ptr(ofs), time(0));
+                n += purge_expired_entries(pid, i, agent_memory_ptr(ofs), time(NULL));
             }
             cache_readlock_release_p(i, pid);
         }

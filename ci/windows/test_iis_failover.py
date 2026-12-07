@@ -14,7 +14,10 @@
 
 """Exercise URL validation lease takeover on a disposable Windows IIS runner."""
 
-from contextlib import contextmanager
+import argparse
+from contextlib import contextmanager, nullcontext
+import ctypes
+from ctypes import wintypes
 from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -35,17 +38,26 @@ from openam_fixture import OpenAMHandler, login_exchange
 
 HOST = "127.0.0.1"
 IDLE_SECONDS = 60
+IIS_IDLE_CHECK_SECONDS = 60
+LEASE_SECONDS = 30
+VALIDATOR_TICK_SECONDS = 5
+PROBE_DEADLINE_SECONDS = 90
 
 
 class ProbeHandler(OpenAMHandler):
     def do_HEAD(self):
         state = self.server
+        if not state.available.is_set():
+            self.close_connection = True
+            return
         if not state.hold.is_set():
             return super().do_HEAD()
 
         with state.lock:
             is_held_probe = not state.started.is_set()
-            state.started.set()
+            if is_held_probe:
+                state.started_at = time.monotonic()
+                state.started.set()
         self.close_connection = True
         if not is_held_probe:
             return
@@ -69,6 +81,8 @@ def openam_server(password):
         server.step = 0
         server.failed = False
         server.lock = threading.Lock()
+        server.available = threading.Event()
+        server.available.set()
         server.hold = threading.Event()
         server.started = threading.Event()
         server.release = threading.Event()
@@ -116,18 +130,95 @@ def is_suspended(pid):
     return int(observed) > 0
 
 
-def configure_agent(conf, front, primary, alternate):
+def wait_for_suspension(pid, idle_since):
+    expires = idle_since + IDLE_SECONDS + IIS_IDLE_CHECK_SECONDS + 10
+    while time.monotonic() < expires:
+        if is_suspended(pid):
+            return time.monotonic()
+        time.sleep(1)
+    raise AssertionError(f"IIS did not suspend root worker {pid} after its idle timeout")
+
+
+@contextmanager
+def lock_debug_log(kernel, debug):
+    import msvcrt
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD), ("event", wintypes.HANDLE)]
+
+    lock, unlock = kernel.LockFileEx, kernel.UnlockFileEx
+    lock.argtypes = [wintypes.HANDLE] + [wintypes.DWORD] * 4 + [ctypes.POINTER(Overlapped)]
+    unlock.argtypes = [wintypes.HANDLE] + [wintypes.DWORD] * 3 + [ctypes.POINTER(Overlapped)]
+    lock.restype = unlock.restype = wintypes.BOOL
+    lock_exclusive = 0x02
+    lock_fail_immediately = 0x01
+    error_lock_violation = 33
+    # Match the IIS writer's serialization byte in source/log.c.
+    region = Overlapped(offset_high=0x7FFFFFFF)
+    with debug.open("r+b") as log:
+        handle = msvcrt.get_osfhandle(log.fileno())
+        expires = time.monotonic() + 5
+        while not lock(handle, lock_exclusive | lock_fail_immediately, 0, 1, 0, ctypes.byref(region)):
+            error = ctypes.get_last_error()
+            if error != error_lock_violation or time.monotonic() >= expires:
+                raise ctypes.WinError(error)
+            time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if not unlock(handle, 0, 1, 0, ctypes.byref(region)):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+
+@contextmanager
+def suspend_worker(pid, debug):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    ntdll = ctypes.WinDLL("ntdll")
+    suspend, resume = ntdll.NtSuspendProcess, ntdll.NtResumeProcess
+    for operation in (suspend, resume):
+        operation.argtypes = [wintypes.HANDLE]
+        operation.restype = ctypes.c_long
+
+    process_suspend_resume = 0x0800
+    handle = kernel.OpenProcess(process_suspend_resume, False, int(pid))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    suspended = False
+    try:
+        # Stop the validator with the log serialization byte owned by this
+        # fixture, so the child writer can use the log as soon as we release it.
+        with lock_debug_log(kernel, debug):
+            status = suspend(handle)
+            if status != 0:
+                raise OSError(f"Could not suspend root worker {pid} (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+            suspended = True
+        yield
+    finally:
+        try:
+            if suspended:
+                status = resume(handle)
+                if status != 0:
+                    raise OSError(f"Could not resume root worker {pid} (NTSTATUS {status & 0xFFFFFFFF:#010x})")
+        finally:
+            kernel.CloseHandle(handle)
+
+
+def configure_agent(conf, front, primary, alternate, fallback):
     repository_mode = "com.sun.identity.agents.config.repository.location"
     options = {
         repository_mode: "local",
-        "com.sun.identity.agents.config.naming.url": f"{primary} {alternate}",
+        "com.sun.identity.agents.config.naming.url": f"{primary} {alternate} {fallback}",
         "com.sun.identity.agents.config.debug.level": "all",
         "com.sun.identity.agents.config.notenforced.url[0]": f"{front}/probe.txt",
         "com.sun.identity.agents.config.notenforced.url[1]": f"{front}/child/probe.txt",
         # Probe the primary last so the resumed owner reaches publication before another lease check.
-        "com.forgerock.agents.ext.url.validation.default.url.set": "1,0",
+        "com.forgerock.agents.ext.url.validation.default.url.set": "2,1,0",
         "com.forgerock.agents.ext.url.validation.level": "1",
-        "com.forgerock.agents.ext.url.validation.ping.interval": "5",
+        "com.forgerock.agents.ext.url.validation.ping.interval": str(VALIDATOR_TICK_SECONDS),
         "com.forgerock.agents.ext.url.validation.ping.miss.count": "0",
         "com.forgerock.agents.ext.url.validation.ping.ok.count": "100",
         "com.forgerock.agents.init.retry.max": "1",
@@ -141,7 +232,9 @@ def configure_agent(conf, front, primary, alternate):
     conf.write_text("\n".join(bootstrap) + "\n", encoding="ascii")
 
 
-def verify_takeover(appcmd, pools, front, debug, primary_state, primary, alternate):
+def verify_takeover(appcmd, pools, front, debug, primary_probe, alternate_probe, fallback, iis_idle):
+    primary_state, primary = primary_probe
+    alternate_state, alternate = alternate_probe
     root_url = f"{front}/probe.txt"
     request(root_url, b"root")
     root_pid = command(appcmd, "list", "wp", f"/apppool.name:{pools[0]}", "/text:WP.NAME")
@@ -159,27 +252,40 @@ def verify_takeover(appcmd, pools, front, debug, primary_state, primary, alterna
     child = rf"\[\d+:{child_pid}\]"
     print(f"IIS worker PIDs are root {root_pid} and child {child_pid}", flush=True)
 
-    # Reset IIS inactivity, then open a primary probe shortly before its idle timeout.
+    # Reset IIS inactivity before starting the probe that will outlive the lease.
     request(root_url, b"root")
-    time.sleep(IDLE_SECONDS - 20)
+    idle_since = time.monotonic()
+    if iis_idle:
+        time.sleep(IDLE_SECONDS - 20)
     primary_state.hold.set()
     if not primary_state.started.wait(timeout=12):
         raise AssertionError("The root owner did not open a primary probe before going idle")
-    print("The outstanding primary probe is held while the root pool goes idle", flush=True)
+    print("The root worker's primary probe is held open", flush=True)
+    # The old owner already checked the other endpoints. Its stale decision will
+    # select the primary on success or the configured fallback on timeout.
+    alternate_state.available.set()
 
-    old_selection = wait_for_log(debug, rf"{child}.*{validator} fail-over to {re.escape(alternate)}", timeout=72)
-    if not is_suspended(root_pid):
-        raise AssertionError("The root owner was not suspended by IIS when the child took over")
-    if primary_state.probe_lost.is_set():
-        raise AssertionError("The original probe ended before it could exercise stale completion")
+    if iis_idle:
+        suspended = wait_for_suspension(root_pid, idle_since)
+        print(f"IIS suspended root worker {root_pid} after {suspended - idle_since:.1f}s of inactivity", flush=True)
+    with nullcontext() if iis_idle else suspend_worker(root_pid, debug):
+        if not iis_idle:
+            print(f"The fixture suspended root worker {root_pid}", flush=True)
+        old_selection = wait_for_log(debug, rf"{child}.*{validator} fail-over to {re.escape(alternate)}",
+                                     timeout=LEASE_SECONDS + VALIDATOR_TICK_SECONDS + 5)
+        probe_age = time.monotonic() - primary_state.started_at
+        print(f"Resuming root with probe age {probe_age:.1f}s, deadline {PROBE_DEADLINE_SECONDS}s, "
+              f"connection closed: {primary_state.probe_lost.is_set()}", flush=True)
     request(root_url, b"root")
     if command(appcmd, "list", "wp", f"/apppool.name:{pools[0]}", "/text:WP.NAME") != root_pid:
         raise AssertionError("IIS started a new root worker instead of resuming the owner")
     primary_state.release.set()
 
-    # This message records the old worker's decision, even if its publication was rejected.
-    attempted = wait_for_log(debug, rf"{root}.*{validator} continue with {re.escape(primary)}",
-                             after=old_selection)
+    # These messages follow the old worker's attempt to publish, including when
+    # its network deadline elapsed while it was suspended.
+    stale_decision = (rf"(?:continue with {re.escape(primary)}|"
+                      rf"none of the values are valid, defaulting to {re.escape(fallback)})")
+    attempted = wait_for_log(debug, rf"{root}.*{validator} {stale_decision}", after=old_selection)
     first_decision = rf"{child}.*{validator} (?:continue with|fail-over to|fail-back to) \S+"
     selected = wait_for_log(debug, first_decision, after=attempted)
     next_decision = debug.read_text(errors="replace")[attempted:selected]
@@ -188,7 +294,9 @@ def verify_takeover(appcmd, pools, front, debug, primary_state, primary, alterna
     print(f"IIS selected {alternate} in the child pool and kept it after the root worker resumed", flush=True)
 
 
-def run_test(archive, directory, primary_state, primary, alternate, password):
+def run_test(archive, directory, primary_probe, alternate_probe, fallback, password, iis_idle):
+    primary_state, primary = primary_probe
+    _, alternate = alternate_probe
     appcmd = Path(os.environ["SystemRoot"]) / "System32/inetsrv/appcmd.exe"
     site = f"WebAgentsLease{secrets.token_hex(4)}"
     pools = (site + "Root", site + "Child")
@@ -219,7 +327,8 @@ def run_test(archive, directory, primary_state, primary, alternate, password):
             for path in (www, agent / "lib"):
                 command("icacls", path, "/grant", f"IIS AppPool\\{pool}:(OI)(CI)(RX)")
         command("icacls", www, "/grant", "*S-1-5-17:(OI)(CI)(RX)")  # IUSR reads the static files.
-        command(appcmd, "set", "apppool", pools[0], "/processModel.idleTimeout:00:01:00",
+        idle_timeout = "00:01:00" if iis_idle else "00:00:00"
+        command(appcmd, "set", "apppool", pools[0], f"/processModel.idleTimeout:{idle_timeout}",
                 "/processModel.idleTimeoutAction:Suspend")
         command(appcmd, "set", "apppool", pools[1], "/processModel.idleTimeout:00:00:00")
         command(appcmd, "add", "site", f"/name:{site}", f"/bindings:http/{HOST}:{port_number}:",
@@ -231,10 +340,10 @@ def run_test(archive, directory, primary_state, primary, alternate, password):
         print(command(agent / "bin/agentadmin.exe", "--s", site_id, primary,
                       front, "/", "fixture-agent", pw, "--acceptLicence", "--forceInstall"), flush=True)
         instance = agent / "instances/agent_1"
-        configure_agent(instance / "config/agent.conf", front, primary, alternate)
+        configure_agent(instance / "config/agent.conf", front, primary, alternate, fallback)
         debug = instance / "logs/debug/debug.log"
         try:
-            verify_takeover(appcmd, pools, front, debug, primary_state, primary, alternate)
+            verify_takeover(appcmd, pools, front, debug, primary_probe, alternate_probe, fallback, iis_idle)
         except Exception:
             if debug.is_file():
                 diagnostics = ("am_get_agent_config():", "OpenAMHttpModule():",
@@ -253,13 +362,22 @@ def run_test(archive, directory, primary_state, primary, alternate, password):
             schema.unlink(missing_ok=True)
 
 
-def main(archive):
+def main(archive, iis_idle):
     password = secrets.token_hex(16)
     system_temp = Path(os.environ["SystemRoot"]) / "Temp"
     with tempfile.TemporaryDirectory(prefix="webagent-iis-", dir=system_temp) as tmp:
-        with openam_server(password) as (primary_state, primary), openam_server(password) as (_, alternate):
-            run_test(archive, Path(tmp), primary_state, primary, alternate, password)
+        with (openam_server(password) as primary_probe,
+              openam_server(password) as alternate_probe,
+              openam_server(password) as (fallback_state, fallback)):
+            alternate_state, _ = alternate_probe
+            alternate_state.available.clear()
+            fallback_state.available.clear()
+            run_test(archive, Path(tmp), primary_probe, alternate_probe, fallback, password, iis_idle)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path, help="packaged IIS agent ZIP")
+    parser.add_argument("--iis-idle", action="store_true", help="wait for IIS idle suspension")
+    args = parser.parse_args()
+    main(args.archive.resolve(), args.iis_idle)

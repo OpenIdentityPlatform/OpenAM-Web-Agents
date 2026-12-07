@@ -12,6 +12,7 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
 
 #include "platform.h"
@@ -63,7 +64,7 @@ void notification_worker(void *arg) {
         /* PolicyChangeNotification - ResourceName */
         if (!policy_change_run && strcmp(e->n, "ResourceName") == 0) {
             int rv;
-            rv = am_set_policy_cache_epoch(time(0));
+            rv = am_set_policy_cache_epoch(time(NULL));
             AM_LOG_DEBUG(r->instance_id, "%s policy change cache update status: %s",
                     thisfunc, am_strerror(rv));
             policy_change_run = AM_TRUE; /* one AM_POLICY_CHANGE_KEY update per PolicyChangeNotification is enough */

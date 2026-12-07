@@ -309,9 +309,9 @@ void url_validator_worker(void *arg) {
         AM_MUTEX_UNLOCK(&table_mutex);
 
         if (next_ok == 0) {
+            am_url_validator_publish(w, conf, conf->valid_default_url[0]);
             AM_LOG_WARNING(w->instance_id,
                     "%s none of the values are valid, defaulting to %s", thisfunc, url_list[0]);
-            am_url_validator_publish(w, conf, conf->valid_default_url[0]);
             break;
         }
 
@@ -321,8 +321,8 @@ void url_validator_worker(void *arg) {
             break;
         }
 
-        AM_LOG_INFO(w->instance_id, "%s fail-over to %s", thisfunc, url_list[i]);
         am_url_validator_publish(w, conf, conf->valid_default_url[i]);
+        AM_LOG_INFO(w->instance_id, "%s fail-over to %s", thisfunc, url_list[i]);
 
     } while (0);
 

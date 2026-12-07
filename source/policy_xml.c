@@ -12,7 +12,10 @@
  * information: "Portions copyright [year] [name of copyright owner]".
  *
  * Copyright 2014 - 2016 ForgeRock AS.
+ * Portions Copyright 2026 3A Systems, LLC.
  */
+
+#include <limits.h>
 
 #include "platform.h"
 #include "am.h"
@@ -115,7 +118,7 @@ int create_am_policy_result_node(const char *resource, size_t resource_size, str
     memcpy(policy_result->resource, resource, resource_size);
     policy_result->resource[resource_size] = '\0';
     policy_result->scope = -1;
-    policy_result->created = time(0);
+    policy_result->created = time(NULL);
     *node = policy_result;
     return 0;
 }
@@ -282,7 +285,8 @@ static void character_data(void *userData, const char *val, int len) {
     if (!ISVALID(ctx->attribute_name) || len <= 0
             || val[0] == '\r' || val[0] == '\n') return;
 
-    tmp = realloc(ctx->data, ctx->data_sz + len + 1);
+    tmp = ctx->data_sz > INT_MAX - len - 1 ? NULL
+            : realloc(ctx->data, (size_t) ctx->data_sz + (size_t) len + 1);
     if (tmp == NULL) {
         am_free(ctx->data);
         ctx->data = NULL;
@@ -291,7 +295,7 @@ static void character_data(void *userData, const char *val, int len) {
         return;
     }
     ctx->data = tmp;
-    memcpy(ctx->data + ctx->data_sz, val, len);
+    memcpy(ctx->data + ctx->data_sz, val, (size_t) len);
     ctx->data_sz += len;
     ctx->data[ctx->data_sz] = 0;
 }
