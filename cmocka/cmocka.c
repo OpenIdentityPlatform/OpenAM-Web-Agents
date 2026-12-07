@@ -32,7 +32,9 @@
 #include <signal.h>
 #endif
 
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -64,9 +66,13 @@
 #include <io.h>
 #include <sddl.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(SOLARIS)
 #include <sys/acl.h>
+#endif
+#ifdef __APPLE__
+#include <sys/mount.h>
 #endif
 #endif
 
@@ -1911,12 +1917,48 @@ enum cm_printf_type {
 };
 
 #ifdef __APPLE__
-static int cm_create_macos_xml_report(const char *path)
+static int cm_create_macos_mode_xml_report(const char *path, int flags, mode_t mode)
 {
-    const mode_t mode = 0600;
+#ifdef O_SEARCH
+    const int directory_flags = O_SEARCH | O_CLOEXEC;
+#else
+    const int directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+    const char *slash = strrchr(path, '/');
+    const char *name = path;
+    int parent;
+    int fd = -1;
+
+    if (slash != NULL) {
+        char directory[PATH_MAX];
+        size_t length = (size_t)(slash - path) + 1;
+        if (length >= sizeof(directory)) {
+            return -1;
+        }
+        memcpy(directory, path, length);
+        directory[length] = '\0';
+        parent = open(directory, directory_flags);
+        name = slash + 1;
+    } else {
+        parent = open(".", directory_flags);
+    }
+
+    if (parent != -1) {
+        /* Create on the same mount checked for extended security. */
+        if (fpathconf(parent, _PC_EXTENDED_SECURITY_NP) == 0) {
+            fd = openat(parent, name, flags, mode);
+        }
+        close(parent);
+    }
+    return fd;
+}
+
+static int cm_create_macos_xml_report(const char *path, int open_flags, mode_t mode)
+{
     filesec_t security = filesec_init();
     acl_t acl = acl_init(0);
     acl_flagset_t flags;
+    int try_mode = 0;
     int fd = -1;
 
     /* The BSD mode alone does not prevent inheritance of ACL entries. */
@@ -1925,7 +1967,8 @@ static int cm_create_macos_xml_report(const char *path)
         acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0 &&
         filesec_set_property(security, FILESEC_MODE, &mode) == 0 &&
         filesec_set_property(security, FILESEC_ACL, &acl) == 0) {
-        fd = openx_np(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, security);
+        fd = openx_np(path, open_flags, security);
+        try_mode = fd == -1 && (errno == EINVAL || errno == ENOTSUP);
     }
     if (acl != NULL) {
         acl_free(acl);
@@ -1934,16 +1977,14 @@ static int cm_create_macos_xml_report(const char *path)
         filesec_free(security);
     }
 
-    return fd;
+    return try_mode ? cm_create_macos_mode_xml_report(path, open_flags, mode) : fd;
 }
 #endif
 
+#ifdef _WIN32
 static FILE *cm_open_xml_report(const char *path)
 {
-    FILE *stream;
-    int fd;
-
-#ifdef _WIN32
+    const char *name = path;
     PSECURITY_DESCRIPTOR descriptor;
     SECURITY_ATTRIBUTES security = {sizeof(security), NULL, FALSE};
     FILE_DISPOSITION_INFO discard = {TRUE};
@@ -1951,6 +1992,20 @@ static FILE *cm_open_xml_report(const char *path)
     PACL acl;
     HANDLE handle;
     DWORD status;
+    FILE *stream;
+    int fd;
+
+    /* A stream shares its file's DACL. Reject stream paths before creating anything. */
+    if (strncmp(name, "\\\\?\\", 4) == 0 || strncmp(name, "\\\\.\\", 4) == 0) {
+        name += 4;
+    }
+    if (((name[0] >= 'A' && name[0] <= 'Z') ||
+         (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':') {
+        name += 2;
+    }
+    if (strchr(name, ':') != NULL) {
+        return NULL;
+    }
 
     /* Grant access to the owner and prevent inherited permissions. */
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
@@ -1967,6 +2022,11 @@ static FILE *cm_open_xml_report(const char *path)
     handle = CreateFileA(path, GENERIC_WRITE | WRITE_DAC | DELETE, 0, &security,
                          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (handle == INVALID_HANDLE_VALUE) {
+        LocalFree(descriptor);
+        return NULL;
+    }
+    if (GetFileType(handle) != FILE_TYPE_DISK) {
+        CloseHandle(handle);
         LocalFree(descriptor);
         return NULL;
     }
@@ -1993,22 +2053,85 @@ static FILE *cm_open_xml_report(const char *path)
         SetFileInformationByHandle(handle, FileDispositionInfo, &discard, sizeof(discard));
         _close(fd);
     }
-#else
-#ifdef __APPLE__
-    fd = cm_create_macos_xml_report(path);
-#else
-    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-#endif
-    if (fd == -1) {
-        return NULL;
-    }
-    stream = fdopen(fd, "w");
-    if (stream == NULL) {
-        close(fd);
-    }
-#endif
 
     return stream;
+}
+#else
+static int cm_xml_report_is_private(int fd)
+{
+    struct stat info;
+#ifdef __APPLE__
+    struct statfs volume;
+#endif
+#ifdef SOLARIS
+    acl_t *acl = NULL;
+#endif
+
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        return 0;
+    }
+#ifdef __APPLE__
+    if (fstatfs(fd, &volume) != 0 || (volume.f_flags & MNT_IGNORE_OWNERSHIP) != 0) {
+        return 0;
+    }
+#endif
+#ifdef SOLARIS
+    /* ZFS can inherit ACEs that grant access beyond the mode bits. */
+    if (facl_get(fd, ACL_NO_TRIVIAL, &acl) != 0) {
+        return 0;
+    }
+    if (acl != NULL) {
+        acl_free(acl);
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+static int cm_create_posix_xml_report(const char *path)
+{
+    const int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+    const mode_t mode = 0600;
+    int fd;
+
+#ifdef __APPLE__
+    fd = cm_create_macos_xml_report(path, flags, mode);
+#else
+    fd = open(path, flags, mode);
+#endif
+    if (fd != -1 && !cm_xml_report_is_private(fd)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
+struct cm_xml_output {
+    FILE *stream;
+#ifndef _WIN32
+    int fd;
+#endif
+};
+
+static void cm_xml_printf(const struct cm_xml_output *output, const char *format, ...)
+    CMOCKA_PRINTF_ATTRIBUTE(2, 3);
+
+static void cm_xml_printf(const struct cm_xml_output *output, const char *format, ...)
+{
+    va_list args;
+
+    va_start(args, format);
+    if (output->stream != NULL) {
+        vfprintf(output->stream, format, args);
+    }
+#ifndef _WIN32
+    else {
+        vdprintf(output->fd, format, args);
+    }
+#endif
+    va_end(args);
 }
 
 static void cmprintf_group_finish_xml(const char *group_name,
@@ -2019,46 +2142,54 @@ static void cmprintf_group_finish_xml(const char *group_name,
                                       double total_runtime,
                                       struct CMUnitTestState *cm_tests)
 {
-    FILE *fp = stdout;
+    struct cm_xml_output output;
     const char *path = getenv("CMOCKA_XML_FILE");
     size_t i;
 
+    output.stream = stdout;
+#ifndef _WIN32
+    output.fd = -1;
+#endif
     if (path != NULL) {
-        fp = cm_open_xml_report(path);
-        if (fp == NULL) {
-            fp = stderr;
-        }
+#ifdef _WIN32
+        FILE *stream = cm_open_xml_report(path);
+        output.stream = stream != NULL ? stream : stderr;
+#else
+        /* Write to the descriptor so creation needs no subsequent fdopen(). */
+        output.fd = cm_create_posix_xml_report(path);
+        output.stream = output.fd == -1 ? stderr : NULL;
+#endif
     }
 
-    fprintf(fp, "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
-    fprintf(fp, "<testsuites>\n");
-    fprintf(fp, "  <testsuite name=\"%s\" time=\"%.3f\" "
-                "tests=\"%u\" failures=\"%u\" errors=\"%u\" skipped=\"%u\" >\n",
-                group_name,
-                total_runtime * 1000, /* miliseconds */
-                (unsigned)total_executed,
-                (unsigned)total_failed,
-                (unsigned)total_errors,
-                (unsigned)total_skipped);
+    cm_xml_printf(&output, "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
+    cm_xml_printf(&output, "<testsuites>\n");
+    cm_xml_printf(&output, "  <testsuite name=\"%s\" time=\"%.3f\" "
+                           "tests=\"%u\" failures=\"%u\" errors=\"%u\" skipped=\"%u\" >\n",
+                  group_name,
+                  total_runtime * 1000, /* miliseconds */
+                  (unsigned)total_executed,
+                  (unsigned)total_failed,
+                  (unsigned)total_errors,
+                  (unsigned)total_skipped);
 
     for (i = 0; i < total_executed; i++) {
         struct CMUnitTestState *cmtest = &cm_tests[i];
 
-        fprintf(fp, "    <testcase name=\"%s\" time=\"%.3f\" >\n",
-                cmtest->test->name, cmtest->runtime * 1000);
+        cm_xml_printf(&output, "    <testcase name=\"%s\" time=\"%.3f\" >\n",
+                      cmtest->test->name, cmtest->runtime * 1000);
 
         switch (cmtest->status) {
         case CM_TEST_ERROR:
         case CM_TEST_FAILED:
             if (cmtest->error_message != NULL) {
-                fprintf(fp, "      <failure><![CDATA[%s]]></failure>\n",
-                        cmtest->error_message);
+                cm_xml_printf(&output, "      <failure><![CDATA[%s]]></failure>\n",
+                              cmtest->error_message);
             } else {
-                fprintf(fp, "      <failure message=\"Unknown error\" />\n");
+                cm_xml_printf(&output, "      <failure message=\"Unknown error\" />\n");
             }
             break;
         case CM_TEST_SKIPPED:
-            fprintf(fp, "      <skipped/>\n");
+            cm_xml_printf(&output, "      <skipped/>\n");
             break;
 
         case CM_TEST_PASSED:
@@ -2066,15 +2197,21 @@ static void cmprintf_group_finish_xml(const char *group_name,
             break;
         }
 
-        fprintf(fp, "    </testcase>\n");
+        cm_xml_printf(&output, "    </testcase>\n");
     }
 
-    fprintf(fp, "  </testsuite>\n");
-    fprintf(fp, "</testsuites>\n");
+    cm_xml_printf(&output, "  </testsuite>\n");
+    cm_xml_printf(&output, "</testsuites>\n");
 
-    if (fp != stdout && fp != stderr) {
-        fclose(fp);
+#ifdef _WIN32
+    if (output.stream != stdout && output.stream != stderr) {
+        fclose(output.stream);
     }
+#else
+    if (output.fd != -1) {
+        close(output.fd);
+    }
+#endif
 }
 
 static void cmprintf_group_start_standard(const size_t num_tests)
