@@ -423,7 +423,7 @@ static FILE *lock_instance_inventory(void) {
 static FILE *open_instance_inventory(const char *path, am_bool_t append) {
 #ifdef _WIN32
     if (append) {
-        return open_admin_file(path, FILE_APPEND_DATA, FILE_SHARE_READ, OPEN_ALWAYS, _O_APPEND | _O_TEXT, "a");
+        return open_admin_file(path, GENERIC_WRITE, FILE_SHARE_READ, OPEN_ALWAYS, _O_APPEND | _O_TEXT, "a");
     }
     /* A reader can finish reading the old inventory during ReplaceFile. */
     return open_admin_file(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING,
@@ -905,15 +905,38 @@ static void remove_obsolete_properties(property_map_t* property_map) {
  * @param gid The gid of the group specified by "Group" in the conf.d file in the case of Apache
  */
 /* The caller holds the inventory lock through configuration and any rollback. */
-static int append_instance_configuration(const char *name, const char *path, const char *web,
-        am_bool_t *write_attempted) {
-    int status = AM_FILE_ERROR;
-    FILE *stream;
-    stream = open_instance_inventory(instance_config, AM_TRUE);
-    if (stream != NULL) {
-        *write_attempted = AM_TRUE;
-        int written = fprintf(stream, "%s %s %s\n", name, path, web);
-        if (fclose(stream) == 0 && written >= 0) status = AM_SUCCESS;
+static int append_instance_configuration(const char *name, const char *path, const char *web) {
+    FILE *stream = open_instance_inventory(instance_config, AM_TRUE);
+    int rollback_fd, written, status, restore_status = 0;
+
+    if (stream == NULL) return AM_FILE_ERROR;
+
+    /* Keep a descriptor for the same file after fclose flushes and closes the stream. */
+#ifdef _WIN32
+    int fd = _fileno(stream);
+    int64_t original_size = _filelengthi64(fd);
+    rollback_fd = original_size < 0 ? -1 : _dup(fd);
+#else
+    int fd = fileno(stream);
+    off_t original_size = lseek(fd, 0, SEEK_END);
+    rollback_fd = original_size < 0 ? -1 : dup(fd);
+#endif
+    if (rollback_fd == -1) {
+        fclose(stream);
+        return AM_FILE_ERROR;
+    }
+
+    written = fprintf(stream, "%s %s %s\n", name, path, web);
+    status = fclose(stream) == 0 && written >= 0 ? AM_SUCCESS : AM_FILE_ERROR;
+#ifdef _WIN32
+    if (status != AM_SUCCESS) restore_status = _chsize_s(rollback_fd, original_size);
+    _close(rollback_fd);
+#else
+    if (status != AM_SUCCESS) restore_status = ftruncate(rollback_fd, original_size);
+    close(rollback_fd);
+#endif
+    if (restore_status != 0) {
+        fprintf(stderr, "\nCould not restore the instance inventory %s after a failed append.\n", instance_config);
     }
     return status;
 }
@@ -932,7 +955,7 @@ static int create_agent_instance(int status,
     FILE* f = NULL;
     FILE *lock;
     int rv = AM_ERROR;
-    am_bool_t registered = AM_FALSE, inventory_write_attempted = AM_FALSE;
+    am_bool_t registered = AM_FALSE;
     char* created_name_path = NULL;
     char* created_name_simple = NULL;
     
@@ -1301,8 +1324,7 @@ static int create_agent_instance(int status,
     }
 
     if (rv == AM_SUCCESS) {
-        rv = append_instance_configuration(created_name_simple, created_name_path, web_conf_path,
-                &inventory_write_attempted);
+        rv = append_instance_configuration(created_name_simple, created_name_path, web_conf_path);
         if (rv == AM_SUCCESS) {
             registered = AM_TRUE;
             install_log("agent instance configuration updated");
@@ -1456,10 +1478,8 @@ static int create_agent_instance(int status,
     /* Keep the inventory entry available for a retry if directory removal fails. */
     if (rv != AM_SUCCESS) {
         install_log("cleaning up agent configuration and directory %s", created_name_path);
-        if (remove_instance_directory(created_name_path) && inventory_write_attempted) {
-            int cleanup = am_cleanup_instance(instance_config, created_name_simple);
-            /* A failed append can leave a record even when the stream reports an error. */
-            if (cleanup != AM_NOT_FOUND || registered) report_configuration_update(instance_config, cleanup);
+        if (remove_instance_directory(created_name_path) && registered) {
+            remove_instance_configuration(instance_config, created_name_simple);
         }
     }
 
