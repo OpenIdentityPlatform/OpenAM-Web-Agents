@@ -21,7 +21,6 @@
 #include "am.h"
 #include "utility.h"
 #include "error.h"
-#include "pcre.h"
 #include "zlib.h"  
 #include "list.h" 
 #include "thread.h"
@@ -247,92 +246,99 @@ char is_big_endian() {
  *         AM_FAIL (1) if there is no match, or the pattern doesn't compile
  */
 am_return_t match(unsigned long instance_id, const char *subject, const char *pattern) {
-    pcre* x = NULL;
-    const char* error;
-    int erroroffset, rc = -1;
-    int offsets[3];
-    am_return_t result = AM_OK;
+    int error, rc;
+    PCRE2_SIZE erroroffset;
+    pcre2_code *code;
+    pcre2_match_data *data;
 
     if (subject == NULL || pattern == NULL) {
-        return result;
+        return AM_OK;
     }
-    x = pcre_compile(pattern, 0, &error, &erroroffset, NULL);
-    if (x == NULL) {
-        AM_LOG_DEBUG(instance_id, "match: pcre_compile failed on \"%s\" with error %s", pattern, (error == NULL) ? "unknown" : error);
+
+    code = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, 0,
+            &error, &erroroffset, NULL);
+    if (code == NULL) {
+        PCRE2_UCHAR message[256];
+        rc = pcre2_get_error_message(error, message, sizeof (message));
+        AM_LOG_DEBUG(instance_id, "match: pcre2_compile failed on \"%s\" at offset %zu: %s",
+                pattern, erroroffset, rc < 0 ? "unknown error" : (const char *)message);
         return AM_FAIL;
     }
 
-    rc = pcre_exec(x, NULL, subject, (int) strlen(subject), 0, 0, offsets, 3);
+    data = pcre2_match_data_create(1, NULL);
+    if (data == NULL) {
+        pcre2_code_free(code);
+        AM_LOG_ERROR(instance_id, "match: could not allocate PCRE2 match data");
+        return AM_FAIL;
+    }
+
+    rc = pcre2_match(code, (PCRE2_SPTR)subject, strlen(subject), 0, 0, data, NULL);
+    pcre2_match_data_free(data);
+    pcre2_code_free(code);
+
+    /* A zero result is a match with more captures than the single output pair holds. */
     if (rc < 0) {
         AM_LOG_DEBUG(instance_id, "match(): '%s' does not match '%s'", subject, pattern);
-        result = AM_FAIL;
-    } else {
-        AM_LOG_DEBUG(instance_id, "match(): '%s' matches '%s'", subject, pattern);
+        return AM_FAIL;
     }
-    pcre_free(x);
-
-    return result;
+    AM_LOG_DEBUG(instance_id, "match(): '%s' matches '%s'", subject, pattern);
+    return AM_OK;
 }
 
 /**
  * Match groups specified in the compiled regular expression against the subject specified.
  * The matching groups are returned in bulk in the return value as a number of null separated strings.
  *
- * @param x: the compiled regular expression
- * @param capture_groups: the number of capture groups specified in the regular expression
+ * @param code: the compiled regular expression
  * @param subject: the string to be matched against the regular expression
- * @param len: initially set to the length of the subject, this is changed to be a count of the number
- *        of strings stored in the return value, separated by null strings.
- * 
- * @return null separated matching strings
+ * @param len: initially the subject length, then the number of captured strings
+ *
+ * @return null separated non-empty captures in match and group order
  */
-char *match_group(pcre *x, int capture_groups, const char *subject, size_t *len) {
+char *match_group(pcre2_code *code, const char *subject, size_t *len) {
+    size_t count = 0, slen = *len, ret_len = 0;
+    PCRE2_SIZE offset = 0;
+    uint32_t options = 0;
+    char *result = NULL;
+    pcre2_match_data *data;
+    int rc;
 
-    /* pcre itself needs space in the max_capture_groups */
-    int max_capture_groups = (capture_groups + 1) * 3;
-    size_t k = 0, slen = *len, ret_len = 0;
-    int i, rc;
-    unsigned int offset = 0;
-    char* result = NULL;
-    int* ovector;
-
-    if (x == NULL || subject == NULL) {
+    if (code == NULL || subject == NULL) {
         return NULL;
     }
-    if ((ovector = calloc(max_capture_groups, sizeof (int))) == NULL) {
+    data = pcre2_match_data_create_from_pattern(code, NULL);
+    if (data == NULL) {
         return NULL;
     }
-    while (offset < slen && (rc = pcre_exec(x, 0, subject, (int) slen, offset, 0, ovector, max_capture_groups)) >= 0) {
-        for (i = 1 /* skip the first pair: "identify the portion of the subject string matched by the entire pattern" */;
-                i < rc; ++i) {
-            const char *rslt = NULL;
-            int substring_len = pcre_get_substring(subject, ovector, rc, i, &rslt);
-            if (substring_len > 0) {
-                size_t substring_size = (size_t) substring_len;
-                char *ret_tmp = ret_len > SIZE_MAX - substring_size - 1 ? NULL
-                        : realloc(result, ret_len + substring_size + 1);
-                if (ret_tmp == NULL) {
-                    am_free(result);
-                    pcre_free_substring(rslt);
-                    free(ovector);
-                    return NULL;
-                }
-                result = ret_tmp;
-
-                /* return value is stored as:
-                 * key\0value\0...
-                 */
-                memcpy(result + ret_len, rslt, substring_size);
-                result[ret_len + substring_size] = '\0';
-                ret_len += substring_size + 1;
-                k++;
+    while (offset < slen && (rc = pcre2_match(code, (PCRE2_SPTR)subject,
+            slen, offset, options, data, NULL)) > 0) {
+        const PCRE2_SIZE *ovector = pcre2_get_ovector_pointer(data);
+        for (int i = 1; i < rc; ++i) {
+            PCRE2_SIZE start = ovector[2 * i], end = ovector[2 * i + 1];
+            if (start == PCRE2_UNSET || end <= start) {
+                continue;
             }
-            pcre_free_substring(rslt);
+
+            size_t substring_size = end - start;
+            char *tmp = substring_size >= SIZE_MAX - ret_len ? NULL
+                    : realloc(result, ret_len + substring_size + 1);
+            if (tmp == NULL) {
+                free(result);
+                pcre2_match_data_free(data);
+                return NULL;
+            }
+            result = tmp;
+            memcpy(result + ret_len, subject + start, substring_size);
+            result[ret_len + substring_size] = '\0';
+            ret_len += substring_size + 1;
+            count++;
         }
-        offset = ovector[1];
+        if (!pcre2_next_match(data, &offset, &options)) {
+            break;
+        }
     }
-    *len = k;
-    free(ovector);
+    *len = count;
+    pcre2_match_data_free(data);
     return result;
 }
 

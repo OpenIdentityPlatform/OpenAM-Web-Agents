@@ -70,7 +70,7 @@ make VERSION="$version" check
 echo "Checking the packaged Varnish $release module"
 unzip -q "build/$archive" -d "$work/package"
 package=$work/package/web_agents/$agent
-for path in config/agent.conf.template config/agent.vcl.template legal/CDDLv1.0.txt legal/THIRDPARTYREADME.txt; do
+for path in config/agent.conf.template config/agent.vcl.template legal/CDDLv1.0.txt legal/THIRDPARTYREADME.txt legal/PCRE2.txt; do
     test -s "$package/$path"
 done
 for binary in "$server" "$package/bin/agentadmin" "$package/lib/libvmod_am.so"; do

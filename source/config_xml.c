@@ -21,7 +21,6 @@
 #include "am.h"
 #include "utility.h"
 #include "expat.h"
-#include "pcre.h"
 
 /*
  * XML parser for 'identitydetails' element (agent profile)
@@ -34,7 +33,7 @@ typedef struct {
     int data_sz;
     int status;
     am_config_t *conf;
-    pcre *rgx;
+    pcre2_code *rgx;
     void *parser;
     char log_enable;
 } am_xml_parser_ctx_t;
@@ -247,7 +246,7 @@ static void parse_config_value(am_xml_parser_ctx_t *x, const char *prm, int type
             v = strndup(val, len);
             if (v == NULL) break;
 
-            mv = match_group(x->rgx, 2 /* groups in [key]=value */, v, &slen);
+            mv = match_group(x->rgx, v, &slen);
             free(v);
             if (mv == NULL) break;
 
@@ -530,9 +529,9 @@ am_config_t *am_parse_config_xml(unsigned long instance_id, const char *xml, siz
     am_config_t *r = NULL;
     char *begin, *stream = NULL;
     size_t data_sz;
-    pcre *x = NULL;
-    const char *error = NULL;
-    int erroroffset;
+    pcre2_code *x;
+    int error;
+    PCRE2_SIZE erroroffset;
 
     am_xml_parser_ctx_t xctx = {.setting_value = 0,
         .conf = NULL, .rgx = NULL, .parser = NULL, .log_enable = log_enable,
@@ -544,15 +543,19 @@ am_config_t *am_parse_config_xml(unsigned long instance_id, const char *xml, siz
     }
 
     /* match [key]=value returned within <value>[key]=value_of_a_key</value> element */
-    x = pcre_compile("(?<=\\[)(.+?)(?=\\])\\]\\s*\\=\\s*(.+)", 0, &error, &erroroffset, NULL);
+    x = pcre2_compile((PCRE2_SPTR)"(?<=\\[)(.+?)(?=\\])\\]\\s*\\=\\s*(.+)",
+            PCRE2_ZERO_TERMINATED, 0, &error, &erroroffset, NULL);
     if (x == NULL) {
-        AM_LOG_ERROR(instance_id, "%s pcre error %s", thisfunc, error == NULL ? "" : error);
+        PCRE2_UCHAR message[256];
+        int rc = pcre2_get_error_message(error, message, sizeof (message));
+        AM_LOG_ERROR(instance_id, "%s pcre2 error at offset %zu: %s", thisfunc,
+                erroroffset, rc < 0 ? "unknown error" : (const char *)message);
     }
 
     r = calloc(1, sizeof (am_config_t));
     if (r == NULL) {
         AM_LOG_ERROR(instance_id, "%s memory allocation error", thisfunc);
-        pcre_free(x);
+        pcre2_code_free(x);
         return NULL;
     }
     r->instance_id = instance_id;
@@ -599,7 +602,7 @@ am_config_t *am_parse_config_xml(unsigned long instance_id, const char *xml, siz
         AM_LOG_ERROR(instance_id, "%s %s", thisfunc, am_strerror(xctx.status));
     }
 
-    pcre_free(x);
+    pcre2_code_free(x);
 
     decrypt_agent_passwords(r);
     update_agent_configuration_ttl(r);

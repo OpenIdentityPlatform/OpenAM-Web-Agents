@@ -33,6 +33,14 @@ For outbound HTTPS, the agent loads the installed OpenSSL libraries at runtime. 
 
 With OpenSSL 1.1.1, 3.x and 4.x, the agent can negotiate TLS 1.3 by default. An explicit `com.forgerock.agents.config.ciphers` list restricts negotiation to TLS 1.2 and earlier, where OpenSSL can apply that list.
 
+### Upgrading from a PCRE1-based agent
+
+The Web Agent bundles PCRE2 for configured URL expressions. Review existing
+URL validation, logout and not-enforced patterns before upgrading. For example,
+PCRE2 rejects unknown letter escapes that PCRE1 could interpret as literal
+characters. Remove the backslash where the pattern is meant to match a literal
+letter.
+
 ## How to build
 
 Open a [Build workflow run](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/actions/workflows/build.yml) and download the ZIP for your server, OS and CPU from **Artifacts**. Each successful job uploads its tested package for five days. The agent module must match the server's architecture.

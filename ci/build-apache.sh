@@ -58,7 +58,7 @@ trap 'rm -rf "$scratch"' EXIT
 unzip -qt "$zip"
 unzip -q "$zip" -d "$scratch"
 dir="$scratch/web_agents/$agent"
-for entry in bin/agentadmin lib/mod_openam.so legal/CDDLv1.0.txt legal/THIRDPARTYREADME.txt config/agent.conf.template; do
+for entry in bin/agentadmin lib/mod_openam.so legal/CDDLv1.0.txt legal/THIRDPARTYREADME.txt legal/PCRE2.txt config/agent.conf.template; do
     test -s "$dir/$entry" || { echo "Missing or empty: $entry" >&2; exit 1; }
 done
 for binary in "$httpd" "$dir/bin/agentadmin" "$dir/lib/mod_openam.so"; do

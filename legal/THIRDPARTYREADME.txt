@@ -140,7 +140,7 @@ Version: pcre/pcre.h, pcre/pcre_get.c, pcre/pcre_string_utils.c,
          pcre/pcre_config.h, pcre/pcre_newline.c, pcre/pcre_version.c,
          pcre/pcre_dfa_exec.c, pcre/pcre_ord2utf8.c, pcre/pcre_xclass.c,
          pcre/pcre_exec.c, pcre/pcre_printint.c, pcre/ucp.h,
-         pcre/pcre_fullinfo.c, pcre/pcre_refcount.c, 8.36
+         pcre/pcre_fullinfo.c, pcre/pcre_refcount.c, 8.36 (Windows Apache test fixture)
 Copyright: Copyright (c) 1997-2014 University of Cambridge All rights reserved.
            Copyright (c) 2009-2014 Zoltan Herczeg All rights reserved.
            Copyright (c) 2007-2012, Google Inc. All rights reserved.
@@ -175,6 +175,17 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+
+***************************************************************************
+PCRE2
+***************************************************************************
+
+Version: PCRE2 10.49 (pcre2/)
+Source: https://github.com/PCRE2Project/pcre2/releases/tag/pcre2-10.49
+Archive: pcre2-10.49.tar.gz
+SHA-256: 929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae
+License and copyright notices: PCRE2.txt
 
 
 ***************************************************************************

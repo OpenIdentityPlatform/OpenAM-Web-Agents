@@ -1,9 +1,10 @@
+# Portions Copyright 2026 3A Systems, LLC.
 
 SRC = ../source
 
 CC = cc
 
-CFLAGS = -D_GNU_SOURCE -DINTEGRATION_TEST -std=gnu99 -O3 -pthread -I$(SRC) -I../pcre
+CFLAGS = -D_GNU_SOURCE -DINTEGRATION_TEST -std=gnu99 -O3 -pthread -I$(SRC) -I../pcre2 -DPCRE2_CODE_UNIT_WIDTH=8 -DPCRE2_STATIC
 
 LDFLAGS = -lpthread 
 
