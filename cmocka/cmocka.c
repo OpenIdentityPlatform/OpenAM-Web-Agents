@@ -1926,6 +1926,7 @@ static int cm_create_macos_mode_xml_report(const char *path, int flags, mode_t m
 #endif
     const char *slash = strrchr(path, '/');
     const char *name = path;
+    struct statfs volume;
     int parent;
     int fd = -1;
 
@@ -1944,8 +1945,13 @@ static int cm_create_macos_mode_xml_report(const char *path, int flags, mode_t m
     }
 
     if (parent != -1) {
-        /* Create on the same mount checked for extended security. */
-        if (fpathconf(parent, _PC_EXTENDED_SECURITY_NP) == 0) {
+        /* Network mounts can hide server ACLs even with extended security disabled. */
+        if (fstatfs(parent, &volume) == 0 &&
+            (volume.f_flags & MNT_LOCAL) != 0 &&
+            (volume.f_flags & MNT_IGNORE_OWNERSHIP) == 0 &&
+            (strcmp(volume.f_fstypename, "apfs") == 0 ||
+             strcmp(volume.f_fstypename, "hfs") == 0) &&
+            fpathconf(parent, _PC_EXTENDED_SECURITY_NP) == 0) {
             fd = openat(parent, name, flags, mode);
         }
         close(parent);
@@ -2057,14 +2063,57 @@ static FILE *cm_open_xml_report(const char *path)
     return stream;
 }
 #else
+#ifdef SOLARIS
+static int cm_solaris_xml_acl_is_private(int fd)
+{
+    const uint32_t public_metadata = ACE_READ_NAMED_ATTRS | ACE_READ_ATTRIBUTES |
+                                     ACE_READ_ACL | ACE_SYNCHRONIZE;
+    acl_t *acl = NULL;
+    ace_t *entries;
+    int count, i;
+    int is_private = 0;
+
+    if (facl_get(fd, ACL_NO_TRIVIAL, &acl) != 0) {
+        return 0;
+    }
+    if (acl == NULL) {
+        return 1;
+    }
+    acl_free(acl);
+
+    count = facl(fd, ACE_GETACLCNT, 0, NULL);
+    if (count <= 0 || count > 2 * MAX_ACL_ENTRIES) {
+        return 0;
+    }
+    entries = libc_malloc((size_t)count * sizeof(*entries));
+    if (entries == NULL) {
+        return 0;
+    }
+    if (facl(fd, ACE_GETACL, count, entries) == count) {
+        /* Denials can only restrict access. Non-owners may read metadata. */
+        for (i = 0; i < count; i++) {
+            const ace_t *entry = &entries[i];
+            if (entry->a_type == ACE_ACCESS_DENIED_ACE_TYPE) {
+                continue;
+            }
+            if (entry->a_type != ACE_ACCESS_ALLOWED_ACE_TYPE ||
+                ((entry->a_flags & ACE_TYPE_FLAGS) != ACE_OWNER &&
+                 (entry->a_access_mask & ~public_metadata) != 0)) {
+                break;
+            }
+        }
+        is_private = i == count;
+    }
+    libc_free(entries);
+    return is_private;
+}
+#endif
+
 static int cm_xml_report_is_private(int fd)
 {
     struct stat info;
 #ifdef __APPLE__
     struct statfs volume;
-#endif
-#ifdef SOLARIS
-    acl_t *acl = NULL;
 #endif
 
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
@@ -2078,15 +2127,10 @@ static int cm_xml_report_is_private(int fd)
 #endif
 #ifdef SOLARIS
     /* ZFS can inherit ACEs that grant access beyond the mode bits. */
-    if (facl_get(fd, ACL_NO_TRIVIAL, &acl) != 0) {
-        return 0;
-    }
-    if (acl != NULL) {
-        acl_free(acl);
-        return 0;
-    }
-#endif
+    return cm_solaris_xml_acl_is_private(fd);
+#else
     return 1;
+#endif
 }
 
 static int cm_create_posix_xml_report(const char *path)
@@ -2112,13 +2156,14 @@ struct cm_xml_output {
     FILE *stream;
 #ifndef _WIN32
     int fd;
+    int write_failed;
 #endif
 };
 
-static void cm_xml_printf(const struct cm_xml_output *output, const char *format, ...)
+static void cm_xml_printf(struct cm_xml_output *output, const char *format, ...)
     CMOCKA_PRINTF_ATTRIBUTE(2, 3);
 
-static void cm_xml_printf(const struct cm_xml_output *output, const char *format, ...)
+static void cm_xml_printf(struct cm_xml_output *output, const char *format, ...)
 {
     va_list args;
 
@@ -2127,11 +2172,65 @@ static void cm_xml_printf(const struct cm_xml_output *output, const char *format
         vfprintf(output->stream, format, args);
     }
 #ifndef _WIN32
-    else {
-        vdprintf(output->fd, format, args);
+    else if (!output->write_failed) {
+        output->write_failed = vdprintf(output->fd, format, args) < 0;
     }
 #endif
     va_end(args);
+}
+
+static void cm_write_xml_report(struct cm_xml_output *output,
+                                const char *group_name,
+                                size_t total_executed,
+                                size_t total_failed,
+                                size_t total_errors,
+                                size_t total_skipped,
+                                double total_runtime,
+                                struct CMUnitTestState *cm_tests)
+{
+    size_t i;
+
+    cm_xml_printf(output, "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
+    cm_xml_printf(output, "<testsuites>\n");
+    cm_xml_printf(output, "  <testsuite name=\"%s\" time=\"%.3f\" "
+                           "tests=\"%u\" failures=\"%u\" errors=\"%u\" skipped=\"%u\" >\n",
+                  group_name,
+                  total_runtime * 1000, /* miliseconds */
+                  (unsigned)total_executed,
+                  (unsigned)total_failed,
+                  (unsigned)total_errors,
+                  (unsigned)total_skipped);
+
+    for (i = 0; i < total_executed; i++) {
+        struct CMUnitTestState *cmtest = &cm_tests[i];
+
+        cm_xml_printf(output, "    <testcase name=\"%s\" time=\"%.3f\" >\n",
+                      cmtest->test->name, cmtest->runtime * 1000);
+
+        switch (cmtest->status) {
+        case CM_TEST_ERROR:
+        case CM_TEST_FAILED:
+            if (cmtest->error_message != NULL) {
+                cm_xml_printf(output, "      <failure><![CDATA[%s]]></failure>\n",
+                              cmtest->error_message);
+            } else {
+                cm_xml_printf(output, "      <failure message=\"Unknown error\" />\n");
+            }
+            break;
+        case CM_TEST_SKIPPED:
+            cm_xml_printf(output, "      <skipped/>\n");
+            break;
+
+        case CM_TEST_PASSED:
+        case CM_TEST_NOT_STARTED:
+            break;
+        }
+
+        cm_xml_printf(output, "    </testcase>\n");
+    }
+
+    cm_xml_printf(output, "  </testsuite>\n");
+    cm_xml_printf(output, "</testsuites>\n");
 }
 
 static void cmprintf_group_finish_xml(const char *group_name,
@@ -2144,11 +2243,11 @@ static void cmprintf_group_finish_xml(const char *group_name,
 {
     struct cm_xml_output output;
     const char *path = getenv("CMOCKA_XML_FILE");
-    size_t i;
 
     output.stream = stdout;
 #ifndef _WIN32
     output.fd = -1;
+    output.write_failed = 0;
 #endif
     if (path != NULL) {
 #ifdef _WIN32
@@ -2161,47 +2260,8 @@ static void cmprintf_group_finish_xml(const char *group_name,
 #endif
     }
 
-    cm_xml_printf(&output, "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
-    cm_xml_printf(&output, "<testsuites>\n");
-    cm_xml_printf(&output, "  <testsuite name=\"%s\" time=\"%.3f\" "
-                           "tests=\"%u\" failures=\"%u\" errors=\"%u\" skipped=\"%u\" >\n",
-                  group_name,
-                  total_runtime * 1000, /* miliseconds */
-                  (unsigned)total_executed,
-                  (unsigned)total_failed,
-                  (unsigned)total_errors,
-                  (unsigned)total_skipped);
-
-    for (i = 0; i < total_executed; i++) {
-        struct CMUnitTestState *cmtest = &cm_tests[i];
-
-        cm_xml_printf(&output, "    <testcase name=\"%s\" time=\"%.3f\" >\n",
-                      cmtest->test->name, cmtest->runtime * 1000);
-
-        switch (cmtest->status) {
-        case CM_TEST_ERROR:
-        case CM_TEST_FAILED:
-            if (cmtest->error_message != NULL) {
-                cm_xml_printf(&output, "      <failure><![CDATA[%s]]></failure>\n",
-                              cmtest->error_message);
-            } else {
-                cm_xml_printf(&output, "      <failure message=\"Unknown error\" />\n");
-            }
-            break;
-        case CM_TEST_SKIPPED:
-            cm_xml_printf(&output, "      <skipped/>\n");
-            break;
-
-        case CM_TEST_PASSED:
-        case CM_TEST_NOT_STARTED:
-            break;
-        }
-
-        cm_xml_printf(&output, "    </testcase>\n");
-    }
-
-    cm_xml_printf(&output, "  </testsuite>\n");
-    cm_xml_printf(&output, "</testsuites>\n");
+    cm_write_xml_report(&output, group_name, total_executed, total_failed,
+                        total_errors, total_skipped, total_runtime, cm_tests);
 
 #ifdef _WIN32
     if (output.stream != stdout && output.stream != stderr) {
@@ -2209,7 +2269,12 @@ static void cmprintf_group_finish_xml(const char *group_name,
     }
 #else
     if (output.fd != -1) {
-        close(output.fd);
+        int close_status = close(output.fd);
+        if (output.write_failed || close_status != 0) {
+            output.stream = stderr;
+            cm_write_xml_report(&output, group_name, total_executed, total_failed,
+                                total_errors, total_skipped, total_runtime, cm_tests);
+        }
     }
 #endif
 }
