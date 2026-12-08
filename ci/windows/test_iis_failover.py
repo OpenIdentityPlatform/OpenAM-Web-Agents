@@ -18,6 +18,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
+from http.client import HTTPException
 from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.error import HTTPError
 from urllib.request import urlopen
 import zipfile
 
@@ -116,9 +118,40 @@ def wait_for_log(path, pattern, after=0, timeout=25):
 
 
 def request(url, expected):
-    with urlopen(url, timeout=10) as response:
-        if response.status != 200 or response.read() != expected:
-            raise AssertionError(f"Unexpected IIS response for {url}")
+    try:
+        with urlopen(url, timeout=10) as response:
+            if response.status != 200 or response.read() != expected:
+                raise AssertionError(f"Unexpected IIS response for {url}")
+    except HTTPError as error:
+        try:
+            with error:
+                body = error.read(8192).decode("utf-8", errors="replace")
+            print(f"IIS HTTP {error.code} response for {url}\n{body}", file=sys.stderr, flush=True)
+        except (OSError, HTTPException) as read_error:
+            print(f"Could not read the IIS error response: {read_error}", file=sys.stderr, flush=True)
+        raise
+
+
+def report_iis_access_log(site_id):
+    log_dir = Path(os.environ["SystemDrive"] + "/inetpub/logs/LogFiles") / f"W3SVC{site_id}"
+    try:
+        subprocess.run(["netsh.exe", "http", "flush", "logbuffer"], capture_output=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Could not flush the IIS access log: {error}", file=sys.stderr, flush=True)
+
+    try:
+        log_path = max(log_dir.glob("*.log"), default=None)
+        if log_path is None:
+            print(f"No IIS access log found in {log_dir}", file=sys.stderr, flush=True)
+            return
+        lines = log_path.read_text(errors="replace").splitlines()
+    except OSError as error:
+        print(f"Could not read the IIS access log: {error}", file=sys.stderr, flush=True)
+        return
+
+    fields = [line for line in lines if line.startswith("#Fields:")]
+    records = [line for line in lines[-12:] if not line.startswith("#")]
+    print(f"IIS access log {log_path}", *fields[-1:], *records, sep="\n", file=sys.stderr, flush=True)
 
 
 def is_suspended(pid):
@@ -345,6 +378,7 @@ def run_test(archive, directory, primary_probe, alternate_probe, fallback, passw
         try:
             verify_takeover(appcmd, pools, front, debug, primary_probe, alternate_probe, fallback, iis_idle)
         except Exception:
+            report_iis_access_log(site_id)
             if debug.is_file():
                 diagnostics = ("am_get_agent_config():", "OpenAMHttpModule():",
                                "url_validator_worker():", "am_url_validate():")

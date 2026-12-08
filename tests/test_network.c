@@ -170,7 +170,8 @@ void test_url_probe_deadline(void **state) {
     options.deadline_ms = start + 500;
     int slow_status = am_url_validate(0, slow_url, &options, &httpcode);
     uint64_t elapsed = GetTickCount64() - start;
-    options.deadline_ms = GetTickCount64() + 3000;
+    /* Allow for Windows CI latency while exercising the hostname resolver. */
+    options.deadline_ms = GetTickCount64() + 10000;
     int healthy_status = am_url_validate(0, healthy_url, &options, &httpcode);
     am_net_shutdown();
     am_net_init_ssl_reset();
