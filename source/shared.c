@@ -340,7 +340,6 @@ int am_shm_lock_timeout(am_shm_t *am, int timeout_msec) {
     int rv = AM_SUCCESS;
     struct timespec ts;
     pthread_mutex_t *lock = (pthread_mutex_t *) am->lock;
-    am_clock_gettime(&ts);
     ts.tv_sec = timeout_msec / 1000;
     ts.tv_nsec = timeout_msec % 1000 * 1000000;
     
