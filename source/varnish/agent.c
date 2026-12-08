@@ -160,13 +160,14 @@ static void delete_request_list(struct request **list) {
 
 static int am_add_header(struct request *r, const char *name, const char *value,
         int type, int unset, enum gethdr_e where) {
+    const size_t header_size = sizeof (struct header);
     struct header *h;
     size_t sz;
     if (r == NULL || !ISVALID(name)) return AM_EINVAL;
 
-    h = (struct header *) WS_Alloc(r->ctx->ws, sizeof (struct header));
+    h = (struct header *) WS_Alloc(r->ctx->ws, header_size);
     if (h == NULL) {
-        VSLb(r->ctx->vsl, SLT_VCL_Log, "am_add_header failed to allocate %ld bytes (%p)", sz, THREAD_ID);
+        VSLb(r->ctx->vsl, SLT_VCL_Log, "am_add_header failed to allocate %zu bytes (%p)", header_size, THREAD_ID);
         return AM_ENOMEM;
     }
 
