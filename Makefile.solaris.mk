@@ -65,7 +65,7 @@ $(TEST_OBJECTS): CFLAGS += -D_UINTPTR_T_DEFINED
 
 LDFLAGS += -Wl,-i,-z,ignore,-z,lazyload,-z,combreloc,-z,origin -Wl,-R,'$$ORIGIN/../lib',-R,'$$ORIGIN'
 LDFLAGS_SO = -Wl,-z,nodefs
-LDLIBS += -lc -lsocket -lnsl -ldl -lrt -lsendfile -lresolv -lsec
+LDLIBS += -lc -lsocket -lnsl -ldl -lrt -lsendfile -lresolv -lsec -lm
 
 libopenam: $(OUT_OBJS)
 	@$(ECHO) "[*** Creating "$@" shared library ***]"
