@@ -96,11 +96,19 @@ For Apache, choose `apache22` or `apache24` and an architecture the host can run
 
 Stop all IIS application pools using the agent, or stop the Apache service, before replacing the module. This releases the previous shared objects so the agent can recreate them with the current permissions. Keep the installation and its `log` directory under administrator control on a volume that supports Windows ACLs. On IIS, install the agent for each participating site with `agentadmin` so each of its application pools has an explicit inheritable grant on `log`. If you add a pool to an already installed site, grant access to `log` and the site's instance directory with `agentadmin --o` and the `IIS APPPOOL\PoolName` account. When upgrading an existing IIS installation, reapply each participating pool's grant on `log` using the updated `agentadmin --o`. This replaces the earlier full-control grant with the file access required by the worker. Grant the pools of each site access to its `instances\agent_N` directory using the same command. Then remove any explicit pool grants left by the old installer on the shared `instances` directory so they stop propagating across sites. Preserve administrator and system access. Start the participating pools after applying the grants.
 
+On Windows, new installer diagnostics go to `install-log\install_*.log` under the installation root. Only Administrators and SYSTEM have access. Previous installer logs remain in their original directory. Keep the installation root under administrator control.
+
+Before running installer commands that use `instances\.agents` on an existing IIS installation, complete the ACL migration above. The updated installer checks that write and ownership permissions on the parent are limited to Administrators, SYSTEM, TrustedInstaller and the elevated account running the installer. It applies a protected ACL to the inventory when first opened after the migration. Review the existing inventory against the configured sites if previous worker identities could modify it.
+
+When several Windows administrators manage the same installation, set the owner of the shared `instances` directory to the built-in Administrators group. From an elevated prompt at the installation root, run `takeown /F instances /A`. Give the built-in Administrators group and SYSTEM full control and remove individual administrator write grants from the parent ACL. Correct any such inherited grants at their source. Apply the ownership change to `instances` itself and preserve each IIS pool's explicit grant on its site's `instances\agent_N` directory. Run `agentadmin --l` from both elevated accounts to verify access.
+
 Each IIS worker writes its own debug and local audit records. Writers targeting the same file serialize writes and rotation. During shutdown a worker drains writable destinations and skips files that stay locked past the one-second wait budget. URL validation and remote audit processing require a pool that can read the instance's `agent.conf`.
 
 When the agent starts, it discards leftover shared-memory files under `log` after obtaining the initialization mutex. If a leftover file cannot be removed and its permissions differ from the current policy, stop the participating pools or service and have an administrator remove that file before restarting.
 
 ### Apache on Oracle Solaris 11.4
+
+On Unix, the installer writes new diagnostics to `install-log/install_*.log` under the installation root. Use an installer-owned directory with mode `0700` and keep the installation root under administrator control. On Solaris, the directory also requires a trivial ACL. Previous installer logs remain in their original directory.
 
 Install GCC 14 and the packages listed in the [Solaris build workflow](.github/workflows/solaris.yml). Use GNU make and the Solaris linker. For x86-64, run the following commands in a fresh shell.
 

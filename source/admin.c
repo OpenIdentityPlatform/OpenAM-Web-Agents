@@ -24,9 +24,15 @@
 #include "zip.h"
 #include "alloc.h"
 
+#ifdef SOLARIS
+#include <sys/acl.h>
+#endif
+
 #ifdef _WIN32
 #include <objbase.h>
 #include <shlobj.h>
+#include <sddl.h>
+#include "win_shared_security.h"
 #define LIB_FILE_EXT "dll"
 #define APACHE_DEFAULT_CONF_FILE "c:\\Apache\\conf\\httpd.conf"
 #else
@@ -151,15 +157,292 @@ static const char *ssl_variables[] = {
     AM_INSTALL_PROXY_PASSWORD
 };
 
+#ifdef _WIN32
+
+/* Installer files are administered by SYSTEM and elevated administrators. */
+static DWORD admin_security(am_win_security_t *security) {
+    const am_win_access_t access = { 0 };
+    return am_win_security_init(security, &access, FILE_ALL_ACCESS);
+}
+
+static DWORD protect_admin_file(HANDLE file, BOOL directory, const am_win_security_t *security) {
+    BY_HANDLE_FILE_INFORMATION info;
+
+    if (!GetFileInformationByHandle(file, &info)) return GetLastError();
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory ||
+            (!directory && info.nNumberOfLinks != 1)) {
+        return ERROR_ACCESS_DENIED;
+    }
+    if (am_win_security_check(file, SE_FILE_OBJECT, security) == ERROR_SUCCESS) return ERROR_SUCCESS;
+    return SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            NULL, NULL, security->dacl, NULL);
+}
+
+static DWORD prepare_install_log_directory(const char *path) {
+    am_win_security_t security;
+    DWORD status = admin_security(&security);
+    HANDLE directory;
+
+    if (status != ERROR_SUCCESS) return status;
+    if (!CreateDirectoryA(path, &security.attributes)) {
+        status = GetLastError();
+        if (status != ERROR_ALREADY_EXISTS) {
+            am_win_security_destroy(&security);
+            return status;
+        }
+    }
+    directory = CreateFileA(path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (directory == INVALID_HANDLE_VALUE) {
+        status = GetLastError();
+    } else {
+        status = protect_admin_file(directory, TRUE, &security);
+        CloseHandle(directory);
+    }
+    am_win_security_destroy(&security);
+    return status;
+}
+
+static FILE *open_admin_file(const char *path, DWORD access, DWORD sharing, DWORD creation,
+        int flags, const char *mode) {
+    am_win_security_t security;
+    DWORD status = admin_security(&security);
+    HANDLE file;
+    int fd;
+    FILE *stream;
+
+    if (status != ERROR_SUCCESS) {
+        SetLastError(status);
+        return NULL;
+    }
+    file = CreateFileA(path, access | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            sharing, &security.attributes, creation, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    status = file == INVALID_HANDLE_VALUE ? GetLastError() : protect_admin_file(file, FALSE, &security);
+    am_win_security_destroy(&security);
+    if (status != ERROR_SUCCESS) {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        SetLastError(status);
+        return NULL;
+    }
+
+    fd = _open_osfhandle((intptr_t) file, flags | _O_NOINHERIT);
+    if (fd == -1) {
+        CloseHandle(file);
+        SetLastError(ERROR_OPEN_FAILED);
+        return NULL;
+    }
+    stream = _fdopen(fd, mode);
+    if (stream == NULL) {
+        _close(fd);
+        SetLastError(ERROR_OPEN_FAILED);
+    }
+    return stream;
+}
+
+static BOOL is_inventory_administrator(PSID sid, PSID caller, PSID trusted_installer) {
+    return IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
+            EqualSid(sid, caller) || EqualSid(sid, trusted_installer);
+}
+
+/* The inventory DACL cannot protect its directory entry from writers on the parent. */
+static DWORD check_instance_parent(am_bool_t allow_missing) {
+    struct {
+        TOKEN_USER user;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } caller;
+    HANDLE directory, token;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PSID owner = NULL, trusted_installer = NULL;
+    PACL acl = NULL;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD status = ERROR_SUCCESS, size = 0;
+    const DWORD directory_write = FILE_ADD_FILE | FILE_DELETE_CHILD | DELETE |
+            WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+    directory = CreateFileA(instance_path, FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (directory == INVALID_HANDLE_VALUE) {
+        status = GetLastError();
+        if (allow_missing && (status == ERROR_PATH_NOT_FOUND || status == ERROR_FILE_NOT_FOUND)) {
+            return ERROR_SUCCESS;
+        }
+        return status;
+    }
+    if (!GetFileInformationByHandle(directory, &info)) {
+        status = GetLastError();
+    } else if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+            FILE_ATTRIBUTE_DIRECTORY) {
+        status = ERROR_ACCESS_DENIED;
+    } else {
+        status = GetSecurityInfo(directory, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &owner, NULL, &acl, NULL, &descriptor);
+        if (status == ERROR_SUCCESS && (owner == NULL || acl == NULL || !IsValidAcl(acl))) {
+            status = ERROR_INVALID_ACL;
+        }
+    }
+    if (status == ERROR_SUCCESS) {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            status = GetLastError();
+        } else {
+            if (!GetTokenInformation(token, TokenUser, &caller, sizeof(caller), &size)) status = GetLastError();
+            CloseHandle(token);
+        }
+    }
+    if (status == ERROR_SUCCESS && !ConvertStringSidToSidA(
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &trusted_installer)) {
+        status = GetLastError();
+    }
+    if (status == ERROR_SUCCESS && !is_inventory_administrator(owner, caller.user.User.Sid, trusted_installer)) {
+        status = ERROR_ACCESS_DENIED;
+    }
+    if (status == ERROR_SUCCESS) {
+        for (DWORD i = 0; i < acl->AceCount; i++) {
+            ACCESS_ALLOWED_ACE *ace;
+            PSID sid;
+            if (!GetAce(acl, i, (void **) &ace)) {
+                status = GetLastError();
+                break;
+            }
+            if ((ace->Header.AceFlags & INHERIT_ONLY_ACE) != 0) continue;
+            if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                if (ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
+                status = ERROR_INVALID_ACL;
+                break;
+            }
+            if ((ace->Mask & directory_write) == 0) continue;
+            sid = &ace->SidStart;
+            if (!IsWellKnownSid(sid, WinCreatorOwnerRightsSid) &&
+                    !is_inventory_administrator(sid, caller.user.User.Sid, trusted_installer)) {
+                status = ERROR_ACCESS_DENIED;
+                break;
+            }
+        }
+    }
+    if (trusted_installer != NULL) LocalFree(trusted_installer);
+    if (descriptor != NULL) LocalFree(descriptor);
+    CloseHandle(directory);
+    return status;
+}
+
+static am_bool_t validate_instance_parent(am_bool_t allow_missing) {
+    DWORD status = check_instance_parent(allow_missing);
+    if (status == ERROR_SUCCESS) return AM_TRUE;
+    fprintf(stderr, "\nCannot use %s (Windows error: %lu). Apply the Windows upgrade ACL migration in the README.\n",
+            instance_path, (unsigned long) status);
+    return AM_FALSE;
+}
+
+static am_bool_t uses_instance_inventory(const char *option) {
+    return !strcasecmp(option, "--i") || !strcasecmp(option, "--s") ||
+            !strcasecmp(option, "--l") || !strcasecmp(option, "--r") ||
+            !strcasecmp(option, "--e") || !strcasecmp(option, "--d") ||
+            !strcasecmp(option, "--g");
+}
+
+#endif
+
+#ifndef _WIN32
+static int prepare_install_log_directory(const char *path) {
+    struct stat info;
+    int fd, status, error;
+
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return -1;
+    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd == -1) return -1;
+
+    status = fstat(fd, &info);
+    if (status == 0 && (info.st_uid != geteuid() || (info.st_mode & (S_IRWXG | S_IRWXO)) != 0)) {
+        status = -1;
+        errno = EACCES;
+    }
+#ifdef SOLARIS
+    if (status == 0) {
+        acl_t *acl = NULL;
+        /* ZFS may inherit ACEs that the mode bits do not describe. */
+        status = facl_get(fd, ACL_NO_TRIVIAL, &acl);
+        if (status != 0 && errno == ENOSYS) status = 0;
+        if (acl != NULL) {
+            acl_free(acl);
+            status = -1;
+            errno = EACCES;
+        }
+    }
+#endif
+    error = errno;
+    close(fd);
+    if (status != 0) errno = error;
+    return status;
+}
+
+static FILE *open_append_file(const char *path, mode_t mode) {
+    struct stat info;
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, mode);
+    FILE *stream;
+
+    if (fd == -1) return NULL;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+            ((info.st_mode & (S_IWGRP | S_IWOTH)) != 0 &&
+                    fchmod(fd, info.st_mode & (S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH)) != 0)) {
+        close(fd);
+        return NULL;
+    }
+    stream = fdopen(fd, "a");
+    if (stream == NULL) close(fd);
+    return stream;
+}
+#endif
+
+static FILE *lock_instance_inventory(void) {
+    char path[AM_URI_SIZE];
+    int length = snprintf(path, sizeof(path), "%s"FILE_PATH_SEP".agents.lock", instance_path);
+    FILE *stream;
+    if (length < 0 || (size_t) length >= sizeof(path)) {
+        fprintf(stderr, "\nThe instance inventory lock path is too long.\n");
+        return NULL;
+    }
+#ifdef _WIN32
+    /* A second writer cannot open the lock file until the current update closes it. */
+    stream = open_admin_file(path, FILE_APPEND_DATA, FILE_SHARE_READ, OPEN_ALWAYS, _O_APPEND | _O_TEXT, "a");
+#else
+    struct flock lock = { 0 };
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    stream = open_append_file(path, 0600);
+    if (stream != NULL && fcntl(fileno(stream), F_SETLK, &lock) == -1) {
+        fclose(stream);
+        stream = NULL;
+    }
+#endif
+    if (stream == NULL) fprintf(stderr, "\nCould not lock the instance inventory %s.\n", instance_config);
+    return stream;
+}
+
+static FILE *open_instance_inventory(const char *path, am_bool_t append) {
+#ifdef _WIN32
+    if (append) {
+        return open_admin_file(path, GENERIC_WRITE, FILE_SHARE_READ, OPEN_ALWAYS, _O_APPEND | _O_TEXT, "a");
+    }
+    /* A reader can finish reading the old inventory during ReplaceFile. */
+    return open_admin_file(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING,
+            _O_RDONLY | _O_TEXT, "r");
+#else
+    return append ? open_append_file(path, 0644) : fopen(path, "r");
+#endif
+}
+
 static void install_log(const char *format, ...) {
     char ts[64];
     struct tm now;
-    FILE *f = fopen(log_path, "a+");
 #ifdef _WIN32
+    FILE *f = open_admin_file(log_path, FILE_APPEND_DATA, FILE_SHARE_READ, OPEN_ALWAYS, _O_APPEND | _O_TEXT, "a");
     time_t tv;
     time(&tv);
     localtime_s(&now, &tv);
 #else
+    FILE *f = open_append_file(log_path, 0600);
     struct timeval tv;
     gettimeofday(&tv, NULL);
     localtime_r(&tv.tv_sec, &now);
@@ -174,6 +457,18 @@ static void install_log(const char *format, ...) {
         fprintf(f, "\n");
         fclose(f);
     }
+}
+
+static am_bool_t prepare_instance_parent(am_bool_t change_owner) {
+    if (am_make_instance_path(instance_path, change_owner, install_log) != 0) {
+        fprintf(stderr, "\nCould not create the instances directory %s.\n", instance_path);
+        return AM_FALSE;
+    }
+#ifdef _WIN32
+    return validate_instance_parent(AM_FALSE);
+#else
+    return AM_TRUE;
+#endif
 }
 
 #ifdef _WIN32
@@ -363,36 +658,51 @@ static void show_version(int argc, char **argv) {
     check_system_resources(AM_TRUE);
 }
 
-/* Return the line length, zero for an invalid line, or -1 at the end of the file. */
-static int read_instance_line(FILE *file, char *buffer, size_t capacity) {
+static const char instance_whitespace[] = " \t\r\n\v\f";
+#define INSTANCE_LINE_SIZE (AM_PATH_SIZE * 3 + 2)
+
+/* Preserve the newline and pass invalid lines through the inventory rewrite. */
+static int read_instance_line(FILE *file, char *buffer, size_t capacity, FILE *unparsed) {
     size_t size = 0;
     am_bool_t valid = AM_TRUE;
     int ch;
 
     while ((ch = fgetc(file)) != EOF && ch != '\n') {
-        if (ch == '\0' || size == capacity - 1) {
+        if (valid && (ch == '\0' || size == capacity - 2)) {
+            if (unparsed != NULL && fwrite(buffer, 1, size, unparsed) != size) return -1;
             valid = AM_FALSE;
-        } else {
+        }
+        if (valid) {
             buffer[size++] = (char) ch;
+        } else if (unparsed != NULL && fputc(ch, unparsed) == EOF) {
+            return -1;
         }
     }
-    if (ch == EOF && (size == 0 || ferror(file))) {
-        return -1;
+    if (ch == EOF && (ferror(file) || (valid && size == 0))) return -1;
+    if (!valid) {
+        if (ch == '\n' && unparsed != NULL && fputc(ch, unparsed) == EOF) return -1;
+        return 0;
     }
+    if (ch == '\n') buffer[size++] = (char) ch;
     buffer[size] = '\0';
-    return valid ? (int) size : 0;
+    return (int) size;
 }
 
 static int am_read_instances(const char *path, struct am_conf_entry **list) {
-    static const char whitespace[] = " \t\r\n\v\f";
     int ret = 0, size;
-    char buff[AM_PATH_SIZE * 3 + 1]; /* Three full fields, two separators, CR and NUL. */
-    FILE *fin = fopen(path, "r");
+    char buff[INSTANCE_LINE_SIZE];
+    FILE *fin = open_instance_inventory(path, AM_FALSE);
     if (fin == NULL) {
+#ifdef _WIN32
+        DWORD status = GetLastError();
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return 0;
+#else
+        if (errno == ENOENT) return 0;
+#endif
         return AM_FILE_ERROR;
     }
 
-    while ((size = read_instance_line(fin, buff, sizeof (buff))) >= 0) {
+    while ((size = read_instance_line(fin, buff, sizeof (buff), NULL)) >= 0) {
         char *next = NULL;
         char *name, *config_path, *web;
         struct am_conf_entry *entry;
@@ -401,9 +711,9 @@ static int am_read_instances(const char *path, struct am_conf_entry **list) {
             continue;
         }
 
-        name = strtok_r(buff, whitespace, &next);
-        config_path = name == NULL ? NULL : strtok_r(NULL, whitespace, &next);
-        web = config_path == NULL ? NULL : strtok_r(NULL, whitespace, &next);
+        name = strtok_r(buff, instance_whitespace, &next);
+        config_path = name == NULL ? NULL : strtok_r(NULL, instance_whitespace, &next);
+        web = config_path == NULL ? NULL : strtok_r(NULL, instance_whitespace, &next);
         if (web == NULL || strlen(name) >= AM_PATH_SIZE ||
                 strlen(config_path) >= AM_PATH_SIZE || strlen(web) >= AM_PATH_SIZE) {
             continue;
@@ -420,48 +730,141 @@ static int am_read_instances(const char *path, struct am_conf_entry **list) {
         AM_LIST_INSERT(*list, entry);
         ret++;
     }
+    if (ferror(fin)) ret = AM_FILE_ERROR;
     fclose(fin);
     return ret;
 }
 
-static int am_cleanup_instance(const char *pth, const char *name) {
-    int ret = AM_EINVAL;
-    char *p1 = NULL;
-    char buff[AM_PATH_SIZE * 3];
-    char key[AM_PATH_SIZE];
+static FILE *open_edit_file(const char *path, char **name) {
+    FILE *stream;
+#ifndef _WIN32
+    int fd;
+#endif
 
-    if (pth != NULL && name != NULL) {
-        FILE *fout, *fin = fopen(pth, "r");
-        if (fin != NULL) {
-            am_asprintf(&p1, "%s_edit", pth);
-            if (p1 == NULL) {
-                fclose(fin);
-                return AM_ENOMEM;
-            }
-            fout = fopen(p1, "w");
-            if (fout != NULL) {
-                /* configuration line begins with an instance name followed by a space */
-                snprintf(key, sizeof(key),
-                        strstr(pth, ".agents") != NULL ? "%s " : "%s", name);
-                while (fgets(buff, AM_PATH_SIZE * 3, fin)) {
-                    if (strstr(buff, key) == NULL) {
-                        fputs(buff, fout);
-                    }
-                }
-                fclose(fout);
-            } else {
-                ret = AM_FILE_ERROR;
-            }
-            fclose(fin);
-            if (copy_file(p1, pth) == AM_SUCCESS) {
-                am_delete_file(p1);
-            }
-            free(p1);
-        } else {
-            ret = AM_FILE_ERROR;
+#ifdef _WIN32
+    const char *leaf = PathFindFileNameA(path);
+    char id[37];
+    uuid(id, sizeof(id));
+    am_asprintf(name, "%.*s.am%.8s", (int) (leaf - path), path, id);
+#else
+    const char *slash = strrchr(path, '/');
+    int directory_size = slash == NULL ? 0 : (int) (slash - path + 1);
+    am_asprintf(name, "%.*s.amXXXXXX", directory_size, path);
+#endif
+    if (*name == NULL) return NULL;
+#ifdef _WIN32
+    stream = open_admin_file(*name, GENERIC_WRITE, FILE_SHARE_READ, CREATE_NEW, _O_WRONLY | _O_TEXT, "w");
+#else
+    fd = mkstemp(*name);
+    stream = fd == -1 ? NULL : fdopen(fd, "w");
+    if (fd != -1 && stream == NULL) {
+        close(fd);
+        am_delete_file(*name);
+    }
+#endif
+    if (stream == NULL) RESET_INPUT_STRING(*name);
+    return stream;
+}
+
+static int replace_edited_file(const char *path, const char *edit) {
+#ifdef _WIN32
+    char *backup = strdup(edit);
+    int status = AM_FILE_ERROR;
+
+    if (backup == NULL) return AM_ENOMEM;
+    PathFindFileNameA(backup)[2] = 'b';
+    if (GetFileAttributesA(backup) != INVALID_FILE_ATTRIBUTES) {
+        free(backup);
+        return AM_FILE_ERROR;
+    }
+    /* ReplaceFile preserves the destination's DACL and file streams. */
+    if (ReplaceFileA(path, edit, backup, 0, NULL, NULL)) {
+        am_delete_file(backup);
+        status = AM_SUCCESS;
+    } else {
+        DWORD error = GetLastError();
+        if (error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 &&
+                !MoveFileExA(backup, path, MOVEFILE_WRITE_THROUGH)) {
+            fprintf(stderr, "\nCould not restore %s. The backup is at %s.\n", path, backup);
+        }
+        fprintf(stderr, "\nCould not replace %s (Windows error: %lu).\n", path, (unsigned long) error);
+    }
+    free(backup);
+    return status;
+#else
+    return copy_file(edit, path);
+#endif
+}
+
+static am_bool_t is_agent_directive(const char *line) {
+    return strstr(line, "LoadModule amagent_module") != NULL || strstr(line, "AmAgent ") != NULL ||
+            strstr(line, "AmAgentConf ") != NULL || strstr(line, "AmAgentId ") != NULL;
+}
+
+static int copy_inventory_without_instance(FILE *input, FILE *output, const char *name) {
+    char line[INSTANCE_LINE_SIZE];
+    size_t name_len = strlen(name);
+    am_bool_t removed = AM_FALSE;
+    int size;
+
+    while ((size = read_instance_line(input, line, sizeof(line), output)) >= 0) {
+        const char *token;
+        if (size == 0) continue;
+        token = line + strspn(line, instance_whitespace);
+        if (line[0] != '#' && strcspn(token, instance_whitespace) == name_len &&
+                memcmp(token, name, name_len) == 0) {
+            removed = AM_TRUE;
+        } else if (fwrite(line, 1, (size_t) size, output) != (size_t) size) {
+            return AM_FILE_ERROR;
         }
     }
-    return ret;
+    if (ferror(input) || ferror(output)) return AM_FILE_ERROR;
+    return removed ? AM_SUCCESS : AM_NOT_FOUND;
+}
+
+/* The caller holds the inventory lock when removing an inventory entry. */
+static int am_cleanup_instance(const char *path, const char *name) {
+    char *edit = NULL;
+    FILE *input, *output;
+    int status = AM_FILE_ERROR;
+    am_bool_t inventory = name != NULL;
+
+    input = inventory ? open_instance_inventory(path, AM_FALSE) : fopen(path, "r");
+    output = input == NULL ? NULL : open_edit_file(path, &edit);
+    if (output != NULL) {
+        if (inventory) {
+            status = copy_inventory_without_instance(input, output, name);
+        } else {
+            char line[AM_PATH_SIZE * 3];
+            status = AM_SUCCESS;
+            while (fgets(line, sizeof(line), input) != NULL) {
+                if (!is_agent_directive(line) && fputs(line, output) == EOF) {
+                    status = AM_FILE_ERROR;
+                    break;
+                }
+            }
+            if (ferror(input)) status = AM_FILE_ERROR;
+        }
+        if (fclose(output) != 0) status = AM_FILE_ERROR;
+    }
+    if (input != NULL && fclose(input) != 0) status = AM_FILE_ERROR;
+    if (edit != NULL) {
+        if (status == AM_SUCCESS) status = replace_edited_file(path, edit);
+        am_delete_file(edit);
+        free(edit);
+    }
+    return status;
+}
+
+static am_bool_t report_configuration_update(const char *path, int status) {
+    if (status == AM_SUCCESS) return AM_TRUE;
+    fprintf(stderr, "\nFailed to update configuration %s (%s).\n", path, am_strerror(status));
+    exit_status = EXIT_FAILURE;
+    return AM_FALSE;
+}
+
+static am_bool_t remove_instance_configuration(const char *path, const char *name) {
+    return report_configuration_update(path, am_cleanup_instance(path, name));
 }
 
 static am_bool_t remove_instance_directory(const char *path) {
@@ -501,6 +904,43 @@ static void remove_obsolete_properties(property_map_t* property_map) {
  * @param uid The uid of the user specified by "User" in the conf.d file in the case of Apache
  * @param gid The gid of the group specified by "Group" in the conf.d file in the case of Apache
  */
+/* The caller holds the inventory lock through configuration and any rollback. */
+static int append_instance_configuration(const char *name, const char *path, const char *web) {
+    FILE *stream = open_instance_inventory(instance_config, AM_TRUE);
+    int rollback_fd, written, status, restore_status = 0;
+
+    if (stream == NULL) return AM_FILE_ERROR;
+
+    /* Keep a descriptor for the same file after fclose flushes and closes the stream. */
+#ifdef _WIN32
+    int fd = _fileno(stream);
+    int64_t original_size = _filelengthi64(fd);
+    rollback_fd = original_size < 0 ? -1 : _dup(fd);
+#else
+    int fd = fileno(stream);
+    off_t original_size = lseek(fd, 0, SEEK_END);
+    rollback_fd = original_size < 0 ? -1 : dup(fd);
+#endif
+    if (rollback_fd == -1) {
+        fclose(stream);
+        return AM_FILE_ERROR;
+    }
+
+    written = fprintf(stream, "%s %s %s\n", name, path, web);
+    status = fclose(stream) == 0 && written >= 0 ? AM_SUCCESS : AM_FILE_ERROR;
+#ifdef _WIN32
+    if (status != AM_SUCCESS) restore_status = _chsize_s(rollback_fd, original_size);
+    _close(rollback_fd);
+#else
+    if (status != AM_SUCCESS) restore_status = ftruncate(rollback_fd, original_size);
+    close(rollback_fd);
+#endif
+    if (restore_status != 0) {
+        fprintf(stderr, "\nCould not restore the instance inventory %s after a failed append.\n", instance_config);
+    }
+    return status;
+}
+
 static int create_agent_instance(int status,
                                  const char* web_conf_path,
                                  const char* openam_url,
@@ -513,7 +953,9 @@ static int create_agent_instance(int status,
                                  property_map_t* property_map) {
 
     FILE* f = NULL;
+    FILE *lock;
     int rv = AM_ERROR;
+    am_bool_t registered = AM_FALSE;
     char* created_name_path = NULL;
     char* created_name_simple = NULL;
     
@@ -523,11 +965,16 @@ static int create_agent_instance(int status,
     char* agent_conf_content = NULL;
     size_t agent_conf_sz = 0;
     
+    if (!prepare_instance_parent(uid != NULL)) return AM_FILE_ERROR;
+    lock = lock_instance_inventory();
+    if (lock == NULL) return AM_FILE_ERROR;
+
     if (am_create_agent_dir(FILE_PATH_SEP, instance_path,
                             &created_name_path, &created_name_simple,
                             uid, gid, install_log) != 0) {
         install_log("failed to create agent instance configuration directories");
         AM_FREE(created_name_path, created_name_simple);
+        fclose(lock);
         return rv;
     }
 
@@ -877,15 +1324,12 @@ static int create_agent_instance(int status,
     }
 
     if (rv == AM_SUCCESS) {
-        /* update installer (instance) configuration */
-        f = fopen(instance_config, "a");
-        if (f != NULL) {
-            fprintf(f, "%s %s %s\n", created_name_simple, created_name_path, web_conf_path);
-            fclose(f);
+        rv = append_instance_configuration(created_name_simple, created_name_path, web_conf_path);
+        if (rv == AM_SUCCESS) {
+            registered = AM_TRUE;
             install_log("agent instance configuration updated");
         } else {
             install_log("failed to update agent instance configuration file %s", instance_config);
-            rv = AM_FILE_ERROR;
         }
     }
 
@@ -910,7 +1354,8 @@ static int create_agent_instance(int status,
             break;
         }
         case AM_I_IIS: {
-            if (rv == AM_SUCCESS && (status == ADMIN_IIS_MOD_NONE || status == ADMIN_IIS_MOD_ERROR)) {
+            if (rv != AM_SUCCESS) break;
+            if (status == ADMIN_IIS_MOD_NONE || status == ADMIN_IIS_MOD_ERROR) {
                 char schema_file[AM_URI_SIZE];
                 char lib_file_prefix[AM_URI_SIZE];
                 snprintf(schema_file, sizeof (schema_file),
@@ -1030,15 +1475,16 @@ static int create_agent_instance(int status,
         }
     }
 
-    /* delete agent configuration directory in case of an error */
+    /* Keep the inventory entry available for a retry if directory removal fails. */
     if (rv != AM_SUCCESS) {
         install_log("cleaning up agent configuration and directory %s", created_name_path);
-        if (remove_instance_directory(created_name_path)) {
-            am_cleanup_instance(instance_config, created_name_simple);
+        if (remove_instance_directory(created_name_path) && registered) {
+            remove_instance_configuration(instance_config, created_name_simple);
         }
     }
 
     AM_FREE(created_name_path, created_name_simple);
+    fclose(lock);
     return rv;
 }
 
@@ -1274,7 +1720,7 @@ static am_bool_t license_already_accepted(void) {
 static am_bool_t record_license_acceptance(am_bool_t change_owner) {
     int fd;
 
-    if (am_make_instance_path(instance_path, change_owner, install_log) != 0) return AM_FALSE;
+    if (!prepare_instance_parent(change_owner)) return AM_FALSE;
     /* Acceptance is recorded by the existence of the marker. */
 #ifdef _WIN32
     fd = _open(license_tracker_path, _O_CREAT | _O_EXCL | _O_WRONLY, _S_IREAD | _S_IWRITE);
@@ -2218,7 +2664,12 @@ static void list_instances(int argc, char **argv) {
     struct am_conf_entry *list = NULL, *e, *t;
     int rv = am_read_instances(instance_config, &list);
     if (rv <= 0) {
-        fprintf(stdout, "\nNo agent configuration exists.\n");
+        if (rv < 0) {
+            fprintf(stderr, "\nError reading agent configuration.\n");
+            exit_status = EXIT_FAILURE;
+        } else {
+            fprintf(stdout, "\nNo agent configuration exists.\n");
+        }
         delete_conf_entry_list(&list);
         return;
     }
@@ -2237,6 +2688,7 @@ static void list_instances(int argc, char **argv) {
 
 static void remove_instance(int argc, char **argv) {
     struct am_conf_entry *list = NULL, *e, *t;
+    FILE *lock;
     int rv;
     char prompt[AM_PATH_SIZE];
     if (argc != 3) {
@@ -2244,10 +2696,18 @@ static void remove_instance(int argc, char **argv) {
         return;
     }
 
+    /* Select the entry under the lock so it cannot change before confirmation. */
+    lock = lock_instance_inventory();
+    if (lock == NULL) {
+        exit_status = EXIT_FAILURE;
+        return;
+    }
+
     rv = am_read_instances(instance_config, &list);
     if (rv <= 0) {
         fprintf(stderr, "\nError reading agent configuration.\n");
         delete_conf_entry_list(&list);
+        fclose(lock);
         exit_status = EXIT_FAILURE;
         return;
     }
@@ -2268,18 +2728,12 @@ static void remove_instance(int argc, char **argv) {
                     }
                     am_free(input);
                     fprintf(stdout, "\nRemoving %s configuration...\n", e->name);
-                    /* remove LoadModule line */
-                    am_cleanup_instance(e->web, "LoadModule amagent_module");
-                    /* remove AmAgent On/Off line */
-                    am_cleanup_instance(e->web, "AmAgent ");
-                    /* remove AmAgentConf line */
-                    am_cleanup_instance(e->web, "AmAgentConf ");
-                    /* remove AmAgentId line */
-                    am_cleanup_instance(e->web, "AmAgentId ");
+                    /* Remove all agent directives before removing the instance files. */
+                    if (!remove_instance_configuration(e->web, NULL)) break;
                     /* delete agent instance configuration directory */
                     if (!remove_instance_directory(e->path)) break;
                     /* remove agent instance configuration */
-                    am_cleanup_instance(instance_config, e->name);
+                    if (!remove_instance_configuration(instance_config, e->name)) break;
                     fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
                     break;
                 }
@@ -2306,7 +2760,7 @@ static void remove_instance(int argc, char **argv) {
                     /* delete agent instance configuration directory */
                     if (!remove_instance_directory(e->path)) break;
                     /* remove agent instance configuration */
-                    am_cleanup_instance(instance_config, e->name);
+                    if (!remove_instance_configuration(instance_config, e->name)) break;
                     fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
                     break;
                 }
@@ -2328,7 +2782,7 @@ static void remove_instance(int argc, char **argv) {
                     /* delete agent instance configuration directory */
                     if (!remove_instance_directory(e->path)) break;
                     /* remove agent instance configuration */
-                    am_cleanup_instance(instance_config, e->name);
+                    if (!remove_instance_configuration(instance_config, e->name)) break;
                     fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
                     break;
                 }
@@ -2337,6 +2791,7 @@ static void remove_instance(int argc, char **argv) {
     }
 
     delete_conf_entry_list(&list);
+    fclose(lock);
 
     if (rv == AM_NOT_FOUND) {
         fprintf(stderr, "\nUnknown \"%s\" instance configuration.\n", LOGEMPTY(argv[2]));
@@ -2347,6 +2802,7 @@ static void remove_instance(int argc, char **argv) {
 static void remove_global(int argc, char **argv) {
     int rv;
     struct am_conf_entry *list = NULL, *e, *t;
+    FILE *lock;
     char *input = prompt_and_read("\nWarning! This procedure will remove all "DESCRIPTION" references from \nIIS Server configuration."
             "\n\nContinue (yes/no): [no]:");
     if (!ISVALID(input) || strcasecmp(input, "yes") != 0) {
@@ -2355,7 +2811,24 @@ static void remove_global(int argc, char **argv) {
     }
     am_free(input);
 
+    if (!prepare_instance_parent(AM_FALSE)) {
+        exit_status = EXIT_FAILURE;
+        return;
+    }
+    lock = lock_instance_inventory();
+    if (lock == NULL) {
+        exit_status = EXIT_FAILURE;
+        return;
+    }
+
     rv = am_read_instances(instance_config, &list);
+    if (rv < 0) {
+        fprintf(stderr, "\nError reading agent configuration.\n");
+        delete_conf_entry_list(&list);
+        fclose(lock);
+        exit_status = EXIT_FAILURE;
+        return;
+    }
     if (rv > 0) {
         AM_LIST_FOR_EACH(list, e, t) {
             if (strstr(e->web, "conf") == NULL) {/* all, except Apache agent */
@@ -2368,15 +2841,17 @@ static void remove_global(int argc, char **argv) {
                 /* delete agent instance configuration directory */
                 if (!remove_instance_directory(e->path)) continue;
                 /* remove agent instance configuration */
-                am_cleanup_instance(instance_config, e->name);
+                remove_instance_configuration(instance_config, e->name);
             }
         }
     }
     delete_conf_entry_list(&list);
-    if (exit_status == EXIT_FAILURE) return;
-    fprintf(stdout, "\nRemoving agent module from IIS Server configuration...\n");
-    remove_module();
-    fprintf(stdout, "\nRemoving agent module from IIS Server configuration... Done.\n");
+    if (exit_status != EXIT_FAILURE) {
+        fprintf(stdout, "\nRemoving agent module from IIS Server configuration...\n");
+        remove_module();
+        fprintf(stdout, "\nRemoving agent module from IIS Server configuration... Done.\n");
+    }
+    fclose(lock);
 }
 
 static void enable_iis_mod(int argc, char **argv) {
@@ -2388,6 +2863,10 @@ static void enable_iis_mod(int argc, char **argv) {
     }
     rv = am_read_instances(instance_config, &list);
     if (rv <= 0) {
+        if (rv < 0) {
+            fprintf(stderr, "\nError reading agent configuration.\n");
+            exit_status = EXIT_FAILURE;
+        }
         delete_conf_entry_list(&list);
         return;
     }
@@ -2418,6 +2897,10 @@ static void disable_iis_mod(int argc, char **argv) {
 
     rv = am_read_instances(instance_config, &list);
     if (rv <= 0) {
+        if (rv < 0) {
+            fprintf(stderr, "\nError reading agent configuration.\n");
+            exit_status = EXIT_FAILURE;
+        }
         delete_conf_entry_list(&list);
         return;
     }
@@ -2650,15 +3133,40 @@ int main(int argc, char **argv) {
         /* get agentadmin path */
         am_bin_path(app_path, sizeof (app_path) - 1);
 
-        /* create/update installer log path */
-        snprintf(log_path, sizeof (log_path), "%s.."FILE_PATH_SEP"log", app_path);
-        strcpy(log_path_dir, log_path);
+        /* The shared runtime directory retains the worker grants. */
+        snprintf(log_path_dir, sizeof(log_path_dir), "%s.."FILE_PATH_SEP"log", app_path);
         if (strcmp(argv[1], "--a") != 0) {
-            am_make_path(log_path, NULL);
+            am_make_path(log_path_dir, NULL);
         }
-        strcat(log_path, FILE_PATH_SEP"install_");
-        strcat(log_path, tm);
-        strcat(log_path, ".log");
+        if (!strcasecmp(argv[1], "--i") || !strcasecmp(argv[1], "--s")) {
+            char directory[AM_URI_SIZE];
+            int dir_len = snprintf(directory, sizeof(directory), "%s.."FILE_PATH_SEP"install-log", app_path);
+            int log_len;
+
+            if (dir_len < 0 || (size_t) dir_len >= sizeof(directory)) {
+                fprintf(stderr, "\nThe installation log directory path is too long.\n");
+                return EXIT_FAILURE;
+            }
+            log_len = snprintf(log_path, sizeof(log_path), "%s"FILE_PATH_SEP"install_%s.log", directory, tm);
+            if (log_len < 0 || (size_t) log_len >= sizeof(log_path)) {
+                fprintf(stderr, "\nThe installation log path is too long.\n");
+                return EXIT_FAILURE;
+            }
+#ifdef _WIN32
+            DWORD status = prepare_install_log_directory(directory);
+            if (status != ERROR_SUCCESS) {
+                fprintf(stderr, "\nCould not secure the installation log directory %s (Windows error: %lu).\n",
+                        directory, (unsigned long) status);
+                return EXIT_FAILURE;
+            }
+#else
+            if (prepare_install_log_directory(directory) != 0) {
+                fprintf(stderr, "\nCould not secure the installation log directory %s (%s).\n",
+                        directory, strerror(errno));
+                return EXIT_FAILURE;
+            }
+#endif
+        }
 
         /* instances directory */
         snprintf(instance_path, sizeof (instance_path),
@@ -2674,6 +3182,12 @@ int main(int argc, char **argv) {
         snprintf(instance_config, sizeof (instance_config),
                 "%s.."FILE_PATH_SEP"instances"FILE_PATH_SEP".agents",
                 app_path);
+
+#ifdef _WIN32
+        if (uses_instance_inventory(argv[1]) && !validate_instance_parent(AM_TRUE)) {
+            return EXIT_FAILURE;
+        }
+#endif
 
         /* and add a license tracker path */
         snprintf(license_tracker_path, sizeof (license_tracker_path),
@@ -2791,7 +3305,7 @@ int main(int argc, char **argv) {
             "Disable agent module in IIS Server site:\n"
             " agentadmin --d agent_1\n\n"
             "Modify Access Control Lists (ACLs) for files and folders:\n"
-            " agentadmin --o \"IIS APPPOOL\\AgentSite\" \"C:\\web_agents\\iis_agent\\instances\"\n\n"
+            " agentadmin --o \"IIS APPPOOL\\AgentSite\" \"C:\\web_agents\\iis_agent\\instances\\agent_1\"\n\n"
 #endif
             "Uninstall agent instance:\n"
             " agentadmin --r agent_1\n\n"
