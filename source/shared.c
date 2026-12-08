@@ -338,10 +338,25 @@ int am_shm_lock_timeout(am_shm_t *am, int timeout_msec) {
     return lock_windows_pool(am, timeout_msec);
 #else
     int rv = AM_SUCCESS;
-    struct timespec ts;
+    struct timespec ts = {timeout_msec / 1000, timeout_msec % 1000 * 1000000L};
     pthread_mutex_t *lock = (pthread_mutex_t *) am->lock;
-    ts.tv_sec = timeout_msec / 1000;
-    ts.tv_nsec = timeout_msec % 1000 * 1000000;
+
+#ifndef __APPLE__
+    /* Native pthread_mutex_timedlock expects an absolute CLOCK_REALTIME deadline. */
+    if (timeout_msec > 0) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+            am->error = errno;
+            return AM_ERROR;
+        }
+        ts.tv_sec += now.tv_sec;
+        ts.tv_nsec += now.tv_nsec;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+    }
+#endif
     
     am->error = pthread_mutex_timedlock(lock, &ts);
     

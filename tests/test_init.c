@@ -146,3 +146,97 @@ void test_cache_init_after_destroy(void **state) {
     assert_int_equal(am_cache_init(instance), AM_SUCCESS);
     assert_int_equal(am_cache_shutdown(), AM_SUCCESS);
 }
+
+#if defined(__linux__)
+/* Override realtime and capture the mutex deadline only in the calling test thread. */
+static AM_THREAD_LOCAL struct timespec *shm_lock_deadline;
+
+int __real_clock_gettime(clockid_t clock_id, struct timespec *time);
+int __real_pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *deadline);
+
+int __wrap_clock_gettime(clockid_t clock_id, struct timespec *time) {
+    if (shm_lock_deadline != NULL && clock_id == CLOCK_REALTIME) {
+        time->tv_sec = 42;
+        time->tv_nsec = 950000000L;
+        return 0;
+    }
+    return __real_clock_gettime(clock_id, time);
+}
+
+int __wrap_pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *deadline) {
+    if (shm_lock_deadline != NULL) {
+        *shm_lock_deadline = *deadline;
+    }
+    return __real_pthread_mutex_timedlock(mutex, deadline);
+}
+
+struct shm_lock_attempt {
+    am_shm_t *segment;
+    int status;
+    double elapsed;
+};
+
+static void *wait_for_shm_lock(void *arg) {
+    struct shm_lock_attempt *attempt = arg;
+    struct timespec start, end;
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    attempt->status = am_shm_lock_timeout(attempt->segment, 100);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    attempt->elapsed = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
+    if (attempt->status == AM_SUCCESS) {
+        am_shm_unlock(attempt->segment);
+    }
+    return NULL;
+}
+#endif
+
+void test_shm_lock_waits_until_timeout(void **state) {
+#if defined(__linux__)
+    pthread_t waiter;
+    int status;
+    struct shm_lock_attempt attempt;
+
+    attempt.segment = am_shm_create(get_global_name("test_shm_lock_timeout", getpid()),
+            4096, AM_FALSE, NULL, &status);
+    assert_non_null(attempt.segment);
+    assert_int_equal(attempt.segment->error, AM_SUCCESS);
+    assert_int_equal(am_shm_lock(attempt.segment), AM_SUCCESS);
+    assert_int_equal(pthread_create(&waiter, NULL, wait_for_shm_lock, &attempt), 0);
+    /* Keep the mutex busy until the waiter returns. */
+    assert_int_equal(pthread_join(waiter, NULL), 0);
+    am_shm_unlock(attempt.segment);
+    am_shm_shutdown(attempt.segment);
+
+    assert_int_equal(attempt.status, AM_ETIMEDOUT);
+    assert_true(attempt.elapsed >= 0.09);
+#else
+    skip();
+#endif
+}
+
+void test_shm_lock_timeout_carries_nanoseconds(void **state) {
+#if defined(__linux__)
+    struct timespec deadline = {0, 0};
+    int status;
+    am_shm_t *segment = am_shm_create(get_global_name("test_shm_lock_deadline", getpid()),
+            4096, AM_FALSE, NULL, &status);
+    assert_non_null(segment);
+    assert_int_equal(segment->error, AM_SUCCESS);
+
+    shm_lock_deadline = &deadline;
+    status = am_shm_lock_timeout(segment, 100);
+    shm_lock_deadline = NULL;
+
+    if (status == AM_SUCCESS) {
+        am_shm_unlock(segment);
+    }
+    am_shm_shutdown(segment);
+
+    assert_int_equal(deadline.tv_sec, 43);
+    assert_int_equal(deadline.tv_nsec, 50000000L);
+    assert_int_equal(status, AM_SUCCESS);
+#else
+    skip();
+#endif
+}
