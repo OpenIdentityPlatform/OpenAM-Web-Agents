@@ -16,7 +16,11 @@
 #
 
 set -eu
-[ "$#" -eq 3 ] || { echo "Usage: $0 varnish3|varnish4 project-version artifact-dir" >&2; exit 2; }
+[ "$#" -eq 3 ] || {
+    echo "Usage: $0 varnish3|varnish4 project-version artifact-dir" >&2
+    echo "       $0 varnish3|varnish4 --prepare-headers output-dir" >&2
+    exit 2
+}
 case "$1" in
     varnish3)
         release=3.0.7
@@ -32,12 +36,27 @@ case "$1" in
         ;;
     *) echo "Unknown Varnish target: $1" >&2; exit 2 ;;
 esac
-version=$2
-artifacts=$3
-archive=Varnish_v${release%%.*}_Linux_64bit_${version}.zip
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 src=$work/varnish-$release
+
+unpack_sources() (
+    cd "$work"
+    tarball=varnish-$release.tgz
+    curl -fsSL --retry 3 -o "$tarball" "https://www.varnish.org/downloads/$tarball"
+    printf '%s  %s\n' "$digest" "$tarball" | sha256sum -c -
+    tar xzf "$tarball"
+)
+
+if [ "$2" = --prepare-headers ]; then
+    unpack_sources
+    mv -T "$src" "$3"
+    exit
+fi
+
+version=$2
+artifacts=$3
+archive=Varnish_v${release%%.*}_Linux_64bit_${version}.zip
 server=$work/install/sbin/varnishd
 
 uname -srm
@@ -45,12 +64,8 @@ gcc --version
 gcc -std=gnu99 -Wall -Wextra -Werror -Isource tests/varnish/post_file.c -o "$work/post-file-test"
 "$work/post-file-test" "$work/post-file"
 # Build the daemon and generated VMOD ABI header from the same upstream release.
+unpack_sources
 (
-    cd "$work"
-    tarball=varnish-$release.tgz
-    curl -fsSL --retry 3 -o "$tarball" "https://www.varnish.org/downloads/$tarball"
-    printf '%s  %s\n' "$digest" "$tarball" | sha256sum -c -
-    tar xzf "$tarball"
     cd "$src"
     if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
         deps=$WEBAGENT_GLIBC_ROOT/server-deps
