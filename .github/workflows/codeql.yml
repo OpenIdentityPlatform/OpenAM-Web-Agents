@@ -51,6 +51,7 @@ jobs:
             config: |
               paths:
                 - source
+                - zlib
               paths-ignore:
                 - source/iis
           # Keep Win32 and x64 type sizes in separate CodeQL databases.

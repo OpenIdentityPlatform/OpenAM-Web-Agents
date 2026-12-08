@@ -19,6 +19,7 @@
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 import zipfile
 from pathlib import Path
@@ -78,6 +79,8 @@ def verify(archive, target, arch, version, prefix, probes):
         check_pe(admin, "x86" if target == "iis" else arch)
         if not re.search(rf"(?m)^\s*Version:\s*{re.escape(version)}\s*$", output(admin, "--v")):
             raise ValueError(f"{admin} did not report version {version}")
+        archive_test = Path(__file__).resolve().parents[2] / "tests/package_archive.py"
+        output(sys.executable, archive_test, admin)
 
         if target == "iis":
             require_file(agent / "config/mod_iis_openam_schema.xml")

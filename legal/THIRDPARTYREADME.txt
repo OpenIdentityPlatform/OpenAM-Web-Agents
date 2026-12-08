@@ -181,14 +181,18 @@ POSSIBILITY OF SUCH DAMAGE.
 The ZLIB License
 ***************************************************************************
            
-Version: zlib/adler32.c, zlib/gzguts.h, zlib/inffixed.h, zlib/iowin32.c, zlib/zip.h,
-         zlib/compress.c, zlib/gzlib.c, zlib/inflate.c, zlib/iowin32.h, zlib/zlib.h,
-         zlib/crc32.c, zlib/gzread.c, zlib/inflate.h, zlib/trees.c, zlib/zutil.c,
-         zlib/crc32.h, zlib/gzwrite.c, zlib/inftrees.c, zlib/trees.h, zlib/zutil.h,
-         zlib/deflate.c, zlib/infback.c, zlib/inftrees.h, zlib/uncompr.c,
-         zlib/deflate.h, zlib/inffast.c, zlib/ioapi.c, zlib/zconf.h,
-         zlib/gzclose.c, zlib/inffast.h, zlib/ioapi.h, zlib/zip.c, 1.2.8
-Copyright: Copyright (C) 1995-2013 Jean-loup Gailly and Mark Adler
+zlib 1.4
+Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
+
+MiniZip 1.1 ZIP writer and I/O helpers, from contrib/minizip in zlib v1.4
+Copyright (C) 1998-2026 Gilles Vollant
+Copyright (C) 2009-2010 Mathias Svensson
+Copyright (C) 2024-2026 Mark Adler
+
+Source: https://github.com/madler/zlib/releases/tag/v1.4
+Upstream commit: 99623ef7097352da7993ba614161fd6a311e046e
+The bundled sources in zlib/ include local changes for the Web Agent build,
+ZIP permissions, and checked allocation sizes.
 
 ==================
 Full license text:
