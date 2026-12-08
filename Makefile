@@ -75,7 +75,7 @@ endif
 PS=$(strip $(PATHSEP))
 
 CFLAGS := $(COMPILEFLAG)I.$(PS)source $(COMPILEFLAG)I.$(PS)zlib $(COMPILEFLAG)I.$(PS)expat $(COMPILEFLAG)I.$(PS)pcre2 \
-	  $(COMPILEFLAG)DHAVE_EXPAT_CONFIG_H $(COMPILEFLAG)DPCRE2_CODE_UNIT_WIDTH=8 $(COMPILEFLAG)DPCRE2_STATIC $(COMPILEFLAG)DAM_BINARY_LICENSE
+	  $(COMPILEFLAG)DPCRE2_CODE_UNIT_WIDTH=8 $(COMPILEFLAG)DPCRE2_STATIC $(COMPILEFLAG)DAM_BINARY_LICENSE
 OBJDIR := build
 
 APACHE_SOURCES := source/apache/agent.c
@@ -87,7 +87,16 @@ VARNISH3_SOURCES := source/varnish3/agent.c source/varnish3/vcc_if.c
 VARNISH3_ASM_SOURCES := source/varnish3/remap_64.s
 ADMIN_SOURCES := source/admin.c source/admin_iis.c
 PCRE2_SOURCES := $(wildcard pcre2/*.c)
-SOURCES := $(filter-out $(ADMIN_SOURCES), $(wildcard source/*.c)) $(wildcard expat/*.c) $(PCRE2_SOURCES) $(wildcard zlib/*.c)
+# xmltok_impl.c and xmltok_ns.c are included by xmltok.c.
+EXPAT_SOURCES := expat/xmlparse.c expat/xmlrole.c expat/xmltok.c expat/xcs.c
+ifeq ($(OS_ARCH), WINNT)
+ EXPAT_SOURCES += expat/random_rand_s.c
+else ifeq ($(OS_ARCH), Darwin)
+ EXPAT_SOURCES += expat/random_arc4random_buf.c
+else
+ EXPAT_SOURCES += expat/random_dev_urandom.c
+endif
+SOURCES := $(filter-out $(ADMIN_SOURCES), $(wildcard source/*.c)) $(EXPAT_SOURCES) $(PCRE2_SOURCES) $(wildcard zlib/*.c)
 OBJECTS := $(SOURCES:.c=.$(OBJ))
 PCRE2_OBJECTS := $(PCRE2_SOURCES:.c=.$(OBJ))
 OUT_OBJS := $(addprefix $(OBJDIR)/,$(OBJECTS))

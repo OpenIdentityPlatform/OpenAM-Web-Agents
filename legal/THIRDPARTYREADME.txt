@@ -96,13 +96,10 @@ Copyright: Copyright (C) Igor Sysoev
            Copyright (C) Nginx, Inc.
            Copyright (C) Joyent, Inc.
            
-Version: expat/ascii.h, expat/asciitab.h, expat/expat_extrnal.h, expat/iasciitab.h,
-         expat/internal.h, expat/latin1tab.h, expat/macconfig.h, expat/nametab.h,
-         expat/utf8tab.h, expat/winconfig.h, expat/xmlparse.c, expat/xmlrole.c,
-         expat/xmltok.c, expat/xmltok.h, expat/xmltok_impl.ci, expat/xmltok_impl.h,
-         expat/xmltok_ns.ci, 2.0
-Copyright: Copyright (c) 1998, 1999, 2000 Thai Open Source Software Center Ltd and Clark Cooper
-           Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006 Expat maintainers.
+Version: Expat 2.11.0 (expat/, excluding siphash.h and the local expat_config.h)
+Source: https://github.com/libexpat/libexpat/releases/tag/R_2_11_0
+Copyright: Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper
+           Copyright (c) 2001-2025 Expat maintainers
 
 ==================
 Full license text:
@@ -126,6 +123,17 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+***************************************************************************
+CC0 1.0 Universal
+***************************************************************************
+
+Component: Expat's bundled SipHash-2-4 (expat/siphash.h)
+Credits: Derived by William Ahern from the implementation by Jean-Philippe
+         Aumasson and Daniel J. Bernstein. Expat adaptations are credited in
+         the source header.
+License: https://creativecommons.org/publicdomain/zero/1.0/
 
 
 ***************************************************************************

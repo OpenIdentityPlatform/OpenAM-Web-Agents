@@ -17,8 +17,13 @@
 cmake_minimum_required(VERSION 3.20)
 project(WebAgentWindows LANGUAGES C CXX RC)
 get_filename_component(repo "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-file(GLOB expat "${repo}/expat/*.c")
-add_compile_definitions(WIN32 _CRT_SECURE_NO_WARNINGS HAVE_EXPAT_CONFIG_H XML_STATIC)
+# xmltok_impl.c and xmltok_ns.c are included by xmltok.c.
+set(expat "${repo}/expat/xmlparse.c" "${repo}/expat/xmlrole.c" "${repo}/expat/xmltok.c"
+    "${repo}/expat/xcs.c" "${repo}/expat/random_rand_s.c")
+if(MSVC)
+    set_property(SOURCE ${expat} APPEND PROPERTY COMPILE_OPTIONS /std:c11)
+endif()
+add_compile_definitions(WIN32 _CRT_SECURE_NO_WARNINGS XML_STATIC)
 
 # httpd and its dependencies use the DLL CRT. The shipped agent uses the static CRT.
 if(HTTPD_SUPPORT_LIBS)
