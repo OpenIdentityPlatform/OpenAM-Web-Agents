@@ -44,6 +44,9 @@ IIS_IDLE_CHECK_SECONDS = 60
 LEASE_SECONDS = 30
 VALIDATOR_TICK_SECONDS = 5
 PROBE_DEADLINE_SECONDS = 90
+POOL_SID_TIMEOUT_SECONDS = 10
+POOL_SID_RETRY_SECONDS = 0.25
+ERROR_NONE_MAPPED = 1332
 
 
 class ProbeHandler(OpenAMHandler):
@@ -104,6 +107,36 @@ def command(*args, check=True):
     if result.returncode and check:
         raise RuntimeError(f"{args[0]} returned {result.returncode}\n{result.stdout}{result.stderr}")
     return result.stdout.strip()
+
+
+def grant_pool_read_access(path, pool, created_at):
+    account = f"IIS AppPool\\{pool}"
+    args = ("icacls", path, "/grant", f"{account}:(OI)(CI)(RX)")
+    remaining = POOL_SID_TIMEOUT_SECONDS
+    deadline = time.monotonic() + remaining
+    attempts = 0
+    while True:
+        attempts += 1
+        result = subprocess.run(args, capture_output=True, text=True, timeout=remaining)
+        if result.returncode == 0:
+            if attempts > 1:
+                elapsed = time.monotonic() - created_at
+                print(f"Granted {account} access to {path} {elapsed:.2f}s after pool creation "
+                      f"({attempts} attempts)", flush=True)
+            return
+
+        # A newly created ApplicationPoolIdentity can take time to resolve to a SID.
+        if result.returncode != ERROR_NONE_MAPPED or deadline - time.monotonic() <= POOL_SID_RETRY_SECONDS:
+            break
+        time.sleep(POOL_SID_RETRY_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+
+    elapsed = time.monotonic() - created_at
+    raise RuntimeError(f"icacls returned {result.returncode} granting {account} access to {path} "
+                       f"{elapsed:.2f}s after pool creation ({attempts} attempts)\n"
+                       f"{result.stdout}{result.stderr}")
 
 
 def wait_for_log(path, pattern, after=0, timeout=25):
@@ -357,8 +390,9 @@ def run_test(archive, directory, primary_probe, alternate_probe, fallback, passw
                     "/processModel.identityType:ApplicationPoolIdentity",
                     "/recycling.disallowRotationOnConfigChange:true",
                     "/recycling.periodicRestart.time:00:00:00")
+            created_at = time.monotonic()
             for path in (www, agent / "lib"):
-                command("icacls", path, "/grant", f"IIS AppPool\\{pool}:(OI)(CI)(RX)")
+                grant_pool_read_access(path, pool, created_at)
         command("icacls", www, "/grant", "*S-1-5-17:(OI)(CI)(RX)")  # IUSR reads the static files.
         idle_timeout = "00:01:00" if iis_idle else "00:00:00"
         command(appcmd, "set", "apppool", pools[0], f"/processModel.idleTimeout:{idle_timeout}",
