@@ -148,6 +148,28 @@ void test_cache_init_after_destroy(void **state) {
 }
 
 #if defined(__linux__)
+/* Override realtime and capture the mutex deadline only in the calling test thread. */
+static AM_THREAD_LOCAL struct timespec *shm_lock_deadline;
+
+int __real_clock_gettime(clockid_t clock_id, struct timespec *time);
+int __real_pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *deadline);
+
+int __wrap_clock_gettime(clockid_t clock_id, struct timespec *time) {
+    if (shm_lock_deadline != NULL && clock_id == CLOCK_REALTIME) {
+        time->tv_sec = 42;
+        time->tv_nsec = 950000000L;
+        return 0;
+    }
+    return __real_clock_gettime(clock_id, time);
+}
+
+int __wrap_pthread_mutex_timedlock(pthread_mutex_t *mutex, const struct timespec *deadline) {
+    if (shm_lock_deadline != NULL) {
+        *shm_lock_deadline = *deadline;
+    }
+    return __real_pthread_mutex_timedlock(mutex, deadline);
+}
+
 struct shm_lock_attempt {
     am_shm_t *segment;
     int status;
@@ -188,6 +210,32 @@ void test_shm_lock_waits_until_timeout(void **state) {
 
     assert_int_equal(attempt.status, AM_ETIMEDOUT);
     assert_true(attempt.elapsed >= 0.09);
+#else
+    skip();
+#endif
+}
+
+void test_shm_lock_timeout_carries_nanoseconds(void **state) {
+#if defined(__linux__)
+    struct timespec deadline = {0, 0};
+    int status;
+    am_shm_t *segment = am_shm_create(get_global_name("test_shm_lock_deadline", getpid()),
+            4096, AM_FALSE, NULL, &status);
+    assert_non_null(segment);
+    assert_int_equal(segment->error, AM_SUCCESS);
+
+    shm_lock_deadline = &deadline;
+    status = am_shm_lock_timeout(segment, 100);
+    shm_lock_deadline = NULL;
+
+    if (status == AM_SUCCESS) {
+        am_shm_unlock(segment);
+    }
+    am_shm_shutdown(segment);
+
+    assert_int_equal(deadline.tv_sec, 43);
+    assert_int_equal(deadline.tv_nsec, 50000000L);
+    assert_int_equal(status, AM_SUCCESS);
 #else
     skip();
 #endif
