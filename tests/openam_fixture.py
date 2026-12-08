@@ -66,6 +66,29 @@ class OpenAMHandler(BaseHTTPRequestHandler):
                 self.rfile.read(1)
             except socket.timeout:
                 self.server.failed = True
+        elif outcome in ("headers-at-limit", "headers-over-limit", "header-name-over-limit"):
+            body = b"<Response/>"
+            start = (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                     + str(len(body)).encode("ascii") + b"\r\nX-Padding")
+            if outcome == "header-name-over-limit":
+                end = b": value\r\n\r\n"
+                excess = len(end) + 1  # Cross the limit before the field name ends.
+            else:
+                start += b": "
+                end = b"\r\n\r\n"
+                excess = int(outcome == "headers-over-limit")
+            padding = 80 * 1024 + excess - len(start) - len(end)
+            headers = start + b"x" * padding + end
+            self.wfile.write(headers + (b"" if self.command == "HEAD" else body))
+        elif outcome == "chunked-after-continue":
+            self.send_response_only(100)
+            self.end_headers()
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(b"5\r\n<Resp\r\n6\r\nonse/>\r\n0\r\nX-Test-Trailer: done\r\n\r\n")
         elif outcome in ("complete", "close-delimited", "unavailable"):
             body = b"<Response/>"
             self.send_response(503 if outcome == "unavailable" else 200)
@@ -85,6 +108,13 @@ class OpenAMHandler(BaseHTTPRequestHandler):
         elif outcome != "eof":
             self.send_error(404)
         return True
+
+    def do_CONNECT(self):
+        if self.path != "127.0.0.1:%d" % self.server.server_port:
+            self.send_error(400)
+            return
+        self.send_response_only(200, "OK")
+        self.end_headers()
 
     def do_HEAD(self):
         if self.handle_receive_test():

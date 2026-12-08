@@ -701,17 +701,17 @@ int wnet_read(am_net_t *net) {
         }
 
         if (rv > 0 || n->sspi_close_notify) {
-            http_parser_execute(net->hp, net->hs, buf, rv);
+            int parsed = am_net_parse_http(net, buf, rv);
+            if (parsed != AM_SUCCESS) {
+                status = parsed;
+                break;
+            }
         }
         if (net->is_complete(net->data)) {
             status = AM_SUCCESS;
             break;
         }
         if (rv == 0) break;
-        if (HTTP_PARSER_ERRNO(net->hp) != HPE_OK) {
-            status = AM_EPROTO;
-            break;
-        }
     }
 
     free(buf);

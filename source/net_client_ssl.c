@@ -875,8 +875,8 @@ static int read_data_after_handshake(am_net_t *n) {
             int err = SSL_get_error(n->ssl.ssl_handle, ret);
             if (err == SSL_ERROR_ZERO_RETURN) {
                 /* TLS close_notify marks the end of a close-delimited response. */
-                http_parser_execute(n->hp, n->hs, buf, 0);
-                status = AM_EOF;
+                status = am_net_parse_http(n, buf, 0);
+                if (status == AM_SUCCESS) status = AM_EOF;
             } else if (!ssl_is_fatal_error(n, err)) {
                 write_bio_to_socket(n);
                 status = AM_EAGAIN;
@@ -886,11 +886,8 @@ static int read_data_after_handshake(am_net_t *n) {
             break;
         }
 
-        http_parser_execute(n->hp, n->hs, buf, ret);
-        if (HTTP_PARSER_ERRNO(n->hp) != HPE_OK) {
-            status = AM_EPROTO;
-            break;
-        }
+        status = am_net_parse_http(n, buf, ret);
+        if (status != AM_SUCCESS) break;
         if (n->is_complete(n->data)) {
             status = AM_SUCCESS;
             break;

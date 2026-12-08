@@ -191,22 +191,21 @@ static int set_nonblocking(am_net_t *n, int cmd) {
 #define POLLFD struct pollfd
 #endif
 
-static int on_status_cb(http_parser *parser, const char *at, size_t length) {
-    am_net_t *n = (am_net_t *) parser->data;
-    if (n->proxy == AM_PROXY_CONNECTING && ISVALID(at) &&
-            strncasecmp(at, "Connection established", length) == 0) {
-        n->proxy = AM_PROXY_CONNECTED;
-    }
-    return 0;
+/* Limit each response header block, trailer block, and chunk size line. */
+#define AM_HTTP_MAX_METADATA_SIZE (80 * 1024)
+
+static void set_http_parse_phase(am_net_t *n, am_http_parse_phase_t phase) {
+    n->http_parse_phase = phase;
+    n->http_metadata_size = 0;
 }
 
-static int on_body_cb(http_parser *parser, const char *at, size_t length) {
+static int on_body_cb(llhttp_t *parser, const char *at, size_t length) {
     am_net_t *n = (am_net_t *) parser->data;
     if (n->on_data) n->on_data(n->data, at, length, 0);
     return 0;
 }
 
-static int on_header_field_cb(http_parser *parser, const char *at, size_t length) {
+static int on_header_field_cb(llhttp_t *parser, const char *at, size_t length) {
     am_net_t *n = (am_net_t *) parser->data;
     void *p;
     if (n->header_state == HEADER_ERROR) return 0;
@@ -234,7 +233,7 @@ static int on_header_field_cb(http_parser *parser, const char *at, size_t length
     return 0;
 }
 
-static int on_header_value_cb(http_parser *parser, const char *at, size_t length) {
+static int on_header_value_cb(llhttp_t *parser, const char *at, size_t length) {
     am_net_t *n = (am_net_t *) parser->data;
     void *p;
     if (n->header_state == HEADER_ERROR) return 0;
@@ -262,47 +261,114 @@ static int on_header_value_cb(http_parser *parser, const char *at, size_t length
     return 0;
 }
 
-static int on_headers_complete_cb(http_parser *parser) {
+static void clear_response_headers(am_net_t *n) {
     int i;
+    for (i = 0; i < n->num_headers; i++) {
+        free(n->header_fields[i]);
+    }
+    for (i = 0; i < n->num_header_values; i++) {
+        free(n->header_values[i]);
+    }
+    AM_FREE(n->header_fields, n->header_values);
+    n->header_fields = NULL;
+    n->header_values = NULL;
+    n->num_headers = n->num_header_values = 0;
+    n->header_state = HEADER_NONE;
+}
+
+static int on_headers_complete_cb(llhttp_t *parser) {
     am_net_t *n = (am_net_t *) parser->data;
-    n->http_status = parser->status_code;
+    n->http_status = llhttp_get_status_code(parser);
     if (n->num_headers != n->num_header_values || n->header_state == HEADER_ERROR) {
         AM_LOG_WARNING(n->instance_id,
                 "on_headers_complete_cb(): response header fields and their values do not match (%d/%d)",
                 n->num_headers, n->num_header_values);
-        for (i = 0; i < n->num_headers; i++) {
-            char *field = n->header_fields[i];
-            AM_FREE(field);
-        }
-        for (i = 0; i < n->num_header_values; i++) {
-            char *value = n->header_values[i];
-            AM_FREE(value);
-        }
-        AM_FREE(n->header_fields, n->header_values);
-        n->header_fields = NULL;
-        n->header_values = NULL;
-        n->num_headers = n->num_header_values = 0;
+        clear_response_headers(n);
     }
     n->header_state = HEADER_NONE;
-    if (n->proxy == AM_PROXY_CONNECTED) {
-        /* Special case for http_parser, handling responses to a CONNECT request, 
-         * that it should not expect neither a body nor any further responses on this connection */
-        return 2;
+    set_http_parse_phase(n, (parser->flags & F_CHUNKED) ? AM_HTTP_CHUNK_HEADER : AM_HTTP_BODY);
+    if (n->proxy == AM_PROXY_CONNECTING && n->http_status == 200) {
+        n->proxy = AM_PROXY_CONNECTED;
+        return 2; /* CONNECT ends at the response headers. */
     }
-    if (n->req_method == AM_REQUEST_HEAD) {
-        /* Another special case for http_parser handling response to HEAD request,
-         * that it should not expect neither a body nor any further responses on this connection */
-        return 1;
-    }
-    return 0;
+    return n->req_method == AM_REQUEST_HEAD ? 1 : 0;
 }
 
-static int on_message_complete_cb(http_parser *parser) {
+static int on_chunk_header_cb(llhttp_t *parser) {
     am_net_t *n = (am_net_t *) parser->data;
-    if (n->on_complete && (parser->status_code >= 200 || parser->status_code == 101)) {
+    set_http_parse_phase(n, parser->content_length == 0 ? AM_HTTP_TRAILERS : AM_HTTP_BODY);
+    return HPE_OK;
+}
+
+static int on_chunk_complete_cb(llhttp_t *parser) {
+    am_net_t *n = (am_net_t *) parser->data;
+    if (n->http_parse_phase == AM_HTTP_TRAILERS) {
+        return HPE_OK;
+    }
+    set_http_parse_phase(n, AM_HTTP_CHUNK_HEADER);
+    return HPE_PAUSED;
+}
+
+static int on_message_complete_cb(llhttp_t *parser) {
+    am_net_t *n = (am_net_t *) parser->data;
+    const int status = llhttp_get_status_code(parser);
+    if (n->on_complete && (status >= 200 || status == 101)) {
         n->on_complete(n->data, 0);
     }
-    return 0;
+    set_http_parse_phase(n, AM_HTTP_HEADERS);
+    /* Let llhttp report the upgrade pause itself. */
+    return llhttp_get_upgrade(parser) || status == 101 ? HPE_OK : HPE_PAUSED;
+}
+
+static const llhttp_settings_t http_settings = {
+    .on_header_field = on_header_field_cb,
+    .on_header_value = on_header_value_cb,
+    .on_headers_complete = on_headers_complete_cb,
+    .on_body = on_body_cb,
+    .on_chunk_header = on_chunk_header_cb,
+    .on_chunk_complete = on_chunk_complete_cb,
+    .on_message_complete = on_message_complete_cb,
+};
+
+int am_net_parse_http(am_net_t *n, const char *data, size_t length) {
+    llhttp_errno_t result;
+    if (length == 0) {
+        result = llhttp_finish(n->hp);
+        return (result == HPE_OK || result == HPE_PAUSED) ? AM_SUCCESS : AM_EPROTO;
+    }
+
+    do {
+        size_t count = length;
+        if (count != 0 && n->http_parse_phase != AM_HTTP_BODY) {
+            const size_t remaining = AM_HTTP_MAX_METADATA_SIZE - n->http_metadata_size;
+            if (remaining == 0) {
+                return AM_EPROTO;
+            }
+            if (count > remaining) {
+                count = remaining;
+            }
+            /* A metadata line can end the block or start a chunk body. */
+            const char *end = memchr(data, '\n', count);
+            if (end != NULL) {
+                count = (size_t) (end - data) + 1;
+            }
+            n->http_metadata_size += count;
+        }
+
+        result = llhttp_execute(n->hp, data, count);
+        if (result == HPE_PAUSED) {
+            count = (size_t) (llhttp_get_error_pos(n->hp) - data);
+            llhttp_resume(n->hp);
+        } else if (result == HPE_PAUSED_UPGRADE &&
+                (n->proxy == AM_PROXY_CONNECTED || n->http_status == 101)) {
+            return AM_SUCCESS;
+        } else if (result != HPE_OK) {
+            return AM_EPROTO;
+        }
+        data += count;
+        length -= count;
+    } while (length != 0 || result == HPE_PAUSED);
+    return AM_SUCCESS;
 }
 
 void am_net_options_create(am_config_t *conf, am_net_options_t *options, void (*log)(const char *, ...)) {
@@ -688,28 +754,15 @@ int am_net_sync_connect(am_net_t *n) {
         return n->uv.error;
     }
 
-    /* allocate memory for http_parser and initialize it */
-    n->hs = calloc(1, sizeof (http_parser_settings));
-    if (n->hs == NULL) {
-        AM_LOG_ERROR(n->instance_id, "%s memory allocation error", thisfunc);
-        return AM_ENOMEM;
-    }
-
-    n->hp = calloc(1, sizeof (http_parser));
+    n->hp = malloc(sizeof (llhttp_t));
     if (n->hp == NULL) {
         AM_LOG_ERROR(n->instance_id, "%s memory allocation error", thisfunc);
         return AM_ENOMEM;
     }
 
-    n->hs->on_status = on_status_cb;
-    n->hs->on_header_field = on_header_field_cb;
-    n->hs->on_header_value = on_header_value_cb;
-    n->hs->on_headers_complete = on_headers_complete_cb;
-    n->hs->on_body = on_body_cb;
-    n->hs->on_message_complete = on_message_complete_cb;
-
-    http_parser_init(n->hp, HTTP_RESPONSE);
+    llhttp_init(n->hp, HTTP_RESPONSE, &http_settings);
     n->hp->data = n;
+    set_http_parse_phase(n, AM_HTTP_HEADERS);
 
     sync_connect(n);
 #ifdef _WIN32
@@ -856,19 +909,15 @@ static int am_net_sync_recv_internal(am_net_t *n, int timeout_secs) {
         if (n->ssl.on) {
             status = net_read_ssl(n, buffer, got);
         } else {
-            http_parser_execute(n->hp, n->hs, buffer, got);
-            status = got == 0 ? AM_EOF : AM_SUCCESS;
+            status = am_net_parse_http(n, buffer, got);
+            if (status == AM_SUCCESS && got == 0) status = AM_EOF;
         }
 
-        if (n->is_complete(n->data)) {
+        if (status != AM_EPROTO && n->is_complete(n->data)) {
             status = AM_SUCCESS;
             break;
         }
         if (status != AM_SUCCESS && status != AM_EAGAIN) break;
-        if (HTTP_PARSER_ERRNO(n->hp) != HPE_OK) {
-            status = AM_EPROTO;
-            break;
-        }
     }
     free(buffer);
     return status;
@@ -898,7 +947,6 @@ int am_net_sync_recv(am_net_t *n, int timeout_secs) {
  * close connection and clear resources
  */
 int am_net_close(am_net_t *n) {
-    int i;
     if (n == NULL) {
         return AM_EINVAL;
     }
@@ -923,18 +971,9 @@ int am_net_close(am_net_t *n) {
     AM_FREE(n->req_headers);
     n->req_headers = NULL;
 
-    AM_FREE(n->hs, n->hp);
-    n->hs = NULL;
+    AM_FREE(n->hp);
     n->hp = NULL;
 
-    for (i = 0; i < n->num_headers; i++) {
-        char *field = n->header_fields[i];
-        char *value = n->header_values[i];
-        AM_FREE(field, value);
-    }
-    AM_FREE(n->header_fields, n->header_values);
-    n->header_fields = NULL;
-    n->header_values = NULL;
-    n->num_headers = n->num_header_values = 0;
+    clear_response_headers(n);
     return AM_SUCCESS;
 }

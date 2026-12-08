@@ -194,6 +194,37 @@ void test_receive_close_delimited_response(void **state) {
     check_receive_status("close-delimited", AM_SUCCESS, 200);
 }
 
+void test_receive_header_size_limit(void **state) {
+    check_receive_status("headers-at-limit", AM_SUCCESS, 200);
+    check_receive_status("headers-over-limit", AM_EPROTO, 0);
+    check_receive_status("header-name-over-limit", AM_EPROTO, 0);
+}
+
+void test_receive_chunked_response_after_continue(void **state) {
+    check_receive_status("chunked-after-continue", AM_SUCCESS, 200);
+}
+
+void test_receive_response_after_proxy_connect(void **state) {
+    const char *openam_url = getenv("AM_TEST_OPENAM_URL");
+    am_net_options_t options = test_net_options();
+    struct url origin;
+    int status, httpcode = 0;
+
+    if (getenv("AM_TEST_OPENAM_FIXTURE") == NULL) skip();
+    assert_int_equal(parse_url(openam_url, &origin), AM_SUCCESS);
+    if (origin.ssl) skip();
+
+    options.proxy_host = origin.host;
+    options.proxy_port = origin.port;
+    am_net_init();
+    status = am_url_validate(0, openam_url, &options, &httpcode);
+    am_net_shutdown();
+    am_net_init_ssl_reset();
+
+    assert_int_equal(status, AM_SUCCESS);
+    assert_int_equal(httpcode, 200);
+}
+
 static void run_logout_worker(const char *receive_url, const char *scenario, const char *token) {
     struct logout_worker_data *work = calloc(1, sizeof (*work));
     assert_non_null(work);

@@ -932,6 +932,7 @@ static int do_net_connect(am_net_t *conn, struct request_data *req_data,
     } else
 #endif
     if (conn->http_status == 200 && conn->proxy == AM_PROXY_CONNECTED) {
+        llhttp_reset(conn->hp);
 
         /* reset url to the original request url */
         conn->url = openam;

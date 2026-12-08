@@ -91,11 +91,11 @@ limitations under the License.
 The MIT License
 ***************************************************************************
 
-Version: source/http_parser.c, source/http_parser.h, 2.5.0
-Copyright: Copyright (C) Igor Sysoev
-           Copyright (C) Nginx, Inc.
-           Copyright (C) Joyent, Inc.
-           
+Version: llhttp 9.5.0 (llhttp/)
+Source: https://github.com/nodejs/llhttp/releases/tag/release/v9.5.0
+Archive SHA-256: 956d68fbe263eecd774aadc4e8880fdb380526f712745ab4ee1402d251a3b362
+Copyright: Copyright (c) 2018 Fedor Indutny
+
 Version: Expat 2.11.0 (expat/, excluding siphash.h and the local expat_config.h)
 Source: https://github.com/libexpat/libexpat/releases/tag/R_2_11_0
 Copyright: Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper

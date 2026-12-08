@@ -18,7 +18,7 @@
 #ifndef NET_CLIENT_H
 #define NET_CLIENT_H
 
-#include "http_parser.h"
+#include "llhttp.h"
 #include "thread.h"
 
 typedef struct {
@@ -50,6 +50,13 @@ typedef struct {
     char **hostmap;
     void (*log)(const char *, ...);
 } am_net_options_t;
+
+typedef enum {
+    AM_HTTP_HEADERS,
+    AM_HTTP_BODY,
+    AM_HTTP_CHUNK_HEADER,
+    AM_HTTP_TRAILERS
+} am_http_parse_phase_t;
 
 typedef struct {
 #ifdef _WIN32
@@ -83,8 +90,9 @@ typedef struct {
 
     am_net_options_t *options;
 
-    http_parser_settings *hs;
-    http_parser *hp;
+    llhttp_t *hp;
+    am_http_parse_phase_t http_parse_phase;
+    size_t http_metadata_size;
     int header_state;
     int num_headers;
     int num_header_values;
@@ -113,6 +121,7 @@ typedef struct {
 int am_net_sync_connect(am_net_t *n);
 int am_net_write(am_net_t *n, const char *data, size_t data_sz);
 int am_net_sync_recv(am_net_t *n, int timeout_secs);
+int am_net_parse_http(am_net_t *n, const char *data, size_t length);
 int am_net_close(am_net_t *n);
 
 #ifdef _WIN32
