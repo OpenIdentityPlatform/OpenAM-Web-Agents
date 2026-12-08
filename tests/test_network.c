@@ -83,6 +83,7 @@ void test_multiple_requests(void **state) {
     am_net_options_t options = test_net_options();
     int login_status, logout_status = AM_ERROR;
     int has_session;
+    int has_fixture_sid = 0;
 
     assert_non_null(openam_url);
     assert_non_null(agent_user);
@@ -96,6 +97,15 @@ void test_multiple_requests(void **state) {
             agent_realm ? agent_realm : "/", NULL, &options,
             &agent_token, &profile_xml, &profile_xml_sz, &agent_session);
     has_session = agent_session != NULL;
+    if (using_fixture) {
+        const struct am_namevalue *attribute;
+        for (attribute = agent_session; attribute != NULL; attribute = attribute->next) {
+            if (strcmp(attribute->n, "sid") == 0) {
+                has_fixture_sid = strcmp(attribute->v, "fixture-session") == 0;
+                break;
+            }
+        }
+    }
     if (login_status == AM_SUCCESS) {
         logout_status = am_agent_logout(0, openam_url, agent_token, &options);
     }
@@ -108,6 +118,7 @@ void test_multiple_requests(void **state) {
     assert_true(has_session);
     assert_int_equal(logout_status, AM_SUCCESS);
     if (using_fixture) {
+        assert_true(has_fixture_sid);
         assert_true(network_diagnostic_count > 0);
     }
 }
