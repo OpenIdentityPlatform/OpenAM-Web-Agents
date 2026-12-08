@@ -4605,7 +4605,7 @@ static int cm_solaris_xml_acl_is_private(int fd)
     if (count <= 0 || count > 2 * MAX_ACL_ENTRIES) {
         return 0;
     }
-    entries = libc_malloc((size_t)count * sizeof(*entries));
+    entries = libc_calloc((size_t)count, sizeof(*entries));
     if (entries == NULL) {
         return 0;
     }
