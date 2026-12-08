@@ -50,14 +50,16 @@ def prepare(directory, dist, digest, archive_only, offline):
     if offline:
         sys.exit(f"Missing or invalid prepared Apache source: {archive}")
 
-    mirrors = ["https://archive.apache.org/dist"]
-    if not archive_only:
-        mirrors.insert(0, "https://dlcdn.apache.org")
+    if dist.startswith("https://"):
+        urls = [f"{dist}.tar.gz"]
+    else:
+        urls = [f"https://archive.apache.org/dist/{dist}.tar.gz"]
+        if not archive_only:
+            urls.insert(0, f"https://dlcdn.apache.org/{dist}.tar.gz")
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         staged = Path(tmp) / filename
-        for mirror in mirrors:
-            url = f"{mirror}/{dist}.tar.gz"
+        for url in urls:
             print(f"Downloading {url}", file=sys.stderr)
             if download(url, staged):
                 if not verified(staged, digest):

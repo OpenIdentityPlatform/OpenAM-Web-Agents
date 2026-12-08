@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   analyze:
-    name: Analyze (${{ matrix.category || matrix.language }}, ${{ matrix.runner }}${{ matrix.arch && format(', {0}', matrix.arch) || '' }})
+    name: Analyze (${{ matrix.language }}, ${{ matrix.runner }}${{ matrix.arch && format(', {0}', matrix.arch) || '' }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     permissions:
@@ -48,11 +48,6 @@ jobs:
           - language: c-cpp
             runner: ubuntu-latest
             build-mode: manual
-          # Keep the existing PCRE2 analysis category.
-          - language: c-cpp
-            runner: ubuntu-latest
-            build-mode: manual
-            category: pcre2
           - language: c-cpp
             runner: macos-15-intel
             build-mode: manual
@@ -74,7 +69,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Prepare Apache and Varnish headers on Linux
-        if: matrix.language == 'c-cpp' && runner.os == 'Linux' && matrix.category != 'pcre2'
+        if: matrix.language == 'c-cpp' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends apache2-dev
@@ -87,6 +82,13 @@ jobs:
           brew list --formula pcre2 >/dev/null || brew install pcre2
           ./prepare-apache.sh apache24 "$RUNNER_TEMP/apache24" 64
 
+      # Manual CodeQL extraction observes compilation after initialization.
+      - name: Build bundled libraries before CodeQL tracing
+        if: matrix.language == 'c-cpp' && runner.os != 'Windows'
+        run: |
+          make build version
+          make codeql-dependencies
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
@@ -95,9 +97,8 @@ jobs:
           queries: security-and-quality
 
       - name: Build the agent and modules on Linux
-        if: matrix.language == 'c-cpp' && runner.os == 'Linux' && matrix.category != 'pcre2'
+        if: matrix.language == 'c-cpp' && runner.os == 'Linux'
         run: |
-          make build version
           make -j"$(nproc)" agentadmin apache \
             "APACHE_CPPFLAGS=-I$(apxs -q INCLUDEDIR) $(apr-1-config --includes) $(apu-1-config --includes)"
           make -j"$(nproc)" varnish3 \
@@ -108,25 +109,14 @@ jobs:
       - name: Build the agent and Apache module on macOS
         if: matrix.language == 'c-cpp' && runner.os == 'macOS'
         run: |
-          make build version
           make -j"$(sysctl -n hw.ncpu)" agentadmin apache \
             "APACHE_CPPFLAGS=-I$RUNNER_TEMP/apache24/include -I$RUNNER_TEMP/apache24/include/apr-1"
 
-      - name: Build the bundled PCRE2 objects
-        if: matrix.category == 'pcre2'
-        run: |
-          mkdir -p build/pcre2
-          objects=()
-          for source in pcre2/*.c; do
-            objects+=("build/${source%.c}.o")
-          done
-          make -j2 "${objects[@]}"
-
-      - name: Build the IIS agent with MSVC
+      - name: Compile the IIS agent and its tests with MSVC
         if: matrix.build-mode == 'manual' && runner.os == 'Windows'
         run: python ci/windows/build.py --target iis --arch ${{ matrix.arch }} --iis-analysis
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
-          category: "/language:${{ matrix.language }}/os:${{ runner.os }}${{ matrix.arch && format('/arch:{0}', matrix.arch) || '' }}${{ matrix.category && format('/scope:{0}', matrix.category) || '' }}"
+          category: "/language:${{ matrix.language }}/os:${{ runner.os }}${{ matrix.arch && format('/arch:{0}', matrix.arch) || '' }}"

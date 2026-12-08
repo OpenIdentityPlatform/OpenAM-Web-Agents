@@ -53,6 +53,13 @@ def cmake(source, build, arch, prefix, *options, config="Release", target="insta
 
 
 def build_httpd(target, arch, work, prefix):
+    pcre_source = unpack("pcre8", work)
+    # CMake 4 removed CMP0026 OLD. Its LOCATION calls are in optional tools.
+    pcre_cmake = pcre_source / "CMakeLists.txt"
+    pcre_config = pcre_cmake.read_text(encoding="utf-8")
+    pcre_cmake.write_text(pcre_config.replace("CMAKE_POLICY(SET CMP0026 OLD)\n", ""), encoding="utf-8")
+    cmake(pcre_source, work / "pcre8", arch, prefix, "-DBUILD_SHARED_LIBS=OFF",
+          "-DPCRE_BUILD_PCRECPP=OFF", "-DPCRE_BUILD_PCREGREP=OFF", "-DPCRE_BUILD_TESTS=OFF")
     cmake(SCRIPTS, work / "support", arch, prefix, "-DHTTPD_SUPPORT_LIBS=ON")
     cmake(unpack("apr", work), work / "apr", arch, prefix, "-DAPR_INSTALL_PRIVATE_H=ON",
           "-DAPR_BUILD_STATIC=OFF", "-DINSTALL_PDB=OFF")
@@ -90,23 +97,25 @@ def version_header(build, version, container):
     (build / "version.h").write_text(header, encoding="ascii")
 
 
-def run_unit_tests(work, cpu, prefix, config):
+def build_unit_tests(work, cpu, prefix, config, *, codeql=False):
     build = work / f"tests-{cpu}"
     build.mkdir()
     shutil.copy2(work / f"agent-{cpu}" / "version.h", build)
-    cmake(SCRIPTS, build, cpu, prefix, "-DAGENT_UNIT_TESTS=ON", config=config, target="agent_tests")
-    executable = build / config / "agent_tests.exe"
-    subprocess.run([sys.executable, ROOT / "tests/openam_fixture.py", executable],
-                   cwd=build, stdin=subprocess.DEVNULL, check=True)
+    cmake(SCRIPTS, build, cpu, prefix, "-DAGENT_UNIT_TESTS=ON", f"-DAGENT_CODEQL={'ON' if codeql else 'OFF'}",
+          config=config, target="agent_tests")
+    if not codeql:
+        executable = build / config / "agent_tests.exe"
+        subprocess.run([sys.executable, ROOT / "tests/openam_fixture.py", executable],
+                       cwd=build, stdin=subprocess.DEVNULL, check=True)
 
 
-def build_agent(target, cpu, version, work, config):
+def build_agent(target, cpu, version, work, config, *, codeql=False):
     build = work / f"agent-{cpu}"
     prefix = work / "sdk"
     server = "IIS 7.5, 8.x" if target == "iis" else f"Apache 2.{target[-1]}"
     version_header(build, version, f"{server} WINNT {cpu}")
     cmake(SCRIPTS, build, cpu, prefix, f"-DAGENT_TARGET={target}", f"-DHTTPD_PREFIX={prefix.as_posix()}",
-          config=config, target="ALL_BUILD")
+          f"-DAGENT_CODEQL={'ON' if codeql else 'OFF'}", config=config, target="ALL_BUILD")
     return build / config
 
 
@@ -144,7 +153,7 @@ def build_package(target, arch, version, work, debug=False):
     archive = Path(shutil.make_archive(str(work / name), "zip", stage, "web_agents"))
     for cpu in architectures:
         print(f"Running agent unit tests for {cpu}", flush=True)
-        run_unit_tests(work, cpu, prefix, config)
+        build_unit_tests(work, cpu, prefix, config)
     print(f"Checking {archive.name}", flush=True)
     verify(archive, target, arch, version, prefix, probes)
     return archive
@@ -156,7 +165,7 @@ def main():
     parser.add_argument("--arch", choices=PLATFORMS, required=True)
     parser.add_argument("--version")
     parser.add_argument("--iis-analysis", action="store_true",
-                        help="Build and test one IIS architecture for static analysis")
+                        help="Compile the agent and test sources for static analysis")
     parser.add_argument("--debug", action="store_true", help="Build agent binaries with the debug CRT and DEBUG defined")
     args = parser.parse_args()
     if args.iis_analysis:
@@ -171,8 +180,8 @@ def main():
         work = Path(tmp)
         if args.iis_analysis:
             config = "Debug" if args.debug else "RelWithDebInfo"
-            build_agent("iis", args.arch, version, work, config)
-            run_unit_tests(work, args.arch, work / "sdk", config)
+            build_agent("iis", args.arch, version, work, config, codeql=True)
+            build_unit_tests(work, args.arch, work / "sdk", config, codeql=True)
             return
         output = ROOT / "build"
         output.mkdir(exist_ok=True)
