@@ -684,7 +684,7 @@ int am_net_sync_connect(am_net_t *n) {
 
     if (parse_url(n->url, &n->uv) != 0) {
         AM_LOG_ERROR(n->instance_id,
-                "%s failed to parse url %s", LOGEMPTY(n->url));
+                "%s failed to parse url %s", thisfunc, LOGEMPTY(n->url));
         return n->uv.error;
     }
 

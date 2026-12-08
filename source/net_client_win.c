@@ -826,7 +826,7 @@ static PCCERT_CONTEXT net_ssl_init_creds(am_net_t *net, const char *cert_file, c
             name = malloc(CERT_NAME_LEN + 1);
             if (name != NULL) {
                 if (CertGetNameStringA(cert_ctxt, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, CERT_NAME_LEN)) {
-                    AM_LOG_DEBUG(net->instance_id, "%s found certificate \"%s\"", name);
+                    AM_LOG_DEBUG(net->instance_id, "%s found certificate \"%s\"", thisfunc, name);
                 }
                 free(name);
             }
@@ -893,7 +893,8 @@ static PCCERT_CONTEXT net_ssl_init_creds(am_net_t *net, const char *cert_file, c
     name = malloc(CERT_NAME_LEN + 1);
     if (name != NULL) {
         if (CertGetNameStringA(cert_ctxt, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, CERT_NAME_LEN)) {
-            AM_LOG_DEBUG(net->instance_id, "%s found certificate \"%s\" (friendly name: \"%s\")", name, cert_file);
+            AM_LOG_DEBUG(net->instance_id, "%s found certificate \"%s\" (friendly name: \"%s\")",
+                    thisfunc, name, cert_file);
         }
         free(name);
     }
