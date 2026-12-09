@@ -4,10 +4,12 @@ DO NOT TRANSLATE OR LOCALIZE
 Apache Software License, Version 2.0
 ***************************************************************************
 
-Version: cmocka/cmocka.c, cmocka/cmocka.h, cmocka/cmocka_pbc.h, cmocka/cmocka_private.h, 1.0.1
+Version: cmocka/cmocka.c, cmocka/cmocka.h, cmocka/cmocka_pbc.h, cmocka/cmocka_private.h, 2.0.4
+Source: https://cmocka.org/files/2.0/cmocka-2.0.4.tar.xz
 Copyright: Copyright 2008 Google Inc.
-           Copyright 2014-2015 Andreas Schneider <asn@cryptomilk.org>
+           Copyright 2014-2022 Andreas Schneider <asn@cryptomilk.org>
            Copyright 2015 Jakub Hrozek <jakub.hrozek@posteo.se>
+           Copyright 2014 Luis Pabon, Jr.
 
 
 ==================

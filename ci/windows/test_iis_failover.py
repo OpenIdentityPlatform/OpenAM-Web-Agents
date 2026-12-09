@@ -370,10 +370,17 @@ def run_test(archive, directory, primary_probe, alternate_probe, fallback, passw
         command(appcmd, "add", "app", f"/site.name:{site}", "/path:/child",
                 f"/physicalPath:{www / 'child'}", f"/applicationPool:{pools[1]}")
         site_id = command(appcmd, "list", "site", site, "/text:id")
-        print(command(agent / "bin/agentadmin.exe", "--s", site_id, primary,
-                      front, "/", "fixture-agent", pw, "--acceptLicence", "--forceInstall"), flush=True)
         instance = agent / "instances/agent_1"
-        configure_agent(instance / "config/agent.conf", front, primary, alternate, fallback)
+        # Start IIS with the installed module and schema already on disk.
+        command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                "Stop-Service -Name WAS -Force -ErrorAction Stop")
+        try:
+            print(command(agent / "bin/agentadmin.exe", "--s", site_id, primary,
+                          front, "/", "fixture-agent", pw, "--acceptLicence", "--forceInstall"), flush=True)
+            configure_agent(instance / "config/agent.conf", front, primary, alternate, fallback)
+        finally:
+            command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "Start-Service -Name W3SVC -ErrorAction Stop")
         debug = instance / "logs/debug/debug.log"
         try:
             verify_takeover(appcmd, pools, front, debug, primary_probe, alternate_probe, fallback, iis_idle)

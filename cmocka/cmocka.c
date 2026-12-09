@@ -1,6 +1,6 @@
 /*
  * Copyright 2008 Google Inc.
- * Copyright 2014-2015 Andreas Schneider <asn@cryptomilk.org>
+ * Copyright 2014-2020 Andreas Schneider <asn@cryptomilk.org>
  * Copyright 2015      Jakub Hrozek <jakub.hrozek@posteo.se>
  * Portions Copyright 2026 3A Systems, LLC.
  *
@@ -32,17 +32,19 @@
 #include <signal.h>
 #endif
 
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <stdint.h>
-#include <setjmp.h>
-#include <stdarg.h>
-#include <stddef.h>
+#ifdef HAVE_STRINGS_H
+#include <strings.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <float.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <ctype.h>
 
 /*
  * This allows to add a platform specific header file. Some embedded platforms
@@ -84,10 +86,17 @@
 #define MALLOC_ALLOC_PATTERN 0xBA
 #define MALLOC_FREE_PATTERN 0xCD
 /* Alignment of allocated blocks.  NOTE: This must be base2. */
-#define MALLOC_ALIGNMENT sizeof(size_t)
+#ifndef MALLOC_ALIGNMENT
+// TODO: switch to alignof(max_align_t) once C11 is the minimum supported
+// version On most platforms, `long double` is the largest scalar type, and has
+// an alignment of 16 bytes. However, sizeof(long double) may be 12, which is
+// not a power of 2. As a temporary measure, we can over-align to 16-bytes on
+// all platforms.
+#define MALLOC_ALIGNMENT 16
+#endif
 
 /* Printf formatting for source code locations. */
-#define SOURCE_LOCATION_FORMAT "%s:%u"
+#define SOURCE_LOCATION_FORMAT "%s:%zu"
 
 #if defined(HAVE_GCC_THREAD_LOCAL_STORAGE)
 # define CMOCKA_THREAD __thread
@@ -97,44 +106,95 @@
 # define CMOCKA_THREAD
 #endif
 
-#ifdef HAVE_CLOCK_GETTIME_REALTIME
+#ifdef HAVE_CLOCK_REALTIME
 #define CMOCKA_CLOCK_GETTIME(clock_id, ts) clock_gettime((clock_id), (ts))
 #else
 #define CMOCKA_CLOCK_GETTIME(clock_id, ts)
 #endif
 
-/*
- * Declare and initialize the pointer member of ValuePointer variable name
- * with ptr.
- */
-#define declare_initialize_value_pointer_pointer(name, ptr) \
-    ValuePointer name ; \
-    name.value = 0; \
-    name.x.pointer = (void*)(ptr)
-
-/*
- * Declare and initialize the value member of ValuePointer variable name
- * with val.
- */
-#define declare_initialize_value_pointer_value(name, val) \
-    ValuePointer name ; \
-    name.value = val
-
-/* Cast a LargestIntegralType to pointer_type via a ValuePointer. */
-#define cast_largest_integral_type_to_pointer( \
-    pointer_type, largest_integral_type) \
-    ((pointer_type)((ValuePointer*)&(largest_integral_type))->x.pointer)
-
-/* Used to cast LargetIntegralType to void* and vice versa. */
-typedef union ValuePointer {
-    LargestIntegralType value;
-    struct {
-#if defined(WORDS_BIGENDIAN) && (WORDS_SIZEOF_VOID_P == 4)
-        unsigned int padding;
+#ifndef MIN
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
 #endif
-        void *pointer;
-    } x;
-} ValuePointer;
+
+#ifndef MAX
+#define MAX(a,b) ((a) < (b) ? (b) : (a))
+#endif
+
+/**
+ * POSIX has sigsetjmp/siglongjmp, while Windows only has setjmp/longjmp.
+ */
+#ifdef HAVE_SIGLONGJMP
+# define cm_jmp_buf             sigjmp_buf
+# define cm_setjmp(env)         sigsetjmp(env, 1)
+# define cm_longjmp(env, val)   siglongjmp(env, val)
+#else
+# define cm_jmp_buf             jmp_buf
+# define cm_setjmp(env)         setjmp(env)
+# define cm_longjmp(env, val)   longjmp(env, val)
+#endif
+
+/* Output functions */
+/**
+ * @brief Default message output function.
+ *
+ * This function prints messages to stdout.
+ *
+ * \param[in] format vprintf-compatible format string.
+ * \param[in] args vprintf-compatible arguments
+ */
+static void vprint_message_default_impl(const char* const format, va_list args)
+    CMOCKA_PRINTF_ATTRIBUTE(1, 0);
+/**
+ * @brief Default error message output function.
+ *
+ * This function prints messages to stderr.
+ *
+ * \param[in] format vprintf-compatible format string.
+ * \param[in] args vprintf-compatible arguments
+ */
+static void vprint_error_default_impl(const char* const format, va_list args)
+    CMOCKA_PRINTF_ATTRIBUTE(1, 0);
+
+/** Global function pointer pointing at a standard message output function.
+ * This is used throughout (most) of the code; the notable exception is the XML
+ * output module.
+*/
+static void (*vprint_message_impl)(const char * const format, va_list args) =
+    vprint_message_default_impl;
+/** Global function pointer pointing at an error message output function.
+ * This is used throughout (most) of the code; the notable exception is the XML
+ * output module.
+*/
+static void (*vprint_error_impl)(const char * const format, va_list args) =
+    vprint_error_default_impl;
+
+void cmocka_set_callbacks(const struct CMCallbacks *f_callbacks)
+{
+    if (f_callbacks == NULL) {
+        /* To consider: should a NULL input indicate that all callbacks should
+         * be reset to default? */
+        goto end;
+    }
+
+    vprint_message_impl = (f_callbacks->vprint_message != NULL)?
+        f_callbacks->vprint_message : vprint_message_default_impl;
+    vprint_error_impl = (f_callbacks->vprint_error != NULL)?
+        f_callbacks->vprint_error : vprint_error_default_impl;
+
+end:
+    return;
+}
+
+/*
+ * Declare and initialize a CMockaValueData variable name
+ * with value the conversion of ptr.
+ */
+#define declare_initialize_value_pointer_pointer(name, ptr_value) \
+    CMockaValueData name = {.ptr = (ptr_value)};
+
+/* Cast a uintmax_t to pointer_type. */
+#define cast_cmocka_value_to_pointer(pointer_type, cmocka_value_data) \
+    ((pointer_type)((cmocka_value_data).ptr))
 
 /* Doubly linked list node. */
 typedef struct ListNode {
@@ -145,12 +205,17 @@ typedef struct ListNode {
 } ListNode;
 
 /* Debug information for malloc(). */
-typedef struct MallocBlockInfo {
+struct MallocBlockInfoData {
     void* block;              /* Address of the block returned by malloc(). */
     size_t allocated_size;    /* Total size of the allocated block. */
     size_t size;              /* Request block size. */
     SourceLocation location;  /* Where the block was allocated. */
     ListNode node;            /* Node within list of all allocated blocks. */
+};
+
+typedef union {
+    struct MallocBlockInfoData *data;
+    char *ptr;
 } MallocBlockInfo;
 
 /* State of each test. */
@@ -161,12 +226,14 @@ typedef struct TestState {
 } TestState;
 
 /* Determines whether two values are the same. */
-typedef int (*EqualityFunction)(const void *left, const void *right);
+typedef bool (*EqualityFunction)(const void *left, const void *right);
 
 /* Value of a symbol and the place it was declared. */
 typedef struct SymbolValue {
+    /* The name will be used to implement some kind of type safety. */
+    const char *name;
     SourceLocation location;
-    LargestIntegralType value;
+    CMockaValueData value;
 } SymbolValue;
 
 /*
@@ -179,31 +246,102 @@ typedef struct SymbolMapValue {
     ListNode symbol_values_list_head;
 } SymbolMapValue;
 
+/* Where a particular ordering was located and its symbol name */
+typedef struct FuncOrderingValue {
+    SourceLocation location;
+    const char * function;
+} FuncOrderingValue;
+
 /* Used by list_free() to deallocate values referenced by list nodes. */
 typedef void (*CleanupListValue)(const void *value, void *cleanup_value_data);
 
 /* Structure used to check the range of integer types.a */
 typedef struct CheckIntegerRange {
-    CheckParameterEvent event;
-    LargestIntegralType minimum;
-    LargestIntegralType maximum;
+    CheckParameterEventData event;
+    uintmax_t minimum;
+    uintmax_t maximum;
 } CheckIntegerRange;
+
+struct check_integer_range {
+    CheckParameterEventData event;
+    intmax_t minimum;
+    intmax_t maximum;
+};
+
+struct check_unsigned_integer_range {
+    CheckParameterEventData event;
+    uintmax_t minimum;
+    uintmax_t maximum;
+};
+
+typedef struct CheckFloatRange {
+    CheckParameterEventData event;
+    double minimum;
+    double maximum;
+    double epsilon;
+} CheckFloatRange;
 
 /* Structure used to check whether an integer value is in a set. */
 typedef struct CheckIntegerSet {
-    CheckParameterEvent event;
-    const LargestIntegralType *set;
+    CheckParameterEventData event;
+    const uintmax_t *set;
     size_t size_of_set;
 } CheckIntegerSet;
+
+struct check_integer_set {
+    CheckParameterEventData event;
+    const intmax_t *set;
+    size_t size_of_set;
+};
+
+struct check_unsigned_integer_set {
+    CheckParameterEventData event;
+    const uintmax_t *set;
+    size_t size_of_set;
+};
+
+typedef struct CheckFloat {
+    CheckParameterEventData event;
+    double value;
+    double epsilon;
+} CheckFloat;
+
+struct check_float {
+    CheckParameterEventData event;
+    double value;
+    double epsilon;
+};
+
+typedef struct CheckFloatSet {
+    CheckParameterEventData event;
+    const double *set;
+    size_t size_of_set;
+    double epsilon;
+} CheckFloatSet;
+
+struct check_float_set {
+    CheckParameterEventData event;
+    const double *set;
+    size_t size_of_set;
+    double epsilon;
+};
 
 /* Used to check whether a parameter matches the area of memory referenced by
  * this structure.  */
 typedef struct CheckMemoryData {
-    CheckParameterEvent event;
+    CheckParameterEventData event;
     const void *memory;
     size_t size;
 } CheckMemoryData;
 
+/* Wrapper structure for old API check functions */
+typedef struct OldAPICheckWrapper {
+    CheckParameterEventData event;  /* Must be first for casting */
+    CheckParameterValue old_check_function;
+    uintmax_t old_check_data;
+} OldAPICheckWrapper;
+
+void _additional_msg(const char * const msg);
 static ListNode* list_initialize(ListNode * const node);
 static ListNode* list_add(ListNode * const head, ListNode *new_node);
 static ListNode* list_add_value(ListNode * const head, const void *value,
@@ -214,11 +352,12 @@ static ListNode* list_remove(
 static void list_remove_free(
     ListNode * const node, const CleanupListValue cleanup_value,
     void * const cleanup_value_data);
-static int list_empty(const ListNode * const head);
-static int list_find(
-    ListNode * const head, const void *value,
-    const EqualityFunction equal_func, ListNode **output);
-static int list_first(ListNode * const head, ListNode **output);
+static bool list_empty(const ListNode * const head);
+static bool list_find(const ListNode *const head,
+                      const void *value,
+                      const EqualityFunction equal_func,
+                      ListNode **output);
+static bool list_first(const ListNode *const head, ListNode **output);
 static ListNode* list_free(
     ListNode * const head, const CleanupListValue cleanup_value,
     void * const cleanup_value_data);
@@ -234,9 +373,16 @@ static void free_symbol_map_value(
     const void *value, void *cleanup_value_data);
 static void remove_always_return_values(ListNode * const map_head,
                                         const size_t number_of_symbol_names);
-static int check_for_leftover_values(
+
+static size_t check_for_leftover_values_list(const ListNode * head,
+                                             const char * const error_message);
+
+static size_t check_for_leftover_values(
     const ListNode * const map_head, const char * const error_message,
     const size_t number_of_symbol_names);
+
+static void remove_always_return_values_from_list(ListNode * const map_head);
+
 /*
  * This must be called at the beginning of a test to initialize some data
  * structures.
@@ -246,16 +392,16 @@ static void initialize_testing(const char *test_name);
 /* This must be called at the end of a test to free() allocated structures. */
 static void teardown_testing(const char *test_name);
 
+static uint32_t cm_get_output(void);
+
 static int cm_error_message_enabled = 1;
 static CMOCKA_THREAD char *cm_error_message;
-
-void cm_print_error(const char * const format, ...) CMOCKA_PRINTF_ATTRIBUTE(1, 2);
 
 /*
  * Keeps track of the calling context returned by setenv() so that the fail()
  * method can jump out of a test.
  */
-static CMOCKA_THREAD jmp_buf global_run_test_env;
+static CMOCKA_THREAD cm_jmp_buf global_run_test_env;
 static CMOCKA_THREAD int global_running_test = 0;
 
 /* Keeps track of the calling context returned by setenv() so that */
@@ -264,6 +410,7 @@ jmp_buf global_expect_assert_env;
 int global_expecting_assert = 0;
 const char *global_last_failed_assert = NULL;
 static int global_skip_test;
+static int global_stop_test;
 
 /* Keeps a map of the values that functions will have to return to provide */
 /* mocked interfaces. */
@@ -271,18 +418,33 @@ static CMOCKA_THREAD ListNode global_function_result_map_head;
 /* Location of the last mock value returned was declared. */
 static CMOCKA_THREAD SourceLocation global_last_mock_value_location;
 
+/* Keeps a map of the named values that functions will have to use */
+/* to provide mocked interfaces. */
+static CMOCKA_THREAD ListNode global_named_result_map_head;
+/* Location of the last named mock value returned was declared. */
+static CMOCKA_THREAD SourceLocation global_last_named_mock_value_location;
+
 /* Keeps a map of the values that functions expect as parameters to their
  * mocked interfaces. */
 static CMOCKA_THREAD ListNode global_function_parameter_map_head;
 /* Location of last parameter value checked was declared. */
 static CMOCKA_THREAD SourceLocation global_last_parameter_location;
 
+/* List (acting as FIFO) of call ordering. */
+static CMOCKA_THREAD ListNode global_call_ordering_head;
+/* Location of last call ordering that was declared. */
+static CMOCKA_THREAD SourceLocation global_last_call_ordering_location;
+
 /* List of all currently allocated blocks. */
 static CMOCKA_THREAD ListNode global_allocated_blocks;
 
-static enum cm_message_output global_msg_output = CM_OUTPUT_STDOUT;
+static uint32_t global_msg_output = UINT32_MAX;
 
-#ifndef _WIN32
+static const char *global_test_filter_pattern;
+
+static const char *global_skip_filter_pattern;
+
+#ifdef HAVE_SIGNAL_H
 /* Signals caught by exception_handler(). */
 static const int exception_signals[] = {
     SIGFPE,
@@ -301,8 +463,9 @@ typedef void (*SignalFunction)(int signal);
 static SignalFunction default_signal_functions[
     ARRAY_SIZE(exception_signals)];
 
-#else /* _WIN32 */
+#else /* HAVE_SIGNAL_H */
 
+# ifdef _WIN32
 /* The default exception filter. */
 static LPTOP_LEVEL_EXCEPTION_FILTER previous_exception_filter;
 
@@ -336,7 +499,12 @@ static const ExceptionCodeInfo exception_codes[] = {
     EXCEPTION_CODE_INFO(EXCEPTION_PRIV_INSTRUCTION),
     EXCEPTION_CODE_INFO(EXCEPTION_STACK_OVERFLOW),
 };
-#endif /* !_WIN32 */
+# else
+#  if defined(__GNUC__) || defined(__clang__)
+#    warning "Support for exception handling available on this platform!"
+#  endif
+# endif /* _WIN32 */
+#endif /* HAVE_SIGNAL_H */
 
 enum CMUnitTestStatus {
     CM_TEST_NOT_STARTED,
@@ -356,25 +524,53 @@ struct CMUnitTestState {
 };
 
 /* Exit the currently executing test. */
-static void exit_test(const int quit_application)
+static void exit_test(const bool quit_application)
 {
-    const char *abort_test = getenv("CMOCKA_TEST_ABORT");
+    const char *env = getenv("CMOCKA_TEST_ABORT");
+    int abort_test = 0;
 
-    if (abort_test != NULL && abort_test[0] == '1') {
-        print_error("%s", cm_error_message);
+    if (env != NULL && strlen(env) == 1) {
+        abort_test = (env[0] == '1');
+    }
+
+    if (global_skip_test == 0 && abort_test == 1) {
+        if (cm_error_message != NULL) {
+            print_error("%s", cm_error_message);
+        }
         abort();
     } else if (global_running_test) {
-        longjmp(global_run_test_env, 1);
+        cm_longjmp(global_run_test_env, 1);
     } else if (quit_application) {
-        exit(-1);
+        if (cm_error_message != NULL) {
+            print_error("%s", cm_error_message);
+        }
+        exit(EXIT_FAILURE);
+#ifdef __has_builtin
+#if __has_builtin(__builtin_unreachable)
+        /* explicitly state the function will exit the test */
+        __builtin_unreachable();
+#endif
+#endif
     }
 }
 
-void _skip(const char * const file, const int line)
+void _skip(const char * const file, const size_t line)
 {
-    cm_print_error(SOURCE_LOCATION_FORMAT ": Skipped!\n", file, line);
+    cmocka_print_error(SOURCE_LOCATION_FORMAT ": Skipped!\n", file, line);
     global_skip_test = 1;
-    exit_test(1);
+    exit_test(true);
+
+    /* Unreachable */
+    exit(EXIT_FAILURE);
+}
+
+void _stop(void)
+{
+    global_stop_test = 1;
+    exit_test(true);
+
+    /* Unreachable */
+    exit(EXIT_FAILURE);
 }
 
 /* Initialize a SourceLocation structure. */
@@ -386,7 +582,7 @@ static void initialize_source_location(SourceLocation * const location) {
 
 
 /* Determine whether a source location is currently set. */
-static int source_location_is_set(const SourceLocation * const location) {
+static bool source_location_is_set(const SourceLocation * const location) {
     assert_non_null(location);
     return location->file && location->line;
 }
@@ -395,53 +591,194 @@ static int source_location_is_set(const SourceLocation * const location) {
 /* Set a source location. */
 static void set_source_location(
     SourceLocation * const location, const char * const file,
-    const int line) {
+    const size_t line) {
     assert_non_null(location);
     location->file = file;
     location->line = line;
 }
 
 
+static bool c_strreplace(char *src,
+                        size_t src_len,
+                        const char *pattern,
+                        const char *repl,
+                        bool *str_replaced)
+{
+    char *p = NULL;
+
+    // Terminate if there is no valid data
+    if (src == NULL || src_len == 0 || pattern == NULL || repl == NULL) {
+        errno = EINVAL;
+        return false;
+    }
+
+    /*
+     * The parentheses keep glibc's strstr()/strchr() macros from expanding.
+     * They use _Generic, which is a C11 extension in our C99 build.
+     */
+    p = (strstr)(src, pattern);
+    /* There is nothing to replace */
+    if (p == NULL) {
+        return true;
+    }
+
+    const size_t pattern_len = strlen(pattern);
+    const size_t repl_len = strlen(repl);
+    do {
+        size_t offset = (size_t)(p - src);
+        size_t l  = strlen(src);
+
+        /* overflow check */
+        if (src_len <= l + MAX(pattern_len, repl_len) + 1) {
+            return false;
+        }
+
+        if (repl_len != pattern_len) {
+            memmove(src + offset + repl_len,
+                    src + offset + pattern_len,
+                    l - offset - pattern_len + 1);
+        }
+
+        memcpy(src + offset, repl, repl_len);
+
+        if (str_replaced != NULL) {
+            *str_replaced = true;
+        }
+        p = (strstr)(src + offset + repl_len, pattern);
+    } while (p != NULL);
+
+    return true;
+}
+
+static bool c_strmatch(const char *str, const char *pattern)
+{
+    int ok;
+
+    if (str == NULL || pattern == NULL) {
+        return false;
+    }
+
+    for (;;) {
+        /* Check if pattern is done */
+        if (*pattern == '\0') {
+            /* If string is at the end, we're good */
+            if (*str == '\0') {
+                return true;
+            }
+
+            return false;
+        }
+
+        if (*pattern == '*') {
+            /* Move on */
+            pattern++;
+
+            /* If we are at the end, everything is fine */
+            if (*pattern == '\0') {
+                return true;
+            }
+
+            /* Try to match each position */
+            for (; *str != '\0'; str++) {
+                ok = c_strmatch(str, pattern);
+                if (ok) {
+                    return true;
+                }
+            }
+
+            /* No match */
+            return false;
+        }
+
+        /* If we are at the end, leave */
+        if (*str == '\0') {
+            return false;
+        }
+
+        /* Check if we have a single wildcard or matching char */
+        if (*pattern != '?' && *str != *pattern) {
+            return false;
+        }
+
+        /* Move string and pattern */
+        str++;
+        pattern++;
+    }
+
+    return false;
+}
+
 /* Create function results and expected parameter lists. */
 void initialize_testing(const char *test_name) {
-	(void)test_name;
+    (void)test_name;
     list_initialize(&global_function_result_map_head);
     initialize_source_location(&global_last_mock_value_location);
+    list_initialize(&global_named_result_map_head);
+    initialize_source_location(&global_last_named_mock_value_location);
     list_initialize(&global_function_parameter_map_head);
+    initialize_source_location(&global_last_parameter_location);
+    list_initialize(&global_call_ordering_head);
     initialize_source_location(&global_last_parameter_location);
 }
 
-
-static void fail_if_leftover_values(const char *test_name) {
-    int error_occurred = 0;
-	(void)test_name;
+static int has_leftover_values(const char *test_name) {
+    bool leftover_values = false;
+    (void)test_name;
     remove_always_return_values(&global_function_result_map_head, 1);
     if (check_for_leftover_values(
             &global_function_result_map_head,
-            "%s() has remaining non-returned values.\n", 1)) {
-        error_occurred = 1;
+            "Has remaining non-returned values", 1)) {
+        leftover_values = true;
+    }
+
+    remove_always_return_values(&global_named_result_map_head, 2);
+    if (check_for_leftover_values(
+            &global_named_result_map_head,
+            "Has remaining non-returned named values", 1)) {
+        leftover_values = true;
     }
 
     remove_always_return_values(&global_function_parameter_map_head, 2);
     if (check_for_leftover_values(
             &global_function_parameter_map_head,
-            "%s parameter still has values that haven't been checked.\n", 2)) {
-        error_occurred = 1;
+            "Parameter still has values that haven't been checked",
+            2)) {
+        leftover_values = true;
     }
-    if (error_occurred) {
-        exit_test(1);
+
+    remove_always_return_values_from_list(&global_call_ordering_head);
+    if (check_for_leftover_values_list(&global_call_ordering_head,
+        "Function was expected to be called but was not")) {
+        leftover_values = true;
+    }
+    return leftover_values;
+}
+
+static void fail_if_leftover_values(const char *test_name) {
+    if (has_leftover_values(test_name)) {
+        exit_test(true);
     }
 }
 
 
 static void teardown_testing(const char *test_name) {
-	(void)test_name;
-    list_free(&global_function_result_map_head, free_symbol_map_value,
-              (void*)0);
+    (void)test_name;
+    uintmax_t symbol_map_value_data = 0;
+    list_free(&global_function_result_map_head,
+              free_symbol_map_value,
+              &symbol_map_value_data);
     initialize_source_location(&global_last_mock_value_location);
-    list_free(&global_function_parameter_map_head, free_symbol_map_value,
-              (void*)1);
+    uintmax_t symbol_map_value_data_1 = 1;
+    list_free(&global_named_result_map_head,
+              free_symbol_map_value,
+              &symbol_map_value_data_1);
+    initialize_source_location(&global_last_named_mock_value_location);
+    list_free(&global_function_parameter_map_head,
+              free_symbol_map_value,
+              &symbol_map_value_data_1);
     initialize_source_location(&global_last_parameter_location);
+    list_free(&global_call_ordering_head, free_value, NULL);
+    initialize_source_location(&global_last_call_ordering_location);
 }
 
 /* Initialize a list node. */
@@ -461,6 +798,7 @@ static ListNode* list_initialize(ListNode * const node) {
 static ListNode* list_add_value(ListNode * const head, const void *value,
                                      const int refcount) {
     ListNode * const new_node = (ListNode*)malloc(sizeof(ListNode));
+    assert_non_null(new_node);
     assert_non_null(head);
     assert_non_null(value);
     new_node->value = value;
@@ -522,7 +860,7 @@ static ListNode* list_free(
 
 
 /* Determine whether a list is empty. */
-static int list_empty(const ListNode * const head) {
+static bool list_empty(const ListNode * const head) {
     assert_non_null(head);
     return head->next == head;
 }
@@ -532,49 +870,60 @@ static int list_empty(const ListNode * const head) {
  * Find a value in the list using the equal_func to compare each node with the
  * value.
  */
-static int list_find(ListNode * const head, const void *value,
-                     const EqualityFunction equal_func, ListNode **output) {
+static bool list_find(const ListNode *const head,
+                      const void *value,
+                      const EqualityFunction equal_func,
+                      ListNode **output)
+{
     ListNode *current;
     assert_non_null(head);
     for (current = head->next; current != head; current = current->next) {
         if (equal_func(current->value, value)) {
             *output = current;
-            return 1;
+            return true;
         }
     }
-    return 0;
+    return false;
 }
 
 /* Returns the first node of a list */
-static int list_first(ListNode * const head, ListNode **output) {
-    ListNode *target_node;
+static bool list_first(const ListNode *const head, ListNode **output)
+{
+    ListNode *target_node = NULL;
     assert_non_null(head);
     if (list_empty(head)) {
-        return 0;
+        return false;
     }
     target_node = head->next;
     *output = target_node;
-    return 1;
+    return true;
 }
-
 
 /* Deallocate a value referenced by a list. */
 static void free_value(const void *value, void *cleanup_value_data) {
-	(void)cleanup_value_data;
+    (void)cleanup_value_data;
     assert_non_null(value);
-    free((void*)value);
+    free(discard_const(value));
 }
 
 
 /* Releases memory associated to a symbol_map_value. */
 static void free_symbol_map_value(const void *value,
                                   void *cleanup_value_data) {
-    SymbolMapValue * const map_value = (SymbolMapValue*)value;
-    const LargestIntegralType children = cast_ptr_to_largest_integral_type(cleanup_value_data);
+    SymbolMapValue *const map_value = discard_const_p(SymbolMapValue, value);
+    const uintmax_t children = *(uintmax_t *)cleanup_value_data;
     assert_non_null(value);
-    list_free(&map_value->symbol_values_list_head,
-              children ? free_symbol_map_value : free_value,
-              (void *) ((uintptr_t)children - 1));
+    if (children == 0) {
+        list_free(&map_value->symbol_values_list_head,
+                  free_value,
+                  NULL);
+    } else {
+        uintmax_t new_children_value = children - 1;
+        list_free(&map_value->symbol_values_list_head,
+                  free_symbol_map_value,
+                  &new_children_value);
+    }
+
     free(map_value);
 }
 
@@ -583,11 +932,10 @@ static void free_symbol_map_value(const void *value,
  * Determine whether a symbol name referenced by a symbol_map_value matches the
  * specified function name.
  */
-static int symbol_names_match(const void *map_value, const void *symbol) {
-    return !strcmp(((SymbolMapValue*)map_value)->symbol_name,
-                   (const char*)symbol);
+static bool symbol_names_match(const void *map_value, const void *symbol) {
+    return !strcmp(((const SymbolMapValue *)map_value)->symbol_name,
+                   (const char *)symbol);
 }
-
 
 /*
  * Adds a value to the queue of values associated with the given hierarchy of
@@ -609,13 +957,14 @@ static void add_symbol_value(ListNode * const symbol_map_head,
                    &target_node)) {
         SymbolMapValue * const new_symbol_map_value =
             (SymbolMapValue*)malloc(sizeof(*new_symbol_map_value));
+        assert_non_null(new_symbol_map_value);
         new_symbol_map_value->symbol_name = symbol_name;
         list_initialize(&new_symbol_map_value->symbol_values_list_head);
         target_node = list_add_value(symbol_map_head, new_symbol_map_value,
                                           1);
     }
 
-    target_map_value = (SymbolMapValue*)target_node->value;
+    target_map_value = discard_const_p(SymbolMapValue, target_node->value);
     if (number_of_symbol_names == 1) {
             list_add_value(&target_map_value->symbol_values_list_head,
                                 value, refcount);
@@ -636,8 +985,8 @@ static void add_symbol_value(ListNode * const symbol_map_head,
 static int get_symbol_value(
         ListNode * const head, const char * const symbol_names[],
         const size_t number_of_symbol_names, void **output) {
-    const char* symbol_name;
-    ListNode *target_node;
+    const char* symbol_name = NULL;
+    ListNode *target_node = NULL;
     assert_non_null(head);
     assert_non_null(symbol_names);
     assert_true(number_of_symbol_names);
@@ -645,23 +994,29 @@ static int get_symbol_value(
     symbol_name = symbol_names[0];
 
     if (list_find(head, symbol_name, symbol_names_match, &target_node)) {
-        SymbolMapValue *map_value;
-        ListNode *child_list;
+        SymbolMapValue *map_value = NULL;
+        ListNode *child_list = NULL;
         int return_value = 0;
         assert_non_null(target_node);
         assert_non_null(target_node->value);
 
-        map_value = (SymbolMapValue*)target_node->value;
+        map_value = discard_const_p(SymbolMapValue, target_node->value);
         child_list = &map_value->symbol_values_list_head;
 
         if (number_of_symbol_names == 1) {
             ListNode *value_node = NULL;
             return_value = list_first(child_list, &value_node);
             assert_true(return_value);
-            *output = (void*) value_node->value;
+            /* Add a check to silence clang analyzer */
+            if (return_value == 0) {
+                goto out;
+            }
+            *output = discard_const(value_node->value);
             return_value = value_node->refcount;
-            if (--value_node->refcount == 0) {
+            if (value_node->refcount - 1 == 0) {
                 list_remove_free(value_node, NULL, NULL);
+            } else if (value_node->refcount > WILL_RETURN_ONCE) {
+                --value_node->refcount;
             }
         } else {
             return_value = get_symbol_value(
@@ -669,15 +1024,38 @@ static int get_symbol_value(
                 output);
         }
         if (list_empty(child_list)) {
-            list_remove_free(target_node, free_symbol_map_value, (void*)0);
+            uintmax_t symbol_map_value_data = 0;
+            list_remove_free(target_node,
+                             free_symbol_map_value,
+                             &symbol_map_value_data);
         }
         return return_value;
-    } else {
-        cm_print_error("No entries for symbol %s.\n", symbol_name);
     }
+out:
+    cmocka_print_error("No entries for symbol %s.\n", symbol_name);
     return 0;
 }
 
+/**
+ * Taverse a list of nodes and remove first symbol value in list that has a
+ * refcount < -1 (i.e. should always be returned and has been returned at
+ * least once).
+ */
+
+static void remove_always_return_values_from_list(ListNode * const map_head)
+{
+    ListNode * current = NULL;
+    ListNode * next = NULL;
+    assert_non_null(map_head);
+
+    for (current = map_head->next, next = current->next;
+            current != map_head;
+            current = next, next = current->next) {
+        if (current->refcount < -1) {
+            list_remove_free(current, free_value, NULL);
+        }
+    }
+}
 
 /*
  * Traverse down a tree of symbol values and remove the first symbol value
@@ -691,7 +1069,8 @@ static void remove_always_return_values(ListNode * const map_head,
     assert_true(number_of_symbol_names);
     current = map_head->next;
     while (current != map_head) {
-        SymbolMapValue * const value = (SymbolMapValue*)current->value;
+        SymbolMapValue *const value = discard_const_p(SymbolMapValue,
+                                                      current->value);
         ListNode * const next = current->next;
         ListNode *child_list;
         assert_non_null(value);
@@ -717,22 +1096,41 @@ static void remove_always_return_values(ListNode * const map_head,
     }
 }
 
+static size_t check_for_leftover_values_list(const ListNode * head,
+                                             const char * const error_message)
+{
+    ListNode *child_node;
+    size_t leftover_count = 0;
+    if (!list_empty(head))
+    {
+        for (child_node = head->next; child_node != head;
+                 child_node = child_node->next, ++leftover_count) {
+            const FuncOrderingValue *const o =
+                    (const FuncOrderingValue*) child_node->value;
+            cmocka_print_error("%s: %s\n", error_message, o->function);
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
+                    ": note: remaining item was declared here\n",
+                    o->location.file, o->location.line);
+        }
+    }
+    return leftover_count;
+}
+
 /*
  * Checks if there are any leftover values set up by the test that were never
  * retrieved through execution, and fail the test if that is the case.
  */
-static int check_for_leftover_values(
+static size_t check_for_leftover_values(
         const ListNode * const map_head, const char * const error_message,
         const size_t number_of_symbol_names) {
     const ListNode *current;
-    int symbols_with_leftover_values = 0;
+    size_t symbols_with_leftover_values = 0;
     assert_non_null(map_head);
     assert_true(number_of_symbol_names);
 
     for (current = map_head->next; current != map_head;
          current = current->next) {
-        const SymbolMapValue * const value =
-            (SymbolMapValue*)current->value;
+        const SymbolMapValue *const value = current->value;
         const ListNode *child_list;
         assert_non_null(value);
         child_list = &value->symbol_values_list_head;
@@ -740,18 +1138,18 @@ static int check_for_leftover_values(
         if (!list_empty(child_list)) {
             if (number_of_symbol_names == 1) {
                 const ListNode *child_node;
-                cm_print_error(error_message, value->symbol_name);
+                cmocka_print_error("%s: %s\n", error_message, value->symbol_name);
 
                 for (child_node = child_list->next; child_node != child_list;
                      child_node = child_node->next) {
                     const SourceLocation * const location =
                         (const SourceLocation*)child_node->value;
-                    cm_print_error(SOURCE_LOCATION_FORMAT
+                    cmocka_print_error(SOURCE_LOCATION_FORMAT
                                    ": note: remaining item was declared here\n",
                                    location->file, location->line);
                 }
             } else {
-                cm_print_error("%s.", value->symbol_name);
+                cmocka_print_error("%s: ", value->symbol_name);
                 check_for_leftover_values(child_list, error_message,
                                           number_of_symbol_names - 1);
             }
@@ -763,50 +1161,248 @@ static int check_for_leftover_values(
 
 
 /* Get the next return value for the specified mock function. */
-LargestIntegralType _mock(const char * const function, const char* const file,
-                          const int line) {
+CMockaValueData _mock(const char *const function,
+                      const char *const file,
+                      const size_t line,
+                      const char *name)
+{
     void *result;
     const int rc = get_symbol_value(&global_function_result_map_head,
                                     &function, 1, &result);
     if (rc) {
         SymbolValue * const symbol = (SymbolValue*)result;
-        const LargestIntegralType value = symbol->value;
+        /* If a name will be passed, check for type safety. */
+        if (name != NULL) {
+            if (symbol->name == NULL || strcmp(name, symbol->name) != 0) {
+                cmocka_print_error(
+                    SOURCE_LOCATION_FORMAT
+                    ": error: Type mismatch: name[%s] expected[%s]in %s\n",
+                    file,
+                    line,
+                    symbol->name ? symbol->name : "NULL",
+                    name,
+                    function);
+                if (source_location_is_set(&global_last_mock_value_location)) {
+                    cmocka_print_error("NOTE: The value to be returned by mock "
+                                       "declared here: " SOURCE_LOCATION_FORMAT
+                                       "\n",
+                                       global_last_mock_value_location.file,
+                                       global_last_mock_value_location.line);
+                }
+                free(symbol);
+                exit_test(true);
+            }
+        }
+        const CMockaValueData value = symbol->value;
         global_last_mock_value_location = symbol->location;
         if (rc == 1) {
             free(symbol);
         }
         return value;
     } else {
-        cm_print_error(SOURCE_LOCATION_FORMAT ": error: Could not get value "
+        cmocka_print_error(SOURCE_LOCATION_FORMAT ": error: Could not get value "
                        "to mock function %s\n", file, line, function);
         if (source_location_is_set(&global_last_mock_value_location)) {
-            cm_print_error(SOURCE_LOCATION_FORMAT
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
                            ": note: Previously returned mock value was declared here\n",
                            global_last_mock_value_location.file,
                            global_last_mock_value_location.line);
         } else {
-            cm_print_error("There were no previously returned mock values for "
+            cmocka_print_error("There were no previously returned mock values for "
                            "this test.\n");
         }
-        exit_test(1);
+        exit_test(true);
     }
-    return 0;
+    return (CMockaValueData){.ptr = NULL};
 }
 
+/* Get the next named return value for the specified mock function. */
+CMockaValueData _mock_parameter(const char *const function,
+                      const char *name,
+                      const char *const file,
+                      const size_t line,
+                      const char *type)
+{
+    void *result;
+    const char * const symbol_names[] = {function, name};
+    const int rc = get_symbol_value(&global_named_result_map_head,
+                                    symbol_names, 2, &result);
+    if (rc) {
+        SymbolValue * const symbol = (SymbolValue*)result;
+        /* If a type will be passed, check for type safety. */
+        if (type != NULL) {
+            if (symbol->name == NULL || strcmp(type, symbol->name) != 0) {
+                cmocka_print_error(
+                    SOURCE_LOCATION_FORMAT
+                    ": error: Type mismatch: name[%s] expected[%s]in %s\n",
+                    file,
+                    line,
+                    symbol->name ? symbol->name : "NULL",
+                    type,
+                    function);
+                if (source_location_is_set(&global_last_named_mock_value_location)) {
+                    cmocka_print_error("NOTE: The value to be returned by mock "
+                                       "declared here: " SOURCE_LOCATION_FORMAT
+                                       "\n",
+                                       global_last_named_mock_value_location.file,
+                                       global_last_named_mock_value_location.line);
+                }
+                free(symbol);
+                exit_test(true);
+            }
+        }
+        const CMockaValueData value = symbol->value;
+        global_last_named_mock_value_location = symbol->location;
+        if (rc == 1) {
+            free(symbol);
+        }
+        return value;
+    } else {
+        cmocka_print_error(SOURCE_LOCATION_FORMAT ": error: Could not get value "
+                       "to mock function %s\n", file, line, function);
+        if (source_location_is_set(&global_last_named_mock_value_location)) {
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
+                           ": note: Previously returned mock value was declared here\n",
+                           global_last_named_mock_value_location.file,
+                           global_last_named_mock_value_location.line);
+        } else {
+            cmocka_print_error("There were no previously returned mock values for "
+                           "this test.\n");
+        }
+        exit_test(true);
+    }
+    return (CMockaValueData){.ptr = NULL};
+}
+
+/* Check if mock data is available for the current function */
+bool _has_mock(const char *const symbol_name)
+{
+    ListNode *target_node = NULL;
+
+    if (symbol_name == NULL) {
+        return false;
+    }
+
+    if (global_function_result_map_head.next == NULL) {
+        return false;
+    }
+
+    return list_find(&global_function_result_map_head,
+                     symbol_name,
+                     symbol_names_match,
+                     &target_node);
+}
+
+/* Ensure that function is being called in proper order */
+void _function_called(const char *const function,
+                      const char *const file,
+                      const size_t line)
+{
+    if (list_empty(&global_call_ordering_head)) {
+        cmocka_print_error(SOURCE_LOCATION_FORMAT
+                       ": error: No mock calls expected but called() was "
+                       "invoked in %s\n",
+                       file, line,
+                       function);
+        exit_test(true);
+    } else {
+        const ListNode * const head = &global_call_ordering_head;
+        ListNode *current = head->next;
+        const FuncOrderingValue *expected_call;
+        bool found = false;
+
+        /*
+         * Search through value nodes until either function is found or
+         * encounter a non-zero refcount greater than -2
+         */
+        do {
+            expected_call = current->value;
+            if (expected_call != NULL) {
+                found = strcmp(expected_call->function, function) == 0;
+            } else {
+                found = false;
+            }
+            if (found || current->refcount > -2) {
+                break;
+            }
+
+            current = current->next;
+        } while (current != NULL && current != head);
+
+        if (expected_call == NULL || current == head) {
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
+                           ": error: No expected mock calls matching "
+                           "called() invocation in %s\n",
+                           file, line,
+                           function);
+            exit_test(true);
+        }
+
+        if (found) {
+            if (current->refcount > -2) {
+                current->refcount--;
+                if (current->refcount == 0) {
+                    list_remove_free(current, free_value, NULL);
+                }
+            }
+        } else {
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
+                           ": error: Expected call to %s but received called() "
+                           "in %s\n",
+                           file, line,
+                           expected_call != NULL ?
+                               expected_call->function : "(null)",
+                           function);
+            exit_test(true);
+        }
+    }
+}
 
 /* Add a return value for the specified mock function name. */
-void _will_return(const char * const function_name, const char * const file,
-                  const int line, const LargestIntegralType value,
-                  const int count) {
-    SymbolValue * const return_value =
-	    (SymbolValue*)malloc(sizeof(*return_value));
-    assert_true(count > 0 || count == -1);
+void _will_return(const char *const function_name,
+                  const char *const file,
+                  const size_t line,
+                  const char *name,
+                  const CMockaValueData value,
+                  const int count)
+{
+    SymbolValue *const return_value = calloc(1, sizeof(SymbolValue));
+    assert_non_null(return_value);
+    assert_true(count != 0);
+
+    /* Store name for type safety checks. */
+    if (name != NULL) {
+        return_value->name = name;
+    }
     return_value->value = value;
+
     set_source_location(&return_value->location, file, line);
     add_symbol_value(&global_function_result_map_head, &function_name, 1,
                      return_value, count);
 }
 
+/* Add a named return value for the specified mock function name. */
+void _will_set_parameter(const char *const function_name,
+                  const char *name,
+                  const char *const file,
+                  const size_t line,
+                  const char *type,
+                  const CMockaValueData value,
+                  const int count)
+{
+    SymbolValue *const return_value = calloc(1, sizeof(SymbolValue));
+    assert_non_null(return_value);
+    assert_non_null(name);
+    assert_true(count != 0);
+
+    return_value->name = type;
+    return_value->value = value;
+
+    set_source_location(&return_value->location, file, line);
+    const char * const symbol_names[] = { function_name, name };
+    add_symbol_value(&global_named_result_map_head, symbol_names, 2,
+                     return_value, count);
+}
 
 /*
  * Add a custom parameter checking function.  If the event parameter is NULL
@@ -814,181 +1410,842 @@ void _will_return(const char * const function_name, const char * const file,
  * parameter is provided it must be allocated on the heap and doesn't need to
  * be deallocated by the caller.
  */
-void _expect_check(
-        const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const CheckParameterValue check_function,
-        const LargestIntegralType check_data,
-        CheckParameterEvent * const event, const int count) {
-    CheckParameterEvent * const check =
-        event ? event : (CheckParameterEvent*)malloc(sizeof(*check));
-    const char* symbols[] = {function, parameter};
+/* Wrapper function for old API callbacks - converts CMockaValueData to uintmax_t */
+static int old_api_check_wrapper(const CMockaValueData value,
+                                 const CMockaValueData check_value_data)
+{
+    /* The wrapper pointer is stored in the ptr field of check_value_data */
+    const OldAPICheckWrapper *wrapper = check_value_data.const_ptr;
+    return wrapper->old_check_function(value.uint_val, wrapper->old_check_data);
+}
+
+/* Old API function using uintmax_t for backward compatibility */
+void _expect_check(const char *const function,
+                   const char *const parameter,
+                   const char *const file,
+                   const size_t line,
+                   const CheckParameterValue check_function,
+                   const uintmax_t check_data,
+                   CheckParameterEvent *const event,
+                   const int count)
+{
+    /* Wrap old API check function to work with new internal implementation */
+    OldAPICheckWrapper *const wrapper = event ? (OldAPICheckWrapper *)event
+                                              : (OldAPICheckWrapper *)malloc(
+                                                    sizeof(*wrapper));
+    const char *symbols[] = {function, parameter};
+    assert_non_null(wrapper);
+    wrapper->event.parameter_name = parameter;
+    wrapper->event.check_value = old_api_check_wrapper;
+    wrapper->event.check_value_data = (CMockaValueData){
+        .ptr = wrapper}; /* Store wrapper pointer */
+    wrapper->old_check_function = check_function;
+    wrapper->old_check_data = check_data;
+    set_source_location(&wrapper->event.location, file, line);
+    add_symbol_value(
+        &global_function_parameter_map_head, symbols, 2, wrapper, count);
+}
+
+/* New API function using CMockaValueData */
+void _expect_check_data(const char *const function,
+                        const char *const parameter,
+                        const char *const file,
+                        const size_t line,
+                        const CheckParameterValueData check_function,
+                        const CMockaValueData check_data,
+                        CheckParameterEventData *const event,
+                        const int count)
+{
+    CheckParameterEventData *const check = event ? event
+                                                 : (CheckParameterEventData *)
+                                                       malloc(sizeof(*check));
+    const char *symbols[] = {function, parameter};
+    assert_non_null(check);
     check->parameter_name = parameter;
     check->check_value = check_function;
     check->check_value_data = check_data;
     set_source_location(&check->location, file, line);
-    add_symbol_value(&global_function_parameter_map_head, symbols, 2, check,
-                     count);
+    add_symbol_value(
+        &global_function_parameter_map_head, symbols, 2, check, count);
 }
 
+/*
+ * Add an call expectations that a particular function is called correctly.
+ * This is used for code under test that makes calls to several functions
+ * in depended upon components (mocks).
+ */
 
-/* Returns 1 if the specified values are equal.  If the values are not equal
- * an error is displayed and 0 is returned. */
-static int values_equal_display_error(const LargestIntegralType left,
-                                      const LargestIntegralType right) {
-    const int equal = left == right;
+void _expect_function_call(
+    const char * const function_name,
+    const char * const file,
+    const size_t line,
+    const int count)
+{
+    FuncOrderingValue *ordering;
+
+    assert_non_null(function_name);
+    assert_non_null(file);
+
+    // Treat expected zero count as no operation and fail via
+    // "No mock calls expected but called()."
+    if (count == 0)
+        return;
+
+    ordering = (FuncOrderingValue *)malloc(sizeof(*ordering));
+
+    assert_non_null(ordering);
+    set_source_location(&ordering->location, file, line);
+    ordering->function = function_name;
+
+    list_add_value(&global_call_ordering_head, ordering, count);
+}
+
+static bool double_compare(const double left,
+                          const double right,
+                          const double epsilon);
+
+static double ln(double x)
+{
+    if (x <= 0.0 || isnan(x) || isinf(x)) {
+        return NAN;
+    }
+
+    if (double_compare(x, 1.0, 0.0000000001)) {
+        return 0.0;
+    }
+
+    double old_sum = 0.0;
+    double xmlxpl = (x - 1) / (x + 1);
+    double xmlxpl_2 = xmlxpl * xmlxpl;
+    double denom = 1.0;
+    double frac = xmlxpl;
+    double term = frac;
+    double sum = term;
+
+    while (!double_compare(sum, old_sum, 0.0000000001)) {
+        old_sum = sum;
+        denom += 2.0;
+        frac *= xmlxpl_2;
+        sum += frac / denom;
+    }
+    return 2.0 * sum;
+}
+
+#define LN10 2.3025850929940456840179914546844
+
+static double cm_log10(double x) {
+    return ln(x) / LN10;
+}
+
+static float cm_log10f(float x) {
+    return ((float)ln(x)) / (float)LN10;
+}
+
+#define cm_epsilon_to_precision(e) ((int)(-(cm_log10(e))))
+#define cm_epsilon_to_precision_f(e) ((int)(-(cm_log10f(e))))
+
+/* Returns true if the specified float values are equal, else returns false. */
+static bool float_compare(const float left,
+                         const float right,
+                         const float epsilon) {
+    float absLeft;
+    float absRight;
+    float largest;
+    float relDiff;
+    float diff;
+
+    if (isinf(left) && isinf(right) && (((left) < 0) == ((right) < 0))) {
+        return 1;
+    }
+    if (isnan(left) && isnan(right)) {
+        return 1;
+    }
+
+    diff = left - right;
+    diff = (diff >= 0.f) ? diff : -diff;
+
+    if (isnan(diff) || isinf(diff)) {
+        return 0;
+    }
+
+    // Check if the numbers are really close -- needed
+    // when comparing numbers near zero.
+    if (diff <= epsilon) {
+        return true;
+    }
+
+    absLeft = (left >= 0.f) ? left : -left;
+    absRight = (right >= 0.f) ? right : -right;
+
+    largest = (absRight > absLeft) ? absRight : absLeft;
+    relDiff = largest * FLT_EPSILON;
+
+    if (diff > relDiff) {
+        return false;
+    }
+    return true;
+}
+
+/* Returns true if the specified float values are equal. If the values are not
+ * equal an error is displayed and false is returned. */
+static bool float_values_equal_display_error(const float left,
+                                            const float right,
+                                            const float epsilon) {
+    const bool equal = float_compare(left, right, epsilon);
     if (!equal) {
-        cm_print_error(LargestIntegralTypePrintfFormat " != "
-                       LargestIntegralTypePrintfFormat "\n", left, right);
+        const int precision = cm_epsilon_to_precision_f(epsilon);
+        cmocka_print_error("%.*f != %.*f\n", precision, left, precision, right);
     }
     return equal;
 }
 
-/*
- * Returns 1 if the specified values are not equal.  If the values are equal
- * an error is displayed and 0 is returned. */
-static int values_not_equal_display_error(const LargestIntegralType left,
-                                          const LargestIntegralType right) {
-    const int not_equal = left != right;
+/* Returns true if the specified float values are different. If the values are
+ * equal an error is displayed and false is returned. */
+static bool float_values_not_equal_display_error(const float left,
+                                                const float right,
+                                                const float epsilon) {
+    const int not_equal = !float_compare(left, right, epsilon);
     if (!not_equal) {
-        cm_print_error(LargestIntegralTypePrintfFormat " == "
-                       LargestIntegralTypePrintfFormat "\n", left, right);
+        const int precision = cm_epsilon_to_precision_f(epsilon);
+        cmocka_print_error("%.*f == %.*f\n", precision, left, precision, right);
+    }
+    return not_equal;
+}
+
+/* Returns true if the specified double values are equal, else returns false. */
+static bool double_compare(const double left,
+                          const double right,
+                          const double epsilon) {
+    double absLeft;
+    double absRight;
+    double largest;
+    double relDiff;
+    double diff;
+
+    if (isinf(left) && isinf(right) && (((left) < 0) == ((right) < 0))) {
+        return 1;
+    }
+    if (isnan(left) && isnan(right)) {
+        return 1;
+    }
+
+    diff = left - right;
+    diff = (diff >= 0.f) ? diff : -diff;
+
+    if (isnan(diff) || isinf(diff)) {
+        return 0;
+    }
+
+    // Check if the numbers are really close -- needed
+    // when comparing numbers near zero.
+    if (diff <= epsilon) {
+        return true;
+    }
+
+    absLeft = (left >= 0.0) ? left : -left;
+    absRight = (right >= 0.0) ? right : -right;
+
+    largest = (absRight > absLeft) ? absRight : absLeft;
+    relDiff = largest * DBL_EPSILON;
+
+    if (diff > relDiff) {
+        return false;
+    }
+
+    return true;
+}
+
+/*
+ * Returns true if the specified double values are equal. If the values are not
+ * equal an error is displayed and false is returned.
+ */
+static bool double_values_equal_display_error(const double left,
+                                             const double right,
+                                             const double epsilon) {
+    const bool equal = double_compare(left, right, epsilon);
+
+    if (!equal) {
+        const int precision = cm_epsilon_to_precision(epsilon);
+        cmocka_print_error("%.*f != %.*f\n", precision, left, precision, right);
+    }
+
+    return equal;
+}
+
+/*
+ * Returns true if the specified double values are different. If the values are
+ * equal an error is displayed and false is returned.
+ */
+static bool double_values_not_equal_display_error(const double left,
+                                                 const double right,
+                                                 const double epsilon) {
+    const bool not_equal = !double_compare(left, right, epsilon);
+
+    if (!not_equal) {
+        const int precision = cm_epsilon_to_precision(epsilon);
+        cmocka_print_error("%.*f == %.*f\n", precision, left, precision, right);
+    }
+
+    return not_equal;
+}
+
+/* Returns true if the specified values are equal.  If the values are not equal
+ * an error is displayed and false is returned. */
+static bool uint_values_equal_display_error(const uintmax_t left,
+                                            const uintmax_t right)
+{
+    const bool equal = left == right;
+    if (!equal) {
+        cmocka_print_error("%ju (%#jx) != %ju (%#jx)\n",
+                           left,
+                           left,
+                           right,
+                           right);
+    }
+    return equal;
+}
+
+
+/* Returns true if the specified values are equal.  If the values are not equal
+ * an error is displayed and false is returned. */
+static bool int_values_equal_display_error(const intmax_t left,
+                                           const intmax_t right)
+{
+    const bool equal = left == right;
+    if (!equal) {
+        cmocka_print_error("%jd != %jd\n", left, right);
+    }
+    return equal;
+}
+
+
+/*
+ * Returns true if the specified values are not equal.  If the values are equal
+ * an error is displayed and false is returned. */
+static bool uint_values_not_equal_display_error(const uintmax_t left,
+                                                const uintmax_t right) {
+    const bool not_equal = left != right;
+    if (!not_equal) {
+        cmocka_print_error("%ju (%#jx) == %ju (%#jx)\n",
+                           left,
+                           left,
+                           right,
+                           right);
     }
     return not_equal;
 }
 
 
 /*
+ * Returns true if the specified values are not equal.  If the values are equal
+ * an error is displayed and false is returned. */
+static bool int_values_not_equal_display_error(const intmax_t left,
+                                               const intmax_t right)
+{
+    const bool not_equal = left != right;
+    if (!not_equal) {
+        cmocka_print_error("%jd == %jd\n", left, right);
+    }
+    return not_equal;
+}
+
+/* Returns true if the specified pointers are equal.  If the pointers are not equal
+ * an error is displayed and false is returned. */
+CMOCKA_NO_ACCESS_ATTRIBUTE
+static bool ptr_values_equal_display_error(const void *left, const void *right)
+{
+    const bool equal = left == right;
+    if (!equal) {
+        cmocka_print_error("%p != %p\n", left, right);
+    }
+    return equal;
+}
+
+/* Returns true if the specified pointers are equal.  If the pointers are not equal
+ * an error is displayed and false is returned. */
+CMOCKA_NO_ACCESS_ATTRIBUTE
+static bool ptr_values_not_equal_display_error(const void *left,
+                                               const void *right)
+{
+    const bool equal = left != right;
+    if (!equal) {
+        cmocka_print_error("%p == %p\n", left, right);
+    }
+    return equal;
+}
+
+/*
  * Determine whether value is contained within check_integer_set.
- * If invert is 0 and the value is in the set 1 is returned, otherwise 0 is
- * returned and an error is displayed.  If invert is 1 and the value is not
- * in the set 1 is returned, otherwise 0 is returned and an error is
- * displayed.
+ * If invert is false and the value is in the set true is returned,
+ * otherwise false is returned and an error is displayed.
+ * If invert is true and the value is not in the set true is returned,
+ * otherwise false is returned and an error is displayed.
  */
-static int value_in_set_display_error(
-        const LargestIntegralType value,
-        const CheckIntegerSet * const check_integer_set, const int invert) {
-    int succeeded = invert;
+static bool value_in_set_display_error(
+        const uintmax_t value,
+        const CheckIntegerSet * const check_integer_set, const bool invert) {
+    bool succeeded = invert;
     assert_non_null(check_integer_set);
     {
-        const LargestIntegralType * const set = check_integer_set->set;
+        const uintmax_t * const set = check_integer_set->set;
         const size_t size_of_set = check_integer_set->size_of_set;
         size_t i;
         for (i = 0; i < size_of_set; i++) {
             if (set[i] == value) {
-                /* If invert = 0 and item is found, succeeded = 1. */
-                /* If invert = 1 and item is found, succeeded = 0. */
+                /* If invert = false and item is found, succeeded = true. */
+                /* If invert = true and item is found, succeeded = false. */
                 succeeded = !succeeded;
                 break;
             }
         }
         if (succeeded) {
-            return 1;
+            return true;
         }
-        cm_print_error("%" PRIu64 " is %sin the set (", value,
-                       invert ? "" : "not ");
+        cmocka_print_error("%ju is %sin the set (",
+                       value, invert ? "" : "not ");
         for (i = 0; i < size_of_set; i++) {
-            cm_print_error("%" PRIu64 ", ", set[i]);
+            cmocka_print_error("%#jx, ", set[i]);
         }
-        cm_print_error(")\n");
+        cmocka_print_error(")\n");
     }
-    return 0;
+    return false;
+}
+
+static bool int_value_in_set_display_error(
+    const intmax_t value,
+    const struct check_integer_set *const check_integer_set,
+    const bool invert)
+{
+    bool succeeded = invert;
+
+    assert_non_null(check_integer_set);
+
+    {
+        const intmax_t *const set = check_integer_set->set;
+        const size_t size_of_set = check_integer_set->size_of_set;
+        size_t i;
+
+        for (i = 0; i < size_of_set; i++) {
+            if (set[i] == value) {
+                /* If invert = false and item is found, succeeded = true. */
+                /* If invert = true and item is found, succeeded = false. */
+                succeeded = !succeeded;
+                break;
+            }
+        }
+        if (succeeded) {
+            return true;
+        }
+        cmocka_print_error("%jd is %sin the set (",
+                           value,
+                           invert ? "" : "not ");
+
+        for (i = 0; i < size_of_set; i++) {
+            if (i == size_of_set - 1) {
+                cmocka_print_error("%jd", set[i]);
+            } else {
+                cmocka_print_error("%jd, ", set[i]);
+            }
+        }
+        cmocka_print_error(")\n");
+    }
+    return false;
+}
+
+static bool uint_value_in_set_display_error(
+    const uintmax_t value,
+    const struct check_unsigned_integer_set *const check_uint_set,
+    const bool invert)
+{
+    bool succeeded = invert;
+
+    assert_non_null(check_uint_set);
+
+    {
+        const uintmax_t *const set = check_uint_set->set;
+        const size_t size_of_set = check_uint_set->size_of_set;
+        size_t i;
+
+        for (i = 0; i < size_of_set; i++) {
+            if (set[i] == value) {
+                /* If invert = false and item is found, succeeded = true. */
+                /* If invert = true and item is found, succeeded = false. */
+                succeeded = !succeeded;
+                break;
+            }
+        }
+        if (succeeded) {
+            return true;
+        }
+        cmocka_print_error("%ju is %sin the set (",
+                           value,
+                           invert ? "" : "not ");
+
+        for (i = 0; i < size_of_set; i++) {
+            cmocka_print_error("%ju%s",
+                               set[i],
+                               i != size_of_set - 1 ? ", " : "");
+        }
+        cmocka_print_error(")\n");
+    }
+
+    return false;
+}
+
+static bool float_value_in_set_display_error(
+    const double value,
+    const struct check_float_set *const check_float_set,
+    const bool invert)
+{
+    bool succeeded = invert;
+
+    assert_non_null(check_float_set);
+
+    {
+        const double *const set = check_float_set->set;
+        const double epsilon = check_float_set->epsilon;
+        const size_t size_of_set = check_float_set->size_of_set;
+        size_t i;
+
+        for (i = 0; i < size_of_set; i++) {
+            if (double_compare(set[i], value, epsilon)) {
+                /* If invert = false and item is found, succeeded = true. */
+                /* If invert = true and item is found, succeeded = false. */
+                succeeded = !succeeded;
+                break;
+            }
+        }
+        if (succeeded) {
+            return true;
+        }
+        cmocka_print_error("%F is %sin the set (",
+                           value,
+                           invert ? "" : "not ");
+
+        for (i = 0; i < size_of_set; i++) {
+            cmocka_print_error("%F%s",
+                               set[i],
+                               i != size_of_set - 1 ? ", " : "");
+        }
+        cmocka_print_error(")\n");
+    }
+
+    return false;
+}
+
+/*
+ * Determine whether a value is within the specified range.
+ */
+static bool uint_in_range_display_error(const uintmax_t value,
+                                        const uintmax_t range_min,
+                                        const uintmax_t range_max)
+{
+    if (value >= range_min && value <= range_max) {
+        return true;
+    }
+
+    cmocka_print_error("%ju is not within the range [%ju, %ju]\n",
+                       value,
+                       range_min,
+                       range_max);
+
+    return false;
 }
 
 
 /*
- * Determine whether a value is within the specified range.  If the value is
- * within the specified range 1 is returned.  If the value isn't within the
- * specified range an error is displayed and 0 is returned.
+ * Determine whether a value is within the specified range.
  */
-static int integer_in_range_display_error(
-        const LargestIntegralType value, const LargestIntegralType range_min,
-        const LargestIntegralType range_max) {
+static bool int_in_range_display_error(const intmax_t value,
+                                       const intmax_t range_min,
+                                       const intmax_t range_max)
+{
     if (value >= range_min && value <= range_max) {
-        return 1;
+        return true;
     }
-    cm_print_error("%" PRIu64 " is not within the range %" PRIu64 "-%" PRIu64 "\n",
-                   value, range_min, range_max);
-    return 0;
+
+    cmocka_print_error("%jd is not within the range [%jd, %jd]\n",
+                       value,
+                       range_min,
+                       range_max);
+
+    return false;
+}
+
+static bool int_not_in_range_display_error(const intmax_t value,
+                                       const intmax_t range_min,
+                                       const intmax_t range_max)
+{
+    if (value < range_min || value > range_max) {
+        return true;
+    }
+
+    cmocka_print_error("%jd is within the range [%jd, %jd]\n",
+                       value,
+                       range_min,
+                       range_max);
+
+    return false;
+}
+
+static bool uint_not_in_range_display_error(const uintmax_t value,
+                                       const uintmax_t range_min,
+                                       const uintmax_t range_max)
+{
+    if (value < range_min || value > range_max) {
+        return true;
+    }
+
+    cmocka_print_error("%ju is within the range [%ju, %ju]\n",
+                       value,
+                       range_min,
+                       range_max);
+
+    return false;
+}
+
+static bool float_in_range_display_error(const double value,
+                                         const double range_min,
+                                         const double range_max,
+                                         const double epsilon)
+{
+    if ((double_compare(value, range_min, epsilon) || value > range_min)
+        && (double_compare(value, range_max, epsilon) || value < range_max)) {
+        return true;
+    }
+
+    cmocka_print_error("%F is not within the range [%F, %F]\n",
+                       value,
+                       range_min,
+                       range_max);
+
+    return false;
+}
+
+static bool float_not_in_range_display_error(const double value,
+                                             const double range_min,
+                                             const double range_max,
+                                             const double epsilon)
+{
+    if ((!double_compare(value, range_min, epsilon) && value < range_min)
+        || (!double_compare(value, range_max, epsilon) && value > range_max)) {
+        return true;
+    }
+
+    cmocka_print_error("%F is within the range [%F, %F]\n",
+                       value,
+                       range_min,
+                       range_max);
+
+    return false;
 }
 
 
 /*
  * Determine whether a value is within the specified range.  If the value
- * is not within the range 1 is returned.  If the value is within the
- * specified range an error is displayed and zero is returned.
+ * is not within the range true is returned.  If the value is within the
+ * specified range an error is displayed and false is returned.
  */
-static int integer_not_in_range_display_error(
-        const LargestIntegralType value, const LargestIntegralType range_min,
-        const LargestIntegralType range_max) {
+static bool integer_not_in_range_display_error(
+        const uintmax_t value, const uintmax_t range_min,
+        const uintmax_t range_max) {
     if (value < range_min || value > range_max) {
-        return 1;
+        return true;
     }
-    cm_print_error("%" PRIu64 " is within the range %" PRIu64 "-%" PRIu64 "\n",
-                   value, range_min, range_max);
-    return 0;
+    cmocka_print_error("%ju is within the range %ju-%ju\n",
+                       value,
+                       range_min,
+                       range_max);
+    return false;
 }
 
 
 /*
  * Determine whether the specified strings are equal.  If the strings are equal
- * 1 is returned.  If they're not equal an error is displayed and 0 is
+ * true is returned.  If they're not equal an error is displayed and false is
  * returned.
  */
-static int string_equal_display_error(
+static bool string_equal_display_error(
         const char * const left, const char * const right) {
-    if (strcmp(left, right) == 0) {
-        return 1;
+    if (left == NULL || right == NULL) {
+        if (left == right) {
+            return true;
+        }
+        cmocka_print_error("\"%s\" != \"%s\"\n",
+                           left == NULL ? "(null)" : left,
+                           right == NULL ? "(null)" : right);
+        return false;
     }
-    cm_print_error("\"%s\" != \"%s\"\n", left, right);
-    return 0;
+    if (strcmp(left, right) == 0) {
+        return true;
+    }
+    cmocka_print_error("\"%s\" != \"%s\"\n", left, right);
+    return false;
 }
 
 
 /*
  * Determine whether the specified strings are equal.  If the strings are not
- * equal 1 is returned.  If they're not equal an error is displayed and 0 is
- * returned
+ * equal true is returned.  If they're not equal an error is displayed and
+ * false is returned.
  */
-static int string_not_equal_display_error(
+static bool string_not_equal_display_error(
         const char * const left, const char * const right) {
-    if (strcmp(left, right) != 0) {
-        return 1;
+    if (left == NULL || right == NULL) {
+        if (left != right) {
+            return true;
+        }
+        cmocka_print_error("\"%s\" == \"%s\"\n",
+                           left == NULL ? "(null)" : left,
+                           right == NULL ? "(null)" : right);
+        return false;
     }
-    cm_print_error("\"%s\" == \"%s\"\n", left, right);
-    return 0;
+    if (strcmp(left, right) != 0) {
+        return true;
+    }
+    cmocka_print_error("\"%s\" == \"%s\"\n", left, right);
+    return false;
 }
 
+static bool all_zero(const uint8_t *buf, size_t len)
+{
+    if (buf == NULL || len == 0) {
+        return true;
+    }
 
-/*
- * Determine whether the specified areas of memory are equal.  If they're equal
- * 1 is returned otherwise an error is displayed and 0 is returned.
- */
-static int memory_equal_display_error(const char* const a, const char* const b,
-                                      const size_t size) {
-    int differences = 0;
+    return buf[0] == '\0' && memcmp(buf, buf + 1, len - 1) == 0;
+}
+
+static void cmocka_print_ascii(const uint8_t *buf, size_t len)
+{
     size_t i;
-    for (i = 0; i < size; i++) {
-        const char l = a[i];
-        const char r = b[i];
-        if (l != r) {
-            cm_print_error("difference at offset %" PRIdS " 0x%02x 0x%02x\n",
-                           i, l, r);
-            differences ++;
+
+    for (i = 0; i < len; i++) {
+        /* Print any printable ASCII character including space. */
+        cmocka_print_error("%c", isprint(buf[i]) ? buf[i] : '.');
+    }
+}
+
+static void print_data_block16(const char *prefix,
+                               size_t idx,
+                               const uint8_t *buf,
+                               size_t len)
+{
+    size_t i;
+
+    assert_true(len <= 16);
+
+    cmocka_print_error("%s[%08zx]", prefix, idx);
+    for (i = 0; i < 16; i++) {
+        if (i == 8) {
+            cmocka_print_error("  ");
+        }
+        if (i < len) {
+            cmocka_print_error(" %02hhx", buf[i]);
+        } else {
+            cmocka_print_error("   ");
         }
     }
-    if (differences) {
-        cm_print_error("%d bytes of %p and %p differ\n", differences,
-                    a, b);
-        return 0;
+    cmocka_print_error("   ");
+
+    if (len == 0) {
+        cmocka_print_error("EMPTY   BLOCK\n");
+        return;
     }
-    return 1;
+
+    for (i = 0; i < len; i++) {
+        if (i == 8) {
+            cmocka_print_error(" ");
+        }
+        cmocka_print_ascii(&buf[i], 1);
+    }
+
+    cmocka_print_error("\n");
 }
 
+static void print_data_diff(const uint8_t *buf1,
+                           const size_t buf_len1,
+                           const uint8_t *buf2,
+                           const size_t buf_len2,
+                           bool omit_zero_bytes)
+{
+    const size_t len = MAX(buf_len1, buf_len2);
+    size_t i;
+    bool skipped = false;
+
+    for (i = 0; i < len; i += 16) {
+        const size_t remaining_len = len - i;
+        size_t remaining_len1 = 0;
+        size_t remaining_len2 = 0;
+        size_t this_len1 = 0;
+        size_t this_len2 = 0;
+        const uint8_t *this_buf1 = NULL;
+        const uint8_t *this_buf2 = NULL;
+
+        if (i < buf_len1) {
+            remaining_len1 = buf_len1 - i;
+            this_len1 = MIN(remaining_len1, 16);
+            this_buf1 = &buf1[i];
+        }
+
+        if (i < buf_len2) {
+            remaining_len2 = buf_len2 - i;
+            this_len2 = MIN(remaining_len2, 16);
+            this_buf2 = &buf2[i];
+        }
+
+        if (omit_zero_bytes &&
+            i > 0 &&
+            remaining_len > 16 &&
+            this_len1 == 16 &&
+            all_zero(this_buf1, 16) &&
+            this_len2 == 16 &&
+            all_zero(this_buf2, 16)) {
+            if (!skipped) {
+                cmocka_print_error("SKIPPING ZERO BUFFER BYTES\n");
+                skipped = true;
+            }
+
+            continue;
+        }
+        skipped = false;
+
+        if (this_len1 == this_len2) {
+            int cmp = memcmp(this_buf1, this_buf2, this_len1);
+            if (cmp == 0) {
+                print_data_block16("  ", i, this_buf1, this_len1);
+                continue;
+            }
+        }
+
+        print_data_block16("- ", i, this_buf1, this_len1);
+        print_data_block16("+ ", i, this_buf2, this_len2);
+    }
+}
+
+/*
+ * Determine whether the specified areas of memory are equal.  If they're
+ * equal true is returned otherwise an error is displayed and false is returned.
+ */
+static bool memory_equal_display_error(const uint8_t *const a,
+                                       const uint8_t *const b,
+                                       const size_t size)
+{
+    int cmp = memcmp(a, b, size);
+    if (cmp == 0) {
+        return true;
+    }
+
+    cmocka_print_error("Memory is not equal:\n\n");
+    print_data_diff(a, size, b, size, true);
+    cmocka_print_error("\n");
+
+    return false;
+}
 
 /*
  * Determine whether the specified areas of memory are not equal.  If they're
- * not equal 1 is returned otherwise an error is displayed and 0 is
+ * not equal true is returned otherwise an error is displayed and false is
  * returned.
  */
 static int memory_not_equal_display_error(
@@ -1003,29 +2260,82 @@ static int memory_not_equal_display_error(
         }
     }
     if (same == size) {
-        cm_print_error("%"PRIdS "bytes of %p and %p the same\n", same,
-                    a, b);
-        return 0;
+        cmocka_print_error("%" PRIdS "bytes of %p and %p the same\n",
+                           same,
+                           discard_const(a),
+                           discard_const(b));
+        return false;
     }
-    return 1;
+    return true;
 }
 
 
 /* CheckParameterValue callback to check whether a value is within a set. */
-static int check_in_set(const LargestIntegralType value,
-                        const LargestIntegralType check_value_data) {
-    return value_in_set_display_error(value,
-        cast_largest_integral_type_to_pointer(CheckIntegerSet*,
-                                              check_value_data), 0);
+static int check_int_in_set(const CMockaValueData value,
+                            const CMockaValueData check_value_data) {
+    return int_value_in_set_display_error(
+        value.int_val,
+        cast_cmocka_value_to_pointer(struct check_integer_set *,
+                                     check_value_data),
+        false);
 }
 
+static int check_uint_in_set(const CMockaValueData value,
+                             const CMockaValueData check_value_data)
+{
+    return uint_value_in_set_display_error(
+        value.uint_val,
+        cast_cmocka_value_to_pointer(struct check_unsigned_integer_set *,
+                                     check_value_data),
+        false);
+}
+
+static int check_float_in_set(const CMockaValueData value,
+                              const CMockaValueData check_value_data)
+{
+    return float_value_in_set_display_error(
+        value.float_val,
+        cast_cmocka_value_to_pointer(struct check_float_set *,
+                                     check_value_data),
+        false);
+}
+
+static int check_float_not_in_set(const CMockaValueData value,
+                                  const CMockaValueData check_value_data)
+{
+    return float_value_in_set_display_error(
+        value.float_val,
+        cast_cmocka_value_to_pointer(struct check_float_set *,
+                                     check_value_data),
+        true);
+}
+
+static int check_int_not_in_set(const CMockaValueData value,
+                                const CMockaValueData check_value_data)
+{
+    return int_value_in_set_display_error(
+        value.int_val,
+        cast_cmocka_value_to_pointer(struct check_integer_set *,
+                                     check_value_data),
+        true);
+}
+
+static int check_uint_not_in_set(const CMockaValueData value,
+                                 const CMockaValueData check_value_data)
+{
+    return uint_value_in_set_display_error(
+        value.uint_val,
+        cast_cmocka_value_to_pointer(struct check_unsigned_integer_set *,
+                                     check_value_data),
+        true);
+}
 
 /* CheckParameterValue callback to check whether a value isn't within a set. */
-static int check_not_in_set(const LargestIntegralType value,
-                            const LargestIntegralType check_value_data) {
-    return value_in_set_display_error(value,
-        cast_largest_integral_type_to_pointer(CheckIntegerSet*,
-                                              check_value_data), 1);
+static int check_not_in_set(const CMockaValueData value,
+                            const CMockaValueData check_value_data) {
+    return value_in_set_display_error(value.uint_val,
+        cast_cmocka_value_to_pointer(CheckIntegerSet*,
+                                              check_value_data), true);
 }
 
 
@@ -1033,199 +2343,1007 @@ static int check_not_in_set(const LargestIntegralType value,
  * register a check event. */
 static void expect_set(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType values[], const size_t number_of_values,
-        const CheckParameterValue check_function, const int count) {
+        const char* const file, const size_t line,
+        const uintmax_t values[], const size_t number_of_values,
+        const CheckParameterValueData check_function, const int count) {
     CheckIntegerSet * const check_integer_set =
         (CheckIntegerSet*)malloc(sizeof(*check_integer_set) +
                (sizeof(values[0]) * number_of_values));
-    LargestIntegralType * const set = (LargestIntegralType*)(
-        check_integer_set + 1);
+
+    assert_non_null(check_integer_set);
+
+    uintmax_t *const set = (uintmax_t*)(check_integer_set + 1);
     declare_initialize_value_pointer_pointer(check_data, check_integer_set);
+
     assert_non_null(values);
     assert_true(number_of_values);
+
     memcpy(set, values, number_of_values * sizeof(values[0]));
     check_integer_set->set = set;
     check_integer_set->size_of_set = number_of_values;
-    _expect_check(
-        function, parameter, file, line, check_function,
-        check_data.value, &check_integer_set->event, count);
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_integer_set->event,
+                       count);
 }
 
+static void __expect_int_in_set(const char *const function,
+                                const char *const parameter,
+                                const char *const file,
+                                const size_t line,
+                                const intmax_t values[],
+                                const size_t number_of_values,
+                                const CheckParameterValueData check_function,
+                                const intmax_t count)
+{
+    struct check_integer_set *const check_integer_set =
+        calloc(number_of_values,
+               sizeof(struct check_integer_set) + sizeof(values[0]));
+
+    assert_non_null(check_integer_set);
+
+    intmax_t *const set = (intmax_t *)(check_integer_set + 1);
+    declare_initialize_value_pointer_pointer(check_data, check_integer_set);
+    assert_non_null(values);
+    assert_true(number_of_values);
+
+    memcpy(set, values, number_of_values * sizeof(values[0]));
+
+    check_integer_set->set = set;
+    check_integer_set->size_of_set = number_of_values;
+
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_integer_set->event,
+                       count);
+}
+
+static void __expect_float_in_set(const char *const function,
+                                  const char *const parameter,
+                                  const char *const file,
+                                  const size_t line,
+                                  const double values[],
+                                  const size_t number_of_values,
+                                  const double epsilon,
+                                  const CheckParameterValueData check_function,
+                                  const intmax_t count)
+{
+    struct check_float_set *const check_float_set =
+        calloc(number_of_values,
+               sizeof(struct check_float_set) + sizeof(values[0]));
+
+    assert_non_null(check_float_set);
+
+    double *const set = (double *)(check_float_set + 1);
+    declare_initialize_value_pointer_pointer(check_data, check_float_set);
+    assert_non_null(values);
+    assert_true(number_of_values);
+
+    memcpy(set, values, number_of_values * sizeof(values[0]));
+
+    check_float_set->epsilon = epsilon;
+    check_float_set->set = set;
+    check_float_set->size_of_set = number_of_values;
+
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_float_set->event,
+                       count);
+}
+
+static void __expect_uint_in_set(const char *const function,
+                                 const char *const parameter,
+                                 const char *const file,
+                                 const size_t line,
+                                 const uintmax_t values[],
+                                 const size_t number_of_values,
+                                 const CheckParameterValueData check_function,
+                                 const intmax_t count)
+{
+    struct check_unsigned_integer_set *const check_uint_set =
+        calloc(number_of_values,
+               sizeof(struct check_integer_set) + sizeof(values[0]));
+
+    assert_non_null(check_uint_set);
+
+    uintmax_t *const set = (uintmax_t *)(check_uint_set + 1);
+    declare_initialize_value_pointer_pointer(check_data, check_uint_set);
+    assert_non_null(values);
+    assert_true(number_of_values);
+
+    memcpy(set, values, number_of_values * sizeof(values[0]));
+
+    check_uint_set->set = set;
+    check_uint_set->size_of_set = number_of_values;
+
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_uint_set->event,
+                       count);
+}
 
 /* Add an event to check whether a value is in a set. */
-void _expect_in_set(
-        const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType values[], const size_t number_of_values,
-        const int count) {
-    expect_set(function, parameter, file, line, values, number_of_values,
-               check_in_set, count);
+void _expect_int_in_set(const char *const function,
+                        const char *const parameter,
+                        const char *const file,
+                        const size_t line,
+                        const intmax_t values[],
+                        const size_t number_of_values,
+                        const intmax_t count)
+{
+    __expect_int_in_set(function,
+                        parameter,
+                        file,
+                        line,
+                        values,
+                        number_of_values,
+                        check_int_in_set,
+                        count);
 }
 
+void _expect_uint_in_set(const char *const function,
+                         const char *const parameter,
+                         const char *const file,
+                         const size_t line,
+                         const uintmax_t values[],
+                         const size_t number_of_values,
+                         const intmax_t count)
+{
+    __expect_uint_in_set(function,
+                         parameter,
+                         file,
+                         line,
+                         values,
+                         number_of_values,
+                         check_uint_in_set,
+                         count);
+}
+
+void _expect_float_in_set(const char *const function,
+                          const char *const parameter,
+                          const char *const file,
+                          const size_t line,
+                          const double values[],
+                          const size_t number_of_values,
+                          const double epsilon,
+                          const intmax_t count)
+{
+    __expect_float_in_set(function,
+                          parameter,
+                          file,
+                          line,
+                          values,
+                          number_of_values,
+                          epsilon,
+                          check_float_in_set,
+                          count);
+}
+
+void _expect_float_not_in_set(const char *const function,
+                              const char *const parameter,
+                              const char *const file,
+                              const size_t line,
+                              const double values[],
+                              const size_t number_of_values,
+                              const double epsilon,
+                              const intmax_t count)
+{
+    __expect_float_in_set(function,
+                          parameter,
+                          file,
+                          line,
+                          values,
+                          number_of_values,
+                          epsilon,
+                          check_float_not_in_set,
+                          count);
+}
 
 /* Add an event to check whether a value isn't in a set. */
 void _expect_not_in_set(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType values[], const size_t number_of_values,
+        const char* const file, const size_t line,
+        const uintmax_t values[], const size_t number_of_values,
         const int count) {
     expect_set(function, parameter, file, line, values, number_of_values,
                check_not_in_set, count);
 }
 
+void _expect_int_not_in_set(const char *const function,
+                            const char *const parameter,
+                            const char *const file,
+                            const size_t line,
+                            const intmax_t values[],
+                            const size_t number_of_values,
+                            const intmax_t count)
+{
+    __expect_int_in_set(function,
+                        parameter,
+                        file,
+                        line,
+                        values,
+                        number_of_values,
+                        check_int_not_in_set,
+                        count);
+}
+
+void _expect_uint_not_in_set(const char *const function,
+                             const char *const parameter,
+                             const char *const file,
+                             const size_t line,
+                             const uintmax_t values[],
+                             const size_t number_of_values,
+                             const intmax_t count)
+{
+    __expect_uint_in_set(function,
+                         parameter,
+                         file,
+                         line,
+                         values,
+                         number_of_values,
+                         check_uint_not_in_set,
+                         count);
+}
 
 /* CheckParameterValue callback to check whether a value is within a range. */
-static int check_in_range(const LargestIntegralType value,
-                          const LargestIntegralType check_value_data) {
+static int check_in_range(const CMockaValueData value,
+                          const CMockaValueData check_value_data) {
     CheckIntegerRange * const check_integer_range =
-        cast_largest_integral_type_to_pointer(CheckIntegerRange*,
+        cast_cmocka_value_to_pointer(CheckIntegerRange*,
                                               check_value_data);
     assert_non_null(check_integer_range);
-    return integer_in_range_display_error(value, check_integer_range->minimum,
-                                          check_integer_range->maximum);
+
+    return uint_in_range_display_error(value.uint_val,
+                                       check_integer_range->minimum,
+                                       check_integer_range->maximum);
 }
 
 
 /* CheckParameterValue callback to check whether a value is not within a range. */
-static int check_not_in_range(const LargestIntegralType value,
-                              const LargestIntegralType check_value_data) {
+static int check_not_in_range(const CMockaValueData value,
+                              const CMockaValueData check_value_data) {
     CheckIntegerRange * const check_integer_range =
-        cast_largest_integral_type_to_pointer(CheckIntegerRange*,
+        cast_cmocka_value_to_pointer(CheckIntegerRange*,
                                               check_value_data);
     assert_non_null(check_integer_range);
     return integer_not_in_range_display_error(
-        value, check_integer_range->minimum, check_integer_range->maximum);
+        value.uint_val, check_integer_range->minimum, check_integer_range->maximum);
 }
 
+static int check_int_in_range(const CMockaValueData value,
+                              const CMockaValueData check_value_data)
+{
+    struct check_integer_range *const check_integer_range =
+        cast_cmocka_value_to_pointer(struct check_integer_range *,
+                                     check_value_data);
+    assert_non_null(check_integer_range);
+
+    return int_in_range_display_error(value.int_val,
+                                      check_integer_range->minimum,
+                                      check_integer_range->maximum);
+}
+
+static int check_uint_in_range(const CMockaValueData value,
+                               const CMockaValueData check_value_data)
+{
+    struct check_unsigned_integer_range *const check_uint_range =
+        cast_cmocka_value_to_pointer(struct check_unsigned_integer_range *,
+                                     check_value_data);
+    assert_non_null(check_uint_range);
+
+    return uint_in_range_display_error(value.uint_val,
+                                       check_uint_range->minimum,
+                                       check_uint_range->maximum);
+}
+
+static int check_int_not_in_range(const CMockaValueData value,
+                                  const CMockaValueData check_value_data)
+{
+    struct check_integer_range *const check_integer_range =
+        cast_cmocka_value_to_pointer(struct check_integer_range *,
+                                     check_value_data);
+    assert_non_null(check_integer_range);
+
+    return int_not_in_range_display_error(value.int_val,
+                                          check_integer_range->minimum,
+                                          check_integer_range->maximum);
+}
+
+static int check_uint_not_in_range(const CMockaValueData value,
+                                   const CMockaValueData check_value_data)
+{
+    struct check_unsigned_integer_range *const check_uint_range =
+        cast_cmocka_value_to_pointer(struct check_unsigned_integer_range *,
+                                     check_value_data);
+    assert_non_null(check_uint_range);
+
+    return uint_not_in_range_display_error(value.uint_val,
+                                           check_uint_range->minimum,
+                                           check_uint_range->maximum);
+}
 
 /* Create the callback data for check_in_range() or check_not_in_range() and
  * register a check event. */
 static void expect_range(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType minimum, const LargestIntegralType maximum,
-        const CheckParameterValue check_function, const int count) {
+        const char* const file, const size_t line,
+        const uintmax_t minimum, const uintmax_t maximum,
+        const CheckParameterValueData check_function, const int count) {
     CheckIntegerRange * const check_integer_range =
         (CheckIntegerRange*)malloc(sizeof(*check_integer_range));
     declare_initialize_value_pointer_pointer(check_data, check_integer_range);
+
+    assert_non_null(check_integer_range);
+
     check_integer_range->minimum = minimum;
     check_integer_range->maximum = maximum;
-    _expect_check(function, parameter, file, line, check_function,
-                  check_data.value, &check_integer_range->event, count);
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_integer_range->event,
+                       count);
 }
 
+static void __expect_int_in_range(const char *const function,
+                                  const char *const parameter,
+                                  const char *const file,
+                                  const size_t line,
+                                  const intmax_t minimum,
+                                  const intmax_t maximum,
+                                  const CheckParameterValueData check_function,
+                                  const intmax_t count)
+{
+    struct check_integer_range *const check_integer_range =
+        (struct check_integer_range *)malloc(sizeof(*check_integer_range));
+    declare_initialize_value_pointer_pointer(check_data, check_integer_range);
+
+    assert_non_null(check_integer_range);
+
+    check_integer_range->minimum = minimum;
+    check_integer_range->maximum = maximum;
+    _expect_check_data(function,
+                  parameter,
+                  file,
+                  line,
+                  check_function,
+                  check_data,
+                  &check_integer_range->event,
+                  count);
+}
+
+static void __expect_uint_in_range(const char *const function,
+                                   const char *const parameter,
+                                   const char *const file,
+                                   const size_t line,
+                                   const uintmax_t minimum,
+                                   const uintmax_t maximum,
+                                   const CheckParameterValueData check_function,
+                                   const intmax_t count)
+{
+    struct check_unsigned_integer_range *const check_uint_range =
+        (struct check_unsigned_integer_range *)malloc(
+            sizeof(*check_uint_range));
+    declare_initialize_value_pointer_pointer(check_data, check_uint_range);
+
+    assert_non_null(check_uint_range);
+
+    check_uint_range->minimum = minimum;
+    check_uint_range->maximum = maximum;
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_uint_range->event,
+                       count);
+}
 
 /* Add an event to determine whether a parameter is within a range. */
 void _expect_in_range(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType minimum, const LargestIntegralType maximum,
+        const char* const file, const size_t line,
+        const uintmax_t minimum, const uintmax_t maximum,
         const int count) {
     expect_range(function, parameter, file, line, minimum, maximum,
                  check_in_range, count);
 }
 
+void _expect_int_in_range(const char *const function,
+                          const char *const parameter,
+                          const char *const file,
+                          const size_t line,
+                          const intmax_t minimum,
+                          const intmax_t maximum,
+                          const intmax_t count)
+{
+    __expect_int_in_range(function,
+                          parameter,
+                          file,
+                          line,
+                          minimum,
+                          maximum,
+                          check_int_in_range,
+                          count);
+}
+
+void _expect_uint_in_range(const char *const function,
+                           const char *const parameter,
+                           const char *const file,
+                           const size_t line,
+                           const uintmax_t minimum,
+                           const uintmax_t maximum,
+                           const intmax_t count)
+{
+    __expect_uint_in_range(function,
+                           parameter,
+                           file,
+                           line,
+                           minimum,
+                           maximum,
+                           check_uint_in_range,
+                           count);
+}
 
 /* Add an event to determine whether a parameter is not within a range. */
 void _expect_not_in_range(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType minimum, const LargestIntegralType maximum,
+        const char* const file, const size_t line,
+        const uintmax_t minimum, const uintmax_t maximum,
         const int count) {
     expect_range(function, parameter, file, line, minimum, maximum,
                  check_not_in_range, count);
 }
 
+static void __expect_int_not_in_range(const char *const function,
+                                      const char *const parameter,
+                                      const char *const file,
+                                      const size_t line,
+                                      const intmax_t minimum,
+                                      const intmax_t maximum,
+                                      const CheckParameterValueData check_function,
+                                      const intmax_t count)
+{
+    struct check_integer_range *const check_integer_range =
+        (struct check_integer_range *)malloc(sizeof(*check_integer_range));
+    declare_initialize_value_pointer_pointer(check_data, check_integer_range);
+
+    assert_non_null(check_integer_range);
+
+    check_integer_range->minimum = minimum;
+    check_integer_range->maximum = maximum;
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_integer_range->event,
+                       count);
+}
+
+static void __expect_uint_not_in_range(const char *const function,
+                                       const char *const parameter,
+                                       const char *const file,
+                                       const size_t line,
+                                       const uintmax_t minimum,
+                                       const uintmax_t maximum,
+                                       const CheckParameterValueData check_function,
+                                       const intmax_t count)
+{
+    struct check_unsigned_integer_range *const check_uint_range =
+        (struct check_unsigned_integer_range *)malloc(
+            sizeof(*check_uint_range));
+    declare_initialize_value_pointer_pointer(check_data, check_uint_range);
+
+    assert_non_null(check_uint_range);
+
+    check_uint_range->minimum = minimum;
+    check_uint_range->maximum = maximum;
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_uint_range->event,
+                       count);
+}
+
+void _expect_int_not_in_range(const char *const function,
+                              const char *const parameter,
+                              const char *const file,
+                              const size_t line,
+                              const intmax_t minimum,
+                              const intmax_t maximum,
+                              const intmax_t count)
+{
+    __expect_int_not_in_range(function,
+                              parameter,
+                              file,
+                              line,
+                              minimum,
+                              maximum,
+                              check_int_not_in_range,
+                              count);
+}
+
+void _expect_uint_not_in_range(const char *const function,
+                               const char *const parameter,
+                               const char *const file,
+                               const size_t line,
+                               const uintmax_t minimum,
+                               const uintmax_t maximum,
+                               const intmax_t count)
+{
+    __expect_uint_not_in_range(function,
+                               parameter,
+                               file,
+                               line,
+                               minimum,
+                               maximum,
+                               check_uint_not_in_range,
+                               count);
+}
+
+/* CheckParameterValue callback to check whether a float value is within a range. */
+static int check_float_in_range(const CMockaValueData value,
+                                const CMockaValueData check_value_data) {
+    CheckFloatRange * const check_float_range =
+        cast_cmocka_value_to_pointer(CheckFloatRange *,
+                                            check_value_data);
+    assert_non_null(check_float_range);
+
+    return float_in_range_display_error(value.float_val,
+                                        check_float_range->minimum,
+                                        check_float_range->maximum,
+                                        check_float_range->epsilon);
+}
+
+
+/* CheckParameterValue callback to check whether a float value is within a range. */
+static int check_float_not_in_range(const CMockaValueData value,
+                                    const CMockaValueData check_value_data) {
+    CheckFloatRange * const check_float_range =
+        cast_cmocka_value_to_pointer(CheckFloatRange *,
+                                            check_value_data);
+    assert_non_null(check_float_range);
+
+    return float_not_in_range_display_error(value.float_val,
+                                            check_float_range->minimum,
+                                            check_float_range->maximum,
+                                            check_float_range->epsilon);
+}
+
+
+/* Create the callback data for check_float_in_range() or
+ * check_float_not_in_range() and register a check event. */
+static void expect_range_float(
+        const char* const function, const char* const parameter,
+        const char* const file, const size_t line,
+        const double minimum, const double maximum, const double epsilon,
+        const CheckParameterValueData check_function, const int count) {
+    CheckFloatRange * const check_float_range =
+        (CheckFloatRange*)malloc(sizeof(*check_float_range));
+
+    assert_non_null(check_float_range);
+
+    declare_initialize_value_pointer_pointer(check_data, check_float_range);
+    check_float_range->minimum = minimum;
+    check_float_range->maximum = maximum;
+    check_float_range->epsilon = epsilon;
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data,
+                       &check_float_range->event,
+                       count);
+}
+
+
+/* Add an event to determine whether a float parameter is within a range. */
+void _expect_float_in_range(
+        const char* const function, const char* const parameter,
+        const char* const file, const size_t line,
+        const double minimum, const double maximum, const double epsilon,
+        const int count) {
+    expect_range_float(function, parameter, file, line, minimum, maximum,
+                       epsilon, check_float_in_range, count);
+}
+
+
+/* Add an event to determine whether a float parameter is not within a range. */
+void _expect_float_not_in_range(
+        const char* const function, const char* const parameter,
+        const char* const file, const size_t line,
+        const double minimum, const double maximum, const double epsilon,
+        const int count) {
+    expect_range_float(function, parameter, file, line, minimum, maximum,
+                       epsilon, check_float_not_in_range, count);
+}
+
 
 /* CheckParameterValue callback to check whether a value is equal to an
  * expected value. */
-static int check_value(const LargestIntegralType value,
-                       const LargestIntegralType check_value_data) {
-    return values_equal_display_error(value, check_value_data);
+static int check_value(const CMockaValueData value,
+                       const CMockaValueData check_value_data) {
+    return uint_values_equal_display_error(value.uint_val, check_value_data.uint_val);
 }
 
+static int check_int_value(const CMockaValueData value,
+                           const CMockaValueData check_value_data)
+{
+    return int_values_equal_display_error(value.int_val,
+                                          check_value_data.int_val);
+}
+
+static int check_uint_value(const CMockaValueData value,
+                            const CMockaValueData check_value_data)
+{
+    return uint_values_equal_display_error(value.uint_val,
+                                           check_value_data.uint_val);
+}
 
 /* Add an event to check a parameter equals an expected value. */
 void _expect_value(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType value, const int count) {
-    _expect_check(function, parameter, file, line, check_value, value, NULL,
+        const char* const file, const size_t line,
+        const uintmax_t value, const int count) {
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_value,
+                       (CMockaValueData){.uint_val = value},
+                       NULL,
+                       count);
+}
+
+void _expect_int_value(const char *const function,
+                       const char *const parameter,
+                       const char *const file,
+                       const size_t line,
+                       const intmax_t value,
+                       const intmax_t count)
+{
+    _expect_check_data(function,
+                  parameter,
+                  file,
+                  line,
+                  check_int_value,
+                  (CMockaValueData){.int_val = value},
+                  NULL,
                   count);
 }
 
+void _expect_uint_value(const char *const function,
+                        const char *const parameter,
+                        const char *const file,
+                        const size_t line,
+                        const uintmax_t value,
+                        const intmax_t count)
+{
+    _expect_check_data(function,
+                  parameter,
+                  file,
+                  line,
+                  check_uint_value,
+                  (CMockaValueData){.uint_val = value},
+                  NULL,
+                  count);
+}
+
+/* CheckParameterValue callback to check whether a value (int) is not equal to
+ * an expected value. */
+static int check_int_not_value(const CMockaValueData value,
+                               const CMockaValueData check_value_data)
+{
+    return int_values_not_equal_display_error(value.int_val,
+                                              check_value_data.int_val);
+}
+
+/* CheckParameterValue callback to check whether a value (uint) is not equal to
+ * an expected value. */
+static int check_uint_not_value(const CMockaValueData value,
+                                const CMockaValueData check_value_data)
+{
+    return uint_values_not_equal_display_error(value.uint_val,
+                                               check_value_data.uint_val);
+}
 
 /* CheckParameterValue callback to check whether a value is not equal to an
  * expected value. */
-static int check_not_value(const LargestIntegralType value,
-                           const LargestIntegralType check_value_data) {
-    return values_not_equal_display_error(value, check_value_data);
+static int check_not_value(const CMockaValueData value,
+                           const CMockaValueData check_value_data) {
+    return uint_values_not_equal_display_error(value.uint_val, check_value_data.uint_val);
 }
 
+/* Add an event to check a parameter (int) is not equal to an expected value. */
+void _expect_int_not_value(const char *const function,
+                           const char *const parameter,
+                           const char *const file,
+                           const size_t line,
+                           const intmax_t value,
+                           const intmax_t count)
+{
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_int_not_value,
+                       (CMockaValueData){.int_val = value},
+                       NULL,
+                       count);
+}
+
+/* Add an event to check a parameter (uint) is not equal to an expected value.
+ */
+void _expect_uint_not_value(const char *const function,
+                            const char *const parameter,
+                            const char *const file,
+                            const size_t line,
+                            const uintmax_t value,
+                            const intmax_t count)
+{
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_uint_not_value,
+                       (CMockaValueData){.uint_val = value},
+                       NULL,
+                       count);
+}
 
 /* Add an event to check a parameter is not equal to an expected value. */
 void _expect_not_value(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
-        const LargestIntegralType value, const int count) {
-    _expect_check(function, parameter, file, line, check_not_value, value,
-                  NULL, count);
+        const char* const file, const size_t line,
+        const uintmax_t value, const int count) {
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_not_value,
+                       (CMockaValueData){.uint_val = value},
+                       NULL,
+                       count);
+}
+
+/* Create the callback data for check_float() or check_not_float() and
+ * register a check event. */
+static void expect_float_setup(
+        const char* const function, const char* const parameter,
+        const char* const file, const size_t line,
+        const double value, const double epsilon,
+        const CheckParameterValueData check_function, const int count) {
+    CheckFloat * const check_data =
+        (CheckFloat*)malloc(sizeof(*check_data));
+    assert_non_null(check_data);
+    declare_initialize_value_pointer_pointer(check_data_pointer, check_data);
+    check_data->value = value;
+    check_data->epsilon = epsilon;
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data_pointer,
+                       &check_data->event,
+                       count);
 }
 
 
+/* CheckParameterValue callback to check whether a float is equal to an
+ * expected value. */
+static int check_float(const CMockaValueData value,
+                       const CMockaValueData check_value_data) {
+    CheckFloat * const check = cast_cmocka_value_to_pointer(
+        CheckFloat*, check_value_data);
+    assert_non_null(check);
+    return float_values_equal_display_error(value.float_val,
+                                            (float)check->value,
+                                            (float)check->epsilon);
+}
+
+/* CheckParameterValue callback to check whether a double is equal to an
+ * expected value. */
+static int check_double(const CMockaValueData value,
+                        const CMockaValueData check_value_data)
+{
+    CheckFloat *const check = cast_cmocka_value_to_pointer(CheckFloat *,
+                                                           check_value_data);
+    assert_non_null(check);
+    return double_values_equal_display_error(
+        value.real_val,
+        check->value, check->epsilon);
+}
+
+/* Add an event to check a parameter equals an expected float. */
+void _expect_float(
+        const char* const function, const char* const parameter,
+        const char* const file, const size_t line,
+        const double value, const double epsilon, const int count) {
+    expect_float_setup(function, parameter, file, line, value, epsilon,
+                       check_float, count);
+}
+
+
+/* CheckParameterValue callback to check whether a float is not equal to an
+ * expected value. */
+static int check_not_float(const CMockaValueData value,
+                           const CMockaValueData check_value_data) {
+    CheckFloat * const check = cast_cmocka_value_to_pointer(
+        CheckFloat*, check_value_data);
+    assert_non_null(check);
+    return float_values_not_equal_display_error(value.float_val,
+                                                (float)check->value,
+                                                (float)check->epsilon);
+}
+
+/* CheckParameterValue callback to check whether a double is not equal to an
+ * expected value. */
+static int check_not_double(const CMockaValueData value,
+                            const CMockaValueData check_value_data)
+{
+    CheckFloat *const check = cast_cmocka_value_to_pointer(CheckFloat *,
+                                                           check_value_data);
+    assert_non_null(check);
+    return double_values_not_equal_display_error(value.real_val,
+                                                 check->value,
+                                                 check->epsilon);
+}
+
+/* Add an event to check a parameter is not equal to an expected float. */
+void _expect_not_float(
+        const char* const function, const char* const parameter,
+        const char* const file, const size_t line,
+        const double value, const double epsilon, const int count) {
+    expect_float_setup(function, parameter, file, line, value, epsilon,
+                       check_not_float, count);
+}
+
+static void expect_double_setup(const char *const function,
+                                const char *const parameter,
+                                const char *const file,
+                                const size_t line,
+                                const double value,
+                                const double epsilon,
+                                const CheckParameterValueData check_function,
+                                const int count)
+{
+    CheckFloat *const check_data = (CheckFloat *)malloc(sizeof(*check_data));
+    assert_non_null(check_data);
+    declare_initialize_value_pointer_pointer(check_data_pointer, check_data);
+    check_data->value = value;
+    check_data->epsilon = epsilon;
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data_pointer,
+                       &check_data->event,
+                       count);
+}
+
+/* Add an event to check a parameter equals an expected double. */
+void _expect_double(const char *const function,
+                    const char *const parameter,
+                    const char *const file,
+                    const size_t line,
+                    const double value,
+                    const double epsilon,
+                    const int count)
+{
+    expect_double_setup(
+        function, parameter, file, line, value, epsilon, check_double, count);
+}
+
+/* Add an event to check a parameter is not equal to an expected double. */
+void _expect_not_double(const char *const function,
+                        const char *const parameter,
+                        const char *const file,
+                        const size_t line,
+                        const double value,
+                        const double epsilon,
+                        const int count)
+{
+    expect_double_setup(function,
+                        parameter,
+                        file,
+                        line,
+                        value,
+                        epsilon,
+                        check_not_double,
+                        count);
+}
+
 /* CheckParameterValue callback to check whether a parameter equals a string. */
-static int check_string(const LargestIntegralType value,
-                        const LargestIntegralType check_value_data) {
+static int check_string(const CMockaValueData value,
+                        const CMockaValueData check_value_data) {
     return string_equal_display_error(
-        cast_largest_integral_type_to_pointer(char*, value),
-        cast_largest_integral_type_to_pointer(char*, check_value_data));
+        cast_cmocka_value_to_pointer(char*, value),
+        cast_cmocka_value_to_pointer(char*, check_value_data));
 }
 
 
 /* Add an event to check whether a parameter is equal to a string. */
 void _expect_string(
         const char* const function, const char* const parameter,
-        const char* const file, const int line, const char* string,
+        const char* const file, const size_t line, const char* string,
         const int count) {
     declare_initialize_value_pointer_pointer(string_pointer,
                                              discard_const(string));
-    _expect_check(function, parameter, file, line, check_string,
-                  string_pointer.value, NULL, count);
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_string,
+                       string_pointer,
+                       NULL,
+                       count);
 }
 
 
 /* CheckParameterValue callback to check whether a parameter is not equals to
  * a string. */
-static int check_not_string(const LargestIntegralType value,
-                            const LargestIntegralType check_value_data) {
+static int check_not_string(const CMockaValueData value,
+                            const CMockaValueData check_value_data) {
     return string_not_equal_display_error(
-        cast_largest_integral_type_to_pointer(char*, value),
-        cast_largest_integral_type_to_pointer(char*, check_value_data));
+        cast_cmocka_value_to_pointer(char*, value),
+        cast_cmocka_value_to_pointer(char*, check_value_data));
 }
 
 
 /* Add an event to check whether a parameter is not equal to a string. */
 void _expect_not_string(
         const char* const function, const char* const parameter,
-        const char* const file, const int line, const char* string,
+        const char* const file, const size_t line, const char* string,
         const int count) {
     declare_initialize_value_pointer_pointer(string_pointer,
                                              discard_const(string));
-    _expect_check(function, parameter, file, line, check_not_string,
-                  string_pointer.value, NULL, count);
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_not_string,
+                       string_pointer,
+                       NULL,
+                       count);
 }
 
 /* CheckParameterValue callback to check whether a parameter equals an area of
  * memory. */
-static int check_memory(const LargestIntegralType value,
-                        const LargestIntegralType check_value_data) {
-    CheckMemoryData * const check = cast_largest_integral_type_to_pointer(
+static int check_memory(const CMockaValueData value,
+                        const CMockaValueData check_value_data) {
+    CheckMemoryData * const check = cast_cmocka_value_to_pointer(
         CheckMemoryData*, check_value_data);
     assert_non_null(check);
     return memory_equal_display_error(
-        cast_largest_integral_type_to_pointer(const char*, value),
-        (const char*)check->memory, check->size);
+        cast_cmocka_value_to_pointer(const uint8_t *, value),
+        (const uint8_t *)check->memory, check->size);
 }
 
 
@@ -1233,27 +3351,37 @@ static int check_memory(const LargestIntegralType value,
  * register a check event. */
 static void expect_memory_setup(
         const char* const function, const char* const parameter,
-        const char* const file, const int line,
+        const char* const file, const size_t line,
         const void * const memory, const size_t size,
-        const CheckParameterValue check_function, const int count) {
+        const CheckParameterValueData check_function, const int count) {
     CheckMemoryData * const check_data =
-	    (CheckMemoryData*)malloc(sizeof(*check_data) + size);
-    void * const mem = (void*)(check_data + 1);
+        (CheckMemoryData*)malloc(sizeof(*check_data) + size);
+
+    assert_non_null(check_data);
+
+    void *const mem = (void*)(check_data + 1);
     declare_initialize_value_pointer_pointer(check_data_pointer, check_data);
     assert_non_null(memory);
     assert_true(size);
+
     memcpy(mem, memory, size);
     check_data->memory = mem;
     check_data->size = size;
-    _expect_check(function, parameter, file, line, check_function,
-                  check_data_pointer.value, &check_data->event, count);
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_function,
+                       check_data_pointer,
+                       (CheckParameterEventData *)&check_data->event,
+                       count);
 }
 
 
 /* Add an event to check whether a parameter matches an area of memory. */
 void _expect_memory(
         const char* const function, const char* const parameter,
-        const char* const file, const int line, const void* const memory,
+        const char* const file, const size_t line, const void* const memory,
         const size_t size, const int count) {
     expect_memory_setup(function, parameter, file, line, memory, size,
                         check_memory, count);
@@ -1262,14 +3390,14 @@ void _expect_memory(
 
 /* CheckParameterValue callback to check whether a parameter is not equal to
  * an area of memory. */
-static int check_not_memory(const LargestIntegralType value,
-                            const LargestIntegralType check_value_data) {
-    CheckMemoryData * const check = cast_largest_integral_type_to_pointer(
+static int check_not_memory(const CMockaValueData value,
+                            const CMockaValueData check_value_data) {
+    CheckMemoryData * const check = cast_cmocka_value_to_pointer(
         CheckMemoryData*, check_value_data);
     assert_non_null(check);
     return memory_not_equal_display_error(
-        cast_largest_integral_type_to_pointer(const char*, value),
-	(const char*)check->memory,
+        cast_cmocka_value_to_pointer(const char*, value),
+        (const char*)check->memory,
         check->size);
 }
 
@@ -1277,18 +3405,18 @@ static int check_not_memory(const LargestIntegralType value,
 /* Add an event to check whether a parameter doesn't match an area of memory. */
 void _expect_not_memory(
         const char* const function, const char* const parameter,
-        const char* const file, const int line, const void* const memory,
+        const char* const file, const size_t line, const void* const memory,
         const size_t size, const int count) {
     expect_memory_setup(function, parameter, file, line, memory, size,
                         check_not_memory, count);
 }
 
 
-/* CheckParameterValue callback that always returns 1. */
-static int check_any(const LargestIntegralType value,
-                     const LargestIntegralType check_value_data) {
-	(void)value;
-	(void)check_value_data;
+/* CheckParameterValue callback that always returns true. */
+static int check_any(const CMockaValueData value,
+                     const CMockaValueData check_value_data) {
+    (void)value;
+    (void)check_value_data;
     return 1;
 }
 
@@ -1296,21 +3424,27 @@ static int check_any(const LargestIntegralType value,
 /* Add an event to allow any value for a parameter. */
 void _expect_any(
         const char* const function, const char* const parameter,
-        const char* const file, const int line, const int count) {
-    _expect_check(function, parameter, file, line, check_any, 0, NULL,
-                  count);
+        const char* const file, const size_t line, const int count) {
+    _expect_check_data(function,
+                       parameter,
+                       file,
+                       line,
+                       check_any,
+                       (CMockaValueData){.ptr = NULL},
+                       NULL,
+                       count);
 }
 
 
 void _check_expected(
         const char * const function_name, const char * const parameter_name,
-        const char* file, const int line, const LargestIntegralType value) {
-    void *result;
+        const char* file, const size_t line, const CMockaValueData value) {
+    void *result = NULL;
     const char* symbols[] = {function_name, parameter_name};
     const int rc = get_symbol_value(&global_function_parameter_map_head,
                                     symbols, 2, &result);
     if (rc) {
-        CheckParameterEvent * const check = (CheckParameterEvent*)result;
+        CheckParameterEventData * const check = (CheckParameterEventData*)result;
         int check_succeeded;
         global_last_parameter_location = check->location;
         check_succeeded = check->check_value(value, check->check_value_data);
@@ -1318,7 +3452,7 @@ void _check_expected(
             free(check);
         }
         if (!check_succeeded) {
-            cm_print_error(SOURCE_LOCATION_FORMAT
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
                            ": error: Check of parameter %s, function %s failed\n"
                            SOURCE_LOCATION_FORMAT
                            ": note: Expected parameter declared here\n",
@@ -1329,108 +3463,189 @@ void _check_expected(
             _fail(file, line);
         }
     } else {
-        cm_print_error(SOURCE_LOCATION_FORMAT ": error: Could not get value "
+        cmocka_print_error(SOURCE_LOCATION_FORMAT ": error: Could not get value "
                     "to check parameter %s of function %s\n", file, line,
                     parameter_name, function_name);
         if (source_location_is_set(&global_last_parameter_location)) {
-            cm_print_error(SOURCE_LOCATION_FORMAT
+            cmocka_print_error(SOURCE_LOCATION_FORMAT
                         ": note: Previously declared parameter value was declared here\n",
                         global_last_parameter_location.file,
                         global_last_parameter_location.line);
         } else {
-            cm_print_error("There were no previously declared parameter values "
+            cmocka_print_error("There were no previously declared parameter values "
                         "for this test.\n");
         }
-        exit_test(1);
+        exit_test(true);
     }
 }
 
 
 /* Replacement for assert. */
 void mock_assert(const int result, const char* const expression,
-                 const char* const file, const int line) {
+                 const char* const file, const size_t line) {
     if (!result) {
         if (global_expecting_assert) {
             global_last_failed_assert = expression;
-            longjmp(global_expect_assert_env, result);
+            longjmp(global_expect_assert_env, 1);
         } else {
-            cm_print_error("ASSERT: %s\n", expression);
+            cmocka_print_error("ASSERT: %s\n", expression);
             _fail(file, line);
         }
     }
 }
 
 
-void _assert_true(const LargestIntegralType result,
+void _assert_true(const uintmax_t result,
                   const char * const expression,
-                  const char * const file, const int line) {
+                  const char * const file, const size_t line) {
     if (!result) {
-        cm_print_error("%s\n", expression);
+        cmocka_print_error("%s is not true\n", expression);
         _fail(file, line);
     }
 }
 
-void _assert_return_code(const LargestIntegralType result,
-                         size_t rlen,
-                         const LargestIntegralType error,
+void _assert_false(const uintmax_t result,
+                   const char * const expression,
+                   const char * const file, const size_t line)
+{
+    if (result) {
+        cmocka_print_error("%s is not false\n", expression);
+        _fail(file, line);
+    }
+}
+
+void _assert_return_code(const intmax_t result,
+                         const int32_t error,
                          const char * const expression,
                          const char * const file,
-                         const int line)
+                         const size_t line)
 {
-    LargestIntegralType valmax;
-
-
-    switch (rlen) {
-    case 1:
-        valmax = 255;
-        break;
-    case 2:
-        valmax = 32767;
-        break;
-    case 4:
-        valmax = 2147483647;
-        break;
-    case 8:
-    default:
-        if (rlen > sizeof(valmax)) {
-            valmax = 2147483647;
-        } else {
-            valmax = 9223372036854775807L;
-        }
-        break;
-    }
-
-    if (result > valmax - 1) {
+    if (result < 0) {
         if (error > 0) {
-            cm_print_error("%s < 0, errno(%" PRIu64 "): %s\n",
-                           expression, error, strerror((int)error));
+            cmocka_print_error("%s < 0, errno(%d): %s\n",
+                           expression,
+                           error,
+                           strerror(error));
         } else {
-            cm_print_error("%s < 0\n", expression);
+            cmocka_print_error("%s < 0\n", expression);
         }
         _fail(file, line);
     }
 }
 
-void _assert_int_equal(
-        const LargestIntegralType a, const LargestIntegralType b,
-        const char * const file, const int line) {
-    if (!values_equal_display_error(a, b)) {
+void _assert_float_equal(const float a,
+                         const float b,
+                         const float epsilon,
+                         const char * const file,
+                         const size_t line) {
+    if (!float_values_equal_display_error(a, b, epsilon)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_float_not_equal(const float a,
+                             const float b,
+                             const float epsilon,
+                             const char * const file,
+                             const size_t line) {
+    if (!float_values_not_equal_display_error(a, b, epsilon)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_double_equal(const double a,
+                          const double b,
+                          const double epsilon,
+                          const char * const file,
+                          const size_t line) {
+    if (!double_values_equal_display_error(a, b, epsilon)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_double_not_equal(const double a,
+                              const double b,
+                              const double epsilon,
+                              const char * const file,
+                              const size_t line) {
+    if (!double_values_not_equal_display_error(a, b, epsilon)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_int_equal(const intmax_t a,
+                       const intmax_t b,
+                       const char * const file,
+                       const size_t line)
+{
+    if (!int_values_equal_display_error(a, b)) {
         _fail(file, line);
     }
 }
 
 
-void _assert_int_not_equal(
-        const LargestIntegralType a, const LargestIntegralType b,
-        const char * const file, const int line) {
-    if (!values_not_equal_display_error(a, b)) {
+void _assert_int_not_equal(const intmax_t a,
+                           const intmax_t b,
+                           const char * const file,
+                           const size_t line)
+{
+    if (!int_values_not_equal_display_error(a, b)) {
         _fail(file, line);
     }
 }
 
+
+void _assert_uint_equal(const uintmax_t a,
+                        const uintmax_t b,
+                        const char * const file,
+                        const size_t line)
+{
+    if (!uint_values_equal_display_error(a, b)) {
+        _fail(file, line);
+    }
+}
+
+
+void _assert_uint_not_equal(const uintmax_t a,
+                            const uintmax_t b,
+                            const char * const file,
+                            const size_t line)
+{
+    if (!uint_values_not_equal_display_error(a, b)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_ptr_equal_msg(const void *a,
+                           const void *b,
+                           const char *const file,
+                           const size_t line,
+                           const char *const msg)
+{
+    if (!ptr_values_equal_display_error(a, b)) {
+        if (msg != NULL) {
+            _additional_msg(msg);
+        }
+        _fail(file, line);
+    }
+}
+
+void _assert_ptr_not_equal_msg(const void *a,
+                               const void *b,
+                               const char *const file,
+                               const size_t line,
+                               const char *const msg)
+{
+    if (!ptr_values_not_equal_display_error(a, b)) {
+        if (msg != NULL) {
+            _additional_msg(msg);
+        }
+        _fail(file, line);
+    }
+}
 
 void _assert_string_equal(const char * const a, const char * const b,
-                          const char * const file, const int line) {
+                          const char * const file, const size_t line) {
     if (!string_equal_display_error(a, b)) {
         _fail(file, line);
     }
@@ -1438,7 +3653,7 @@ void _assert_string_equal(const char * const a, const char * const b,
 
 
 void _assert_string_not_equal(const char * const a, const char * const b,
-                              const char *file, const int line) {
+                              const char *file, const size_t line) {
     if (!string_not_equal_display_error(a, b)) {
         _fail(file, line);
     }
@@ -1447,8 +3662,8 @@ void _assert_string_not_equal(const char * const a, const char * const b,
 
 void _assert_memory_equal(const void * const a, const void * const b,
                           const size_t size, const char* const file,
-                          const int line) {
-    if (!memory_equal_display_error((const char*)a, (const char*)b, size)) {
+                          const size_t line) {
+    if (!memory_equal_display_error((const uint8_t*)a, (const uint8_t*)b, size)) {
         _fail(file, line);
     }
 }
@@ -1456,7 +3671,7 @@ void _assert_memory_equal(const void * const a, const void * const b,
 
 void _assert_memory_not_equal(const void * const a, const void * const b,
                               const size_t size, const char* const file,
-                              const int line) {
+                              const size_t line) {
     if (!memory_not_equal_display_error((const char*)a, (const char*)b,
                                         size)) {
         _fail(file, line);
@@ -1464,51 +3679,206 @@ void _assert_memory_not_equal(const void * const a, const void * const b,
 }
 
 
-void _assert_in_range(
-        const LargestIntegralType value, const LargestIntegralType minimum,
-        const LargestIntegralType maximum, const char* const file,
-        const int line) {
-    if (!integer_in_range_display_error(value, minimum, maximum)) {
+void _assert_int_in_range(const intmax_t value,
+                          const intmax_t minimum,
+                          const intmax_t maximum,
+                          const char* const file,
+                          const size_t line)
+{
+    if (!int_in_range_display_error(value, minimum, maximum)) {
         _fail(file, line);
     }
 }
 
-void _assert_not_in_range(
-        const LargestIntegralType value, const LargestIntegralType minimum,
-        const LargestIntegralType maximum, const char* const file,
-        const int line) {
-    if (!integer_not_in_range_display_error(value, minimum, maximum)) {
+void _assert_int_not_in_range(const intmax_t value,
+                              const intmax_t minimum,
+                              const intmax_t maximum,
+                              const char *const file,
+                              const size_t line)
+{
+    if (!int_not_in_range_display_error(value, minimum, maximum)) {
         _fail(file, line);
     }
 }
 
-void _assert_in_set(const LargestIntegralType value,
-                    const LargestIntegralType values[],
-                    const size_t number_of_values, const char* const file,
-                    const int line) {
-    CheckIntegerSet check_integer_set;
-    check_integer_set.set = values;
-    check_integer_set.size_of_set = number_of_values;
-    if (!value_in_set_display_error(value, &check_integer_set, 0)) {
+void _assert_uint_in_range(const uintmax_t value,
+                           const uintmax_t minimum,
+                           const uintmax_t maximum,
+                           const char* const file,
+                           const size_t line)
+{
+    if (!uint_in_range_display_error(value, minimum, maximum)) {
         _fail(file, line);
     }
 }
 
-void _assert_not_in_set(const LargestIntegralType value,
-                        const LargestIntegralType values[],
+
+void _assert_uint_not_in_range(const uintmax_t value,
+                           const uintmax_t minimum,
+                           const uintmax_t maximum,
+                           const char* const file,
+                           const size_t line)
+{
+    if (!uint_not_in_range_display_error(value, minimum, maximum)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_float_in_range(const double value,
+                            const double minimum,
+                            const double maximum,
+                            const double epsilon,
+                            const char* const file,
+                            const size_t line)
+{
+    if (!float_in_range_display_error(value, minimum, maximum, epsilon)) {
+        _fail(file, line);
+    }
+}
+
+void _assert_float_not_in_range(const double value,
+                                const double minimum,
+                                const double maximum,
+                                const double epsilon,
+                                const char* const file,
+                                const size_t line)
+{
+    if (!float_not_in_range_display_error(value, minimum, maximum, epsilon)) {
+        _fail(file, line);
+    }
+}
+
+
+void _assert_not_in_set(const uintmax_t value,
+                        const uintmax_t values[],
                         const size_t number_of_values, const char* const file,
-                        const int line) {
-    CheckIntegerSet check_integer_set;
-    check_integer_set.set = values;
-    check_integer_set.size_of_set = number_of_values;
-    if (!value_in_set_display_error(value, &check_integer_set, 1)) {
+                        const size_t line) {
+    struct check_unsigned_integer_set check_uint_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+    };
+    bool ok;
+
+    ok = uint_value_in_set_display_error(value, &check_uint_set, true);
+    if (!ok) {
         _fail(file, line);
     }
 }
 
+void _assert_int_in_set(const intmax_t value,
+                        const intmax_t values[],
+                        const size_t number_of_values,
+                        const char *const file,
+                        const size_t line)
+{
+    struct check_integer_set check_integer_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+    };
+    bool ok;
+
+    ok = int_value_in_set_display_error(value, &check_integer_set, false);
+    if (!ok) {
+        _fail(file, line);
+    }
+}
+
+void _assert_int_not_in_set(const intmax_t value,
+                            const intmax_t values[],
+                            const size_t number_of_values,
+                            const char *const file,
+                            const size_t line)
+{
+    struct check_integer_set check_integer_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+    };
+    bool ok;
+
+    ok = int_value_in_set_display_error(value, &check_integer_set, true);
+    if (!ok) {
+        _fail(file, line);
+    }
+}
+
+void _assert_uint_in_set(const uintmax_t value,
+                         const uintmax_t values[],
+                         const size_t number_of_values,
+                         const char *const file,
+                         const size_t line)
+{
+    struct check_unsigned_integer_set check_uint_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+    };
+    bool ok;
+
+    ok = uint_value_in_set_display_error(value, &check_uint_set, false);
+    if (!ok) {
+        _fail(file, line);
+    }
+}
+
+void _assert_uint_not_in_set(const uintmax_t value,
+                             const uintmax_t values[],
+                             const size_t number_of_values,
+                             const char *const file,
+                             const size_t line)
+{
+    struct check_unsigned_integer_set check_uint_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+    };
+    bool ok;
+
+    ok = uint_value_in_set_display_error(value, &check_uint_set, true);
+    if (!ok) {
+        _fail(file, line);
+    }
+}
+
+void _assert_float_in_set(const double value,
+                          const double values[],
+                          const size_t number_of_values,
+                          const double epsilon,
+                          const char *const file,
+                          const size_t line)
+{
+    struct check_float_set check_float_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+        .epsilon = epsilon,
+    };
+    bool ok;
+
+    ok = float_value_in_set_display_error(value, &check_float_set, false);
+    if (!ok) {
+        _fail(file, line);
+    }
+}
+
+void _assert_float_not_in_set(const double value,
+                              const double values[],
+                              const size_t number_of_values,
+                              const double epsilon,
+                              const char *const file,
+                              const size_t line)
+{
+    struct check_float_set check_float_set = {
+        .set = values,
+        .size_of_set = number_of_values,
+        .epsilon = epsilon,
+    };
+    bool ok;
+
+    ok = float_value_in_set_display_error(value, &check_float_set, true);
+    if (!ok) {
+        _fail(file, line);
+    }
+}
 
 /* Get the list of allocated blocks. */
-static ListNode* get_allocated_blocks_list() {
+static ListNode* get_allocated_blocks_list(void) {
     /* If it initialized, initialize the list of allocated blocks. */
     if (!global_allocated_blocks.value) {
         list_initialize(&global_allocated_blocks);
@@ -1517,11 +3887,11 @@ static ListNode* get_allocated_blocks_list() {
     return &global_allocated_blocks;
 }
 
-static void *libc_malloc(size_t size)
+static void *libc_calloc(size_t nmemb, size_t size)
 {
-#undef malloc
-    return malloc(size);
-#define malloc test_malloc
+#undef calloc
+    return calloc(nmemb, size);
+#define calloc test_calloc
 }
 
 static void libc_free(void *ptr)
@@ -1538,32 +3908,34 @@ static void *libc_realloc(void *ptr, size_t size)
 #define realloc test_realloc
 }
 
-static void vcm_print_error(const char* const format,
+static void vcmocka_print_error(const char* const format,
                             va_list args) CMOCKA_PRINTF_ATTRIBUTE(1, 0);
 
 /* It's important to use the libc malloc and free here otherwise
  * the automatic free of leaked blocks can reap the error messages
  */
-static void vcm_print_error(const char* const format, va_list args)
+static void vcmocka_print_error(const char* const format, va_list args)
 {
-    char buffer[1024];
+    char buffer[256];
     size_t msg_len = 0;
     va_list ap;
-    int len;
+    int ret;
+    va_copy(ap, args);
 
-    len = vsnprintf(buffer, sizeof(buffer), format, args);
-    if (len < 0) {
+    ret = vsnprintf(buffer, sizeof(buffer), format, args);
+    if (ret < 0) {
         /* TODO */
-        return;
+        goto end;
     }
+    size_t len = (size_t)ret;
 
     if (cm_error_message == NULL) {
         /* CREATE MESSAGE */
 
-        cm_error_message = libc_malloc(len + 1);
+        cm_error_message = libc_calloc(1, len + 1);
         if (cm_error_message == NULL) {
             /* TODO */
-            return;
+            goto end;
         }
     } else {
         /* APPEND MESSAGE */
@@ -1572,7 +3944,7 @@ static void vcm_print_error(const char* const format, va_list args)
         msg_len = strlen(cm_error_message);
         tmp = libc_realloc(cm_error_message, msg_len + len + 1);
         if (tmp == NULL) {
-            return;
+            goto end;
         }
         cm_error_message = tmp;
     }
@@ -1581,10 +3953,11 @@ static void vcm_print_error(const char* const format, va_list args)
         /* Use len + 1 to also copy '\0' */
         memcpy(cm_error_message + msg_len, buffer, len + 1);
     } else {
-        va_copy(ap, args);
         vsnprintf(cm_error_message + msg_len, len, format, ap);
-        va_end(ap);
     }
+end:
+    va_end(ap);
+
 }
 
 static void vcm_free_error(char *err_msg)
@@ -1592,89 +3965,114 @@ static void vcm_free_error(char *err_msg)
     libc_free(err_msg);
 }
 
+/* Rounds the given pointer down to a multiple of the given alignment. */
+#ifdef HAVE_BUILTIN_ALIGN_DOWN
+#define ALIGN_DOWN(x, a) (__builtin_align_down((x), (a)))
+#else
+#define ALIGN_DOWN(x, a) ((uintptr_t)(x) & ~((uintptr_t)(a)-1))
+#endif
+
 /* Use the real malloc in this function. */
 #undef malloc
-void* _test_malloc(const size_t size, const char* file, const int line) {
-    char* ptr;
-    MallocBlockInfo *block_info;
+void* _test_malloc(const size_t size, const char *file, const size_t line) {
+    char *ptr = NULL;
+    MallocBlockInfo block_info;
     ListNode * const block_list = get_allocated_blocks_list();
-    const size_t allocate_size = size + (MALLOC_GUARD_SIZE * 2) +
-        sizeof(*block_info) + MALLOC_ALIGNMENT;
-    char* const block = (char*)malloc(allocate_size);
+    size_t allocate_size;
+    char *block = NULL;
+
+    allocate_size = size + (MALLOC_GUARD_SIZE * 2) +
+                    sizeof(struct MallocBlockInfoData) + MALLOC_ALIGNMENT;
+    assert_true(allocate_size > size);
+
+    block = (char *)malloc(allocate_size);
     assert_non_null(block);
 
     /* Calculate the returned address. */
-    ptr = (char*)(((size_t)block + MALLOC_GUARD_SIZE + sizeof(*block_info) +
-                  MALLOC_ALIGNMENT) & ~(MALLOC_ALIGNMENT - 1));
+    ptr = (char *)(ALIGN_DOWN((block + MALLOC_GUARD_SIZE +
+                               sizeof(struct MallocBlockInfoData) +
+                               MALLOC_ALIGNMENT),
+                              MALLOC_ALIGNMENT));
 
     /* Initialize the guard blocks. */
     memset(ptr - MALLOC_GUARD_SIZE, MALLOC_GUARD_PATTERN, MALLOC_GUARD_SIZE);
     memset(ptr + size, MALLOC_GUARD_PATTERN, MALLOC_GUARD_SIZE);
     memset(ptr, MALLOC_ALLOC_PATTERN, size);
 
-    block_info = (MallocBlockInfo*)(ptr - (MALLOC_GUARD_SIZE +
-                                             sizeof(*block_info)));
-    set_source_location(&block_info->location, file, line);
-    block_info->allocated_size = allocate_size;
-    block_info->size = size;
-    block_info->block = block;
-    block_info->node.value = block_info;
-    list_add(block_list, &block_info->node);
+    block_info.ptr = ptr - (MALLOC_GUARD_SIZE +
+                            sizeof(struct MallocBlockInfoData));
+    set_source_location(&block_info.data->location, file, line);
+    block_info.data->allocated_size = allocate_size;
+    block_info.data->size = size;
+    block_info.data->block = block;
+    block_info.data->node.value = block_info.ptr;
+    list_add(block_list, &block_info.data->node);
     return ptr;
 }
 #define malloc test_malloc
 
 
 void* _test_calloc(const size_t number_of_elements, const size_t size,
-                   const char* file, const int line) {
-    void* const ptr = _test_malloc(number_of_elements * size, file, line);
+                   const char* file, const size_t line) {
+    void *ptr = NULL;
+
+    if (size > 0 && number_of_elements > SIZE_MAX / size) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    ptr = _test_malloc(number_of_elements * size, file, line);
     if (ptr) {
         memset(ptr, 0, number_of_elements * size);
     }
     return ptr;
 }
+#define calloc test_calloc
 
 
 /* Use the real free in this function. */
 #undef free
-void _test_free(void* const ptr, const char* file, const int line) {
+void _test_free(void* const ptr, const char* file, const size_t line) {
     unsigned int i;
     char *block = discard_const_p(char, ptr);
-    MallocBlockInfo *block_info;
+    MallocBlockInfo block_info;
 
     if (ptr == NULL) {
         return;
     }
 
-    _assert_true(cast_ptr_to_largest_integral_type(ptr), "ptr", file, line);
-    block_info = (MallocBlockInfo*)(block - (MALLOC_GUARD_SIZE +
-                                               sizeof(*block_info)));
+    _assert_ptr_not_equal_msg(ptr, NULL, file, line, NULL);
+    block_info.ptr = block - (MALLOC_GUARD_SIZE +
+                              sizeof(struct MallocBlockInfoData));
     /* Check the guard blocks. */
     {
         char *guards[2] = {block - MALLOC_GUARD_SIZE,
-                           block + block_info->size};
+                           block + block_info.data->size};
         for (i = 0; i < ARRAY_SIZE(guards); i++) {
             unsigned int j;
             char * const guard = guards[i];
             for (j = 0; j < MALLOC_GUARD_SIZE; j++) {
                 const char diff = guard[j] - MALLOC_GUARD_PATTERN;
                 if (diff) {
-                    cm_print_error(SOURCE_LOCATION_FORMAT
-                                   ": error: Guard block of %p size=%lu is corrupt\n"
+                    cmocka_print_error(SOURCE_LOCATION_FORMAT
+                                   ": error: Guard block of %p size=%zu is corrupt\n"
                                    SOURCE_LOCATION_FORMAT ": note: allocated here at %p\n",
-                                   file, line,
-                                   ptr, (unsigned long)block_info->size,
-                                   block_info->location.file, block_info->location.line,
-                                   &guard[j]);
+                                   file,
+                                   line,
+                                   ptr,
+                                   block_info.data->size,
+                                   block_info.data->location.file,
+                                   block_info.data->location.line,
+                                   (void *)&guard[j]);
                     _fail(file, line);
                 }
             }
         }
     }
-    list_remove(&block_info->node, NULL, NULL);
+    list_remove(&block_info.data->node, NULL, NULL);
 
-    block = discard_const_p(char, block_info->block);
-    memset(block, MALLOC_FREE_PATTERN, block_info->allocated_size);
+    block = discard_const_p(char, block_info.data->block);
+    memset(block, MALLOC_FREE_PATTERN, block_info.data->allocated_size);
     free(block);
 }
 #define free test_free
@@ -1683,12 +4081,12 @@ void _test_free(void* const ptr, const char* file, const int line) {
 void *_test_realloc(void *ptr,
                    const size_t size,
                    const char *file,
-                   const int line)
+                   const size_t line)
 {
-    MallocBlockInfo *block_info;
+    MallocBlockInfo block_info;
     char *block = ptr;
     size_t block_size = size;
-    void *new;
+    void *new_block;
 
     if (ptr == NULL) {
         return _test_malloc(size, file, line);
@@ -1699,55 +4097,56 @@ void *_test_realloc(void *ptr,
         return NULL;
     }
 
-    block_info = (MallocBlockInfo*)(block - (MALLOC_GUARD_SIZE +
-                                             sizeof(*block_info)));
+    block_info.ptr = block - (MALLOC_GUARD_SIZE +
+                              sizeof(struct MallocBlockInfoData));
 
-    new = _test_malloc(size, file, line);
-    if (new == NULL) {
+    new_block = _test_malloc(size, file, line);
+    if (new_block == NULL) {
         return NULL;
     }
 
-    if (block_info->size < size) {
-        block_size = block_info->size;
+    if (block_info.data->size < size) {
+        block_size = block_info.data->size;
     }
 
-    memcpy(new, ptr, block_size);
+    memcpy(new_block, ptr, block_size);
 
     /* Free previous memory */
     _test_free(ptr, file, line);
 
-    return new;
+    return new_block;
 }
 #define realloc test_realloc
 
 /* Crudely checkpoint the current heap state. */
-static const ListNode* check_point_allocated_blocks() {
+static const ListNode* check_point_allocated_blocks(void) {
     return get_allocated_blocks_list()->prev;
 }
 
 
 /* Display the blocks allocated after the specified check point.  This
  * function returns the number of blocks displayed. */
-static int display_allocated_blocks(const ListNode * const check_point) {
+static size_t display_allocated_blocks(const ListNode * const check_point) {
     const ListNode * const head = get_allocated_blocks_list();
     const ListNode *node;
-    int allocated_blocks = 0;
+    size_t allocated_blocks = 0;
     assert_non_null(check_point);
     assert_non_null(check_point->next);
 
     for (node = check_point->next; node != head; node = node->next) {
-        const MallocBlockInfo * const block_info =
-		(const MallocBlockInfo*)node->value;
-        assert_non_null(block_info);
+        const MallocBlockInfo block_info = {
+            .ptr = discard_const(node->value),
+        };
+        assert_non_null(block_info.ptr);
 
-        if (!allocated_blocks) {
-            cm_print_error("Blocks allocated...\n");
+        if (allocated_blocks == 0) {
+            cmocka_print_error("Blocks allocated...\n");
         }
-        cm_print_error(SOURCE_LOCATION_FORMAT ": note: block %p allocated here\n",
-                       block_info->location.file,
-                       block_info->location.line,
-                       block_info->block);
-        allocated_blocks ++;
+        cmocka_print_error(SOURCE_LOCATION_FORMAT ": note: block %p allocated here\n",
+                       block_info.data->location.file,
+                       block_info.data->location.line,
+                       block_info.data->block);
+        allocated_blocks++;
     }
     return allocated_blocks;
 }
@@ -1763,9 +4162,13 @@ static void free_allocated_blocks(const ListNode * const check_point) {
     assert_non_null(node);
 
     while (node != head) {
-        MallocBlockInfo * const block_info = (MallocBlockInfo*)node->value;
+        const MallocBlockInfo block_info = {
+            .ptr = discard_const(node->value),
+        };
         node = node->next;
-        free(discard_const_p(char, block_info) + sizeof(*block_info) + MALLOC_GUARD_SIZE);
+        free(discard_const_p(char, block_info.data) +
+             sizeof(struct MallocBlockInfoData) +
+             MALLOC_GUARD_SIZE);
     }
 }
 
@@ -1773,34 +4176,64 @@ static void free_allocated_blocks(const ListNode * const check_point) {
 /* Fail if any any blocks are allocated after the specified check point. */
 static void fail_if_blocks_allocated(const ListNode * const check_point,
                                      const char * const test_name) {
-    const int allocated_blocks = display_allocated_blocks(check_point);
-    if (allocated_blocks) {
+    const size_t allocated_blocks = display_allocated_blocks(check_point);
+    if (allocated_blocks > 0) {
         free_allocated_blocks(check_point);
-        cm_print_error("ERROR: %s leaked %d block(s)\n", test_name,
+        cmocka_print_error("ERROR: %s leaked %zu block(s)\n", test_name,
                        allocated_blocks);
-        exit_test(1);
+        exit_test(true);
     }
 }
 
+void _additional_msg(const char * const msg) {
+    uint32_t output = cm_get_output();
 
-void _fail(const char * const file, const int line) {
-    cm_print_error(SOURCE_LOCATION_FORMAT ": error: Failure!\n", file, line);
-    exit_test(1);
+    if (output & CM_OUTPUT_STANDARD) {
+        cmocka_print_error("[          ] --- %s\n", msg);
+    }
+    if ((output & CM_OUTPUT_SUBUNIT) || (output & CM_OUTPUT_TAP) ||
+        (output & CM_OUTPUT_XML)) {
+        cmocka_print_error("%s\n", msg);
+    }
 }
 
+void _fail(const char * const file, const size_t line) {
+    uint32_t output = cm_get_output();
 
-#ifndef _WIN32
-static void exception_handler(int sig) {
+    if (output & CM_OUTPUT_STANDARD) {
+        cmocka_print_error("[   LINE   ] --- " SOURCE_LOCATION_FORMAT
+                       ": error: Failure!",
+                       file, line);
+    }
+    if ((output & CM_OUTPUT_SUBUNIT) || (output & CM_OUTPUT_TAP) ||
+        (output & CM_OUTPUT_XML)) {
+        cmocka_print_error(SOURCE_LOCATION_FORMAT ": error: Failure!", file, line);
+    }
+    exit_test(true);
+
+    /* Unreachable */
+    exit(EXIT_FAILURE);
+}
+
+#ifdef HAVE_SIGNAL_H
+CMOCKA_NORETURN static void exception_handler(int sig) {
+    const char *sig_strerror = "";
+
 #ifdef HAVE_STRSIGNAL
-    cm_print_error("Test failed with exception: %s\n", strsignal(sig));
-#else
-    cm_print_error("Test failed with exception: %d\n", sig);
+    sig_strerror = strsignal(sig);
 #endif
-    exit_test(1);
+
+    cmocka_print_error("Test failed with exception: %s(%d)",
+                   sig_strerror, sig);
+    exit_test(true);
+
+    /* Unreachable */
+    exit(EXIT_FAILURE);
 }
 
-#else /* _WIN32 */
+#else
 
+# ifdef _WIN32
 static LONG WINAPI exception_filter(EXCEPTION_POINTERS *exception_pointers) {
     EXCEPTION_RECORD * const exception_record =
         exception_pointers->ExceptionRecord;
@@ -1811,10 +4244,10 @@ static LONG WINAPI exception_filter(EXCEPTION_POINTERS *exception_pointers) {
         if (code == code_info->code) {
             static int shown_debug_message = 0;
             fflush(stdout);
-            cm_print_error("%s occurred at %p.\n", code_info->description,
+            cmocka_print_error("%s occurred at %p.\n", code_info->description,
                         exception_record->ExceptionAddress);
             if (!shown_debug_message) {
-                cm_print_error(
+                cmocka_print_error(
                     "\n"
                     "To debug in Visual Studio...\n"
                     "1. Select menu item File->Open Project\n"
@@ -1828,44 +4261,79 @@ static LONG WINAPI exception_filter(EXCEPTION_POINTERS *exception_pointers) {
                     "\n");
                 shown_debug_message = 1;
             }
-            exit_test(0);
+            exit_test(false);
             return EXCEPTION_EXECUTE_HANDLER;
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
-#endif /* !_WIN32 */
+# endif /* _WIN32 */
+#endif /* HAVE_SIGNAL_H */
 
-void cm_print_error(const char * const format, ...)
+void cmocka_print_error(const char * const format, ...)
 {
     va_list args;
     va_start(args, format);
     if (cm_error_message_enabled) {
-        vcm_print_error(format, args);
+        vcmocka_print_error(format, args);
     } else {
-        vprint_error(format, args);
+        vprint_error_impl(format, args);
     }
     va_end(args);
 }
 
 /* Standard output and error print methods. */
-void vprint_message(const char* const format, va_list args) {
-    char buffer[1024];
-    vsnprintf(buffer, sizeof(buffer), format, args);
-    printf("%s", buffer);
+void vprint_message_default_impl(const char* const format, va_list args)
+{
+    vprintf(format, args);
     fflush(stdout);
 #ifdef _WIN32
+    char buffer[4096];
+
+    vsnprintf(buffer, sizeof(buffer), format, args);
     OutputDebugString(buffer);
 #endif /* _WIN32 */
 }
 
 
-void vprint_error(const char* const format, va_list args) {
-    char buffer[1024];
-    vsnprintf(buffer, sizeof(buffer), format, args);
-    fprintf(stderr, "%s", buffer);
-    fflush(stderr);
+/* Check CMOCKA_ERROR_OUTPUT environment variable, default is stdout */
+static FILE *cm_get_error_output(void)
+{
+    static bool env_checked = false;
+    static FILE *error_output = NULL;
+    char *env = NULL;
+
+    if (env_checked) {
+        return error_output;
+    }
+
+    /* Default to stdout */
+    error_output = stdout;
+
+    env = getenv("CMOCKA_ERROR_OUTPUT");
+    if (env != NULL) {
+        if (strcasecmp(env, "stderr") == 0) {
+            error_output = stderr;
+        } else if (strcasecmp(env, "stdout") == 0) {
+            error_output = stdout;
+        }
+    }
+
+    env_checked = true;
+
+    return error_output;
+}
+
+static void vprint_error_default_impl(const char* const format, va_list args)
+{
+    FILE *output = cm_get_error_output();
+
+    vfprintf(output, format, args);
+    fflush(output);
 #ifdef _WIN32
+    char buffer[4096];
+
+    vsnprintf(buffer, sizeof(buffer), format, args);
     OutputDebugString(buffer);
 #endif /* _WIN32 */
 }
@@ -1874,38 +4342,80 @@ void vprint_error(const char* const format, va_list args) {
 void print_message(const char* const format, ...) {
     va_list args;
     va_start(args, format);
-    vprint_message(format, args);
+    vprint_message_impl(format, args);
     va_end(args);
 }
 
+void vprint_message(const char* const format, va_list args)
+{
+    vprint_message_impl(format, args);
+}
 
 void print_error(const char* const format, ...) {
     va_list args;
     va_start(args, format);
-    vprint_error(format, args);
+    vprint_error_impl(format, args);
     va_end(args);
 }
 
-/* New formatter */
-static enum cm_message_output cm_get_output(void)
+void vprint_error(const char* const format, va_list args)
 {
-    enum cm_message_output output = global_msg_output;
-    char *env;
+    vprint_error_impl(format, args);
+}
+
+/* New formatter */
+static uint32_t cm_get_output(void)
+{
+    char *env = NULL;
+    size_t len = 0;
+    uint32_t new_output = 0;
+    char *str_output_list = NULL;
+    char *str_output = NULL;
+    char *saveptr = NULL;
+
+    if (global_msg_output != UINT32_MAX) {
+        return global_msg_output;
+    }
+    cmocka_set_message_output(CM_OUTPUT_STANDARD);
 
     env = getenv("CMOCKA_MESSAGE_OUTPUT");
-    if (env != NULL) {
-        if (strcasecmp(env, "STDOUT") == 0) {
-            output = CM_OUTPUT_STDOUT;
-        } else if (strcasecmp(env, "SUBUNIT") == 0) {
-            output = CM_OUTPUT_SUBUNIT;
-        } else if (strcasecmp(env, "TAP") == 0) {
-            output = CM_OUTPUT_TAP;
-        } else if (strcasecmp(env, "XML") == 0) {
-            output = CM_OUTPUT_XML;
+    if (env == NULL) {
+        return global_msg_output;
+    }
+
+    len = strlen(env);
+    if (len == 0 || len > 32) {
+        return global_msg_output;
+    }
+
+    str_output_list = strdup(env);
+    if (str_output_list == NULL) {
+        return global_msg_output;
+    }
+
+    for (str_output = strtok_r(str_output_list, ",", &saveptr);
+         str_output != NULL;
+         str_output = strtok_r(NULL, ",", &saveptr)) {
+        if (strcasecmp(str_output, "STANDARD") == 0) {
+            new_output |= CM_OUTPUT_STANDARD;
+        } else if (strcasecmp(str_output, "STDOUT") == 0) {
+            new_output |= CM_OUTPUT_STANDARD;
+        } else if (strcasecmp(str_output, "SUBUNIT") == 0) {
+            new_output |= CM_OUTPUT_SUBUNIT;
+        } else if (strcasecmp(str_output, "TAP") == 0) {
+            new_output |= CM_OUTPUT_TAP;
+        } else if (strcasecmp(str_output, "XML") == 0) {
+            new_output |= CM_OUTPUT_XML;
         }
     }
 
-    return output;
+    libc_free(str_output_list);
+
+    if (new_output != 0) {
+        cmocka_set_message_output(new_output);
+    }
+
+    return global_msg_output;
 }
 
 enum cm_printf_type {
@@ -1915,6 +4425,16 @@ enum cm_printf_type {
     PRINTF_TEST_ERROR,
     PRINTF_TEST_SKIPPED,
 };
+
+static void cmprepare_xml_attribute_string(char *buf, size_t buf_len, const char *src)
+{
+    snprintf(buf, buf_len, "%s", src);
+    c_strreplace(buf, buf_len, "&", "&amp;", NULL);
+    c_strreplace(buf, buf_len, "\"", "&quot;", NULL);
+    c_strreplace(buf, buf_len, "\'", "&apos;", NULL);
+    c_strreplace(buf, buf_len, "<", "&lt;", NULL);
+    c_strreplace(buf, buf_len, ">", "&gt;", NULL);
+}
 
 #ifdef __APPLE__
 static int cm_create_macos_mode_xml_report(const char *path, int flags, mode_t mode)
@@ -2085,7 +4605,7 @@ static int cm_solaris_xml_acl_is_private(int fd)
     if (count <= 0 || count > 2 * MAX_ACL_ENTRIES) {
         return 0;
     }
-    entries = libc_malloc((size_t)count * sizeof(*entries));
+    entries = libc_calloc((size_t)count, sizeof(*entries));
     if (entries == NULL) {
         return 0;
     }
@@ -2189,23 +4709,31 @@ static void cm_write_xml_report(struct cm_xml_output *output,
                                 struct CMUnitTestState *cm_tests)
 {
     size_t i;
+    char group_name_escaped[1024];
+
+    cmprepare_xml_attribute_string(group_name_escaped, sizeof(group_name_escaped),
+                                   group_name);
 
     cm_xml_printf(output, "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
     cm_xml_printf(output, "<testsuites>\n");
     cm_xml_printf(output, "  <testsuite name=\"%s\" time=\"%.3f\" "
-                           "tests=\"%u\" failures=\"%u\" errors=\"%u\" skipped=\"%u\" >\n",
-                  group_name,
-                  total_runtime * 1000, /* miliseconds */
-                  (unsigned)total_executed,
-                  (unsigned)total_failed,
-                  (unsigned)total_errors,
-                  (unsigned)total_skipped);
+                          "tests=\"%zu\" failures=\"%zu\" errors=\"%zu\" skipped=\"%zu\" >\n",
+                  group_name_escaped,
+                  total_runtime, /* seconds */
+                  total_executed,
+                  total_failed,
+                  total_errors,
+                  total_skipped);
 
     for (i = 0; i < total_executed; i++) {
         struct CMUnitTestState *cmtest = &cm_tests[i];
 
+        char test_name_escaped[1024];
+        cmprepare_xml_attribute_string(test_name_escaped, sizeof(test_name_escaped),
+                                       cmtest->test->name);
+
         cm_xml_printf(output, "    <testcase name=\"%s\" time=\"%.3f\" >\n",
-                      cmtest->test->name, cmtest->runtime * 1000);
+                      test_name_escaped, cmtest->runtime);
 
         switch (cmtest->status) {
         case CM_TEST_ERROR:
@@ -2279,26 +4807,48 @@ static void cmprintf_group_finish_xml(const char *group_name,
 #endif
 }
 
-static void cmprintf_group_start_standard(const size_t num_tests)
+static void cmprintf_group_start_standard(const char *group_name,
+                                          const size_t num_tests)
 {
-    print_message("[==========] Running %u test(s).\n",
-                  (unsigned)num_tests);
+    print_message("[==========] %s: Running %zu test(s).\n",
+                  group_name,
+                  num_tests);
 }
 
-static void cmprintf_group_finish_standard(size_t total_executed,
+static void cmprintf_group_finish_standard(const char *group_name,
+                                           size_t total_executed,
                                            size_t total_passed,
                                            size_t total_failed,
                                            size_t total_errors,
+                                           size_t total_skipped,
                                            struct CMUnitTestState *cm_tests)
 {
     size_t i;
 
-    print_message("[==========] %u test(s) run.\n", (unsigned)total_executed);
-    print_error("[  PASSED  ] %u test(s).\n",
-                (unsigned)(total_passed));
+    print_message("[==========] %s: %zu test(s) run.\n",
+                  group_name,
+                  total_executed);
+    print_error("[  PASSED  ] %zu test(s).\n",
+                total_passed);
+
+    if (total_skipped) {
+        print_error("[  SKIPPED ] %s: %zu test(s), listed below:\n",
+                    group_name,
+                    total_skipped);
+        for (i = 0; i < total_executed; i++) {
+            struct CMUnitTestState *cmtest = &cm_tests[i];
+
+            if (cmtest->status == CM_TEST_SKIPPED) {
+                print_error("[  SKIPPED ] %s\n", cmtest->test->name);
+            }
+        }
+        print_error("\n %zu SKIPPED TEST(S)\n", total_skipped);
+    }
 
     if (total_failed) {
-        print_error("[  FAILED  ] %"PRIdS " test(s), listed below:\n", total_failed);
+        print_error("[  FAILED  ] %s: %zu test(s), listed below:\n",
+                    group_name,
+                    total_failed);
         for (i = 0; i < total_executed; i++) {
             struct CMUnitTestState *cmtest = &cm_tests[i];
 
@@ -2306,8 +4856,8 @@ static void cmprintf_group_finish_standard(size_t total_executed,
                 print_error("[  FAILED  ] %s\n", cmtest->test->name);
             }
         }
-        print_error("\n %u FAILED TEST(S)\n",
-                    (unsigned)(total_failed + total_errors));
+        print_error("\n %zu FAILED TEST(S)\n",
+                    (total_failed + total_errors));
     }
 }
 
@@ -2324,7 +4874,7 @@ static void cmprintf_standard(enum cm_printf_type type,
         break;
     case PRINTF_TEST_FAILURE:
         if (error_message != NULL) {
-            print_error("%s\n", error_message);
+            print_error("[  ERROR   ] --- %s\n", error_message);
         }
         print_message("[  FAILED  ] %s\n", test_name);
         break;
@@ -2342,11 +4892,29 @@ static void cmprintf_standard(enum cm_printf_type type,
 
 static void cmprintf_group_start_tap(const size_t num_tests)
 {
-    print_message("1..%u\n", (unsigned)num_tests);
+    static bool version_printed = false;
+    if (!version_printed) {
+        print_message("TAP version 14\n");
+        version_printed = true;
+    }
+
+    print_message("1..%zu\n", num_tests);
+}
+
+static void cmprintf_group_finish_tap(const char *group_name,
+                                      size_t total_executed,
+                                      size_t total_passed,
+                                      size_t total_skipped)
+{
+    const char *status = "not ok";
+    if (total_passed + total_skipped == total_executed) {
+        status = "ok";
+    }
+    print_message("# %s - %s\n", status, group_name);
 }
 
 static void cmprintf_tap(enum cm_printf_type type,
-                         uint32_t test_number,
+                         size_t test_number,
                          const char *test_name,
                          const char *error_message)
 {
@@ -2354,44 +4922,59 @@ static void cmprintf_tap(enum cm_printf_type type,
     case PRINTF_TEST_START:
         break;
     case PRINTF_TEST_SUCCESS:
-        print_message("ok %u - %s\n", (unsigned)test_number, test_name);
+        print_message("ok %zu - %s\n", test_number, test_name);
         break;
     case PRINTF_TEST_FAILURE:
-        print_message("not ok %u - %s\n", (unsigned)test_number, test_name);
+    case PRINTF_TEST_ERROR:
+        print_message("not ok %zu - %s\n", test_number, test_name);
         if (error_message != NULL) {
             char *msg;
             char *p;
+            bool is_multiline;
 
             msg = strdup(error_message);
             if (msg == NULL) {
                 return;
             }
-            p = msg;
 
-            while (p[0] != '\0') {
-                char *q = p;
+            /* Check if message contains newlines */
+            is_multiline = ((strchr)(error_message, '\n') != NULL);
 
-                p = strchr(q, '\n');
-                if (p != NULL) {
-                    p[0] = '\0';
+            print_message("  ---\n");
+
+            if (is_multiline) {
+                /* Multi-line message - use block literal style */
+                print_message("  message: |-\n");
+                p = msg;
+                while (p[0] != '\0') {
+                    char *q = p;
+
+                    p = (strchr)(q, '\n');
+                    if (p != NULL) {
+                        p[0] = '\0';
+                    }
+
+                    print_message("    %s\n", q);
+
+                    if (p == NULL) {
+                        break;
+                    }
+                    p++;
                 }
-
-                print_message("# %s\n", q);
-
-                if (p == NULL) {
-                    break;
-                }
-                p++;
+            } else {
+                /* Single-line message - use quoted string */
+                print_message("  message: '%s'\n", error_message);
             }
+
             libc_free(msg);
+
+            print_message("  severity: %s\n",
+                          (type == PRINTF_TEST_FAILURE) ? "fail" : "error");
+            print_message("  ...\n");
         }
         break;
     case PRINTF_TEST_SKIPPED:
-        print_message("not ok %u # SKIP %s\n", (unsigned)test_number, test_name);
-        break;
-    case PRINTF_TEST_ERROR:
-        print_message("not ok %u - %s %s\n",
-                      (unsigned)test_number, test_name, error_message);
+        print_message("ok %zu - %s # SKIP\n", test_number, test_name);
         break;
     }
 }
@@ -2410,7 +4993,7 @@ static void cmprintf_subunit(enum cm_printf_type type,
     case PRINTF_TEST_FAILURE:
         print_message("failure: %s", test_name);
         if (error_message != NULL) {
-            print_message(" [\n%s]\n", error_message);
+            print_message(" [\n%s\n]\n", error_message);
         }
         break;
     case PRINTF_TEST_SKIPPED:
@@ -2422,23 +5005,18 @@ static void cmprintf_subunit(enum cm_printf_type type,
     }
 }
 
-static void cmprintf_group_start(const size_t num_tests)
+static void cmprintf_group_start(const char *group_name,
+                                 const size_t num_tests)
 {
-    enum cm_message_output output;
+    uint32_t output;
 
     output = cm_get_output();
 
-    switch (output) {
-    case CM_OUTPUT_STDOUT:
-        cmprintf_group_start_standard(num_tests);
-        break;
-    case CM_OUTPUT_SUBUNIT:
-        break;
-    case CM_OUTPUT_TAP:
+    if (output & CM_OUTPUT_STANDARD) {
+        cmprintf_group_start_standard(group_name, num_tests);
+    }
+    if (output & CM_OUTPUT_TAP) {
         cmprintf_group_start_tap(num_tests);
-        break;
-    case CM_OUTPUT_XML:
-        break;
     }
 }
 
@@ -2451,22 +5029,26 @@ static void cmprintf_group_finish(const char *group_name,
                                   double total_runtime,
                                   struct CMUnitTestState *cm_tests)
 {
-    enum cm_message_output output;
+    uint32_t output;
 
     output = cm_get_output();
 
-    switch (output) {
-    case CM_OUTPUT_STDOUT:
-        cmprintf_group_finish_standard(total_executed,
-                                    total_passed,
-                                    total_failed,
-                                    total_errors,
-                                    cm_tests);
-        break;
-    case CM_OUTPUT_SUBUNIT:
-    case CM_OUTPUT_TAP:
-        break;
-    case CM_OUTPUT_XML:
+    if (output & CM_OUTPUT_STANDARD) {
+        cmprintf_group_finish_standard(group_name,
+                                       total_executed,
+                                       total_passed,
+                                       total_failed,
+                                       total_errors,
+                                       total_skipped,
+                                       cm_tests);
+    }
+    if (output & CM_OUTPUT_TAP) {
+        cmprintf_group_finish_tap(group_name,
+                                  total_executed,
+                                  total_passed,
+                                  total_skipped);
+    }
+    if (output & CM_OUTPUT_XML) {
         cmprintf_group_finish_xml(group_name,
                                   total_executed,
                                   total_failed,
@@ -2474,7 +5056,6 @@ static void cmprintf_group_finish(const char *group_name,
                                   total_skipped,
                                   total_runtime,
                                   cm_tests);
-        break;
     }
 }
 
@@ -2483,28 +5064,96 @@ static void cmprintf(enum cm_printf_type type,
                      const char *test_name,
                      const char *error_message)
 {
-    enum cm_message_output output;
+    uint32_t output;
 
     output = cm_get_output();
 
-    switch (output) {
-    case CM_OUTPUT_STDOUT:
+    if (output & CM_OUTPUT_STANDARD) {
         cmprintf_standard(type, test_name, error_message);
-        break;
-    case CM_OUTPUT_SUBUNIT:
+    }
+    if (output & CM_OUTPUT_SUBUNIT) {
         cmprintf_subunit(type, test_name, error_message);
-        break;
-    case CM_OUTPUT_TAP:
+    }
+    if (output & CM_OUTPUT_TAP) {
         cmprintf_tap(type, test_number, test_name, error_message);
-        break;
-    case CM_OUTPUT_XML:
-        break;
     }
 }
 
-void cmocka_set_message_output(enum cm_message_output output)
+void cmocka_set_message_output(uint32_t output)
 {
+    uint32_t non_xml_formats = 0;
+    uint32_t format_count = 0;
+
+    /* Count how many non-XML output formats are set */
+    non_xml_formats = output & ~(uint32_t)CM_OUTPUT_XML;
+
+    /* Count the number of bits set in non_xml_formats */
+    while (non_xml_formats) {
+        format_count += non_xml_formats & 1;
+        non_xml_formats >>= 1;
+    }
+
+    /* If more than one non-XML format is set, we can't mix them */
+    if (format_count > 1) {
+        /* Keep only the first format set and XML if present */
+        uint32_t first_format = 0;
+        uint32_t xml_output = output & CM_OUTPUT_XML;
+
+        /* Find the first non-XML format bit that is set */
+        if (output & CM_OUTPUT_STANDARD) {
+            first_format = CM_OUTPUT_STANDARD;
+        } else if (output & CM_OUTPUT_SUBUNIT) {
+            first_format = CM_OUTPUT_SUBUNIT;
+        } else if (output & CM_OUTPUT_TAP) {
+            first_format = CM_OUTPUT_TAP;
+        }
+
+        /* Keep XML when it has a separate report destination. */
+        if (getenv("CMOCKA_XML_FILE") != NULL) {
+            global_msg_output = first_format | xml_output;
+            return;
+        }
+
+        global_msg_output = first_format;
+        return;
+    }
+
+    /* Only one non-XML format (or just XML), allow it */
     global_msg_output = output;
+}
+
+void cmocka_set_test_filter(const char *pattern)
+{
+    const size_t max_pattern_len = 1024*32;
+    size_t pattern_len = 0;
+
+    if (pattern == NULL) {
+        return;
+    }
+
+    pattern_len = strlen(pattern);
+    if (pattern_len == 0 || pattern_len > max_pattern_len) {
+        return;
+    }
+
+    global_test_filter_pattern = pattern;
+}
+
+void cmocka_set_skip_filter(const char *pattern)
+{
+    const size_t max_pattern_len = 1024*32;
+    size_t pattern_len = 0;
+
+    if (pattern == NULL) {
+        return;
+    }
+
+    pattern_len = strlen(pattern);
+    if (pattern_len == 0 || pattern_len > max_pattern_len) {
+        return;
+    }
+
+    global_skip_filter_pattern = pattern;
 }
 
 /****************************************************************************
@@ -2550,7 +5199,7 @@ static double cm_secdiff(struct timespec clock1, struct timespec clock0)
 
     diff = cm_tspecdiff(clock1, clock0);
 
-    ret = diff.tv_sec;
+    ret = (double) diff.tv_sec;
     ret += (double) diff.tv_nsec / (double) 1E9;
 
     return ret;
@@ -2570,9 +5219,9 @@ static int cmocka_run_one_test_or_fixture(const char *function_name,
     const ListNode * const volatile check_point = (const ListNode*)
         (heap_check_point != NULL ?
          heap_check_point : check_point_allocated_blocks());
-    int handle_exceptions = 1;
+    bool handle_exceptions = true;
     void *current_state = NULL;
-    int rc = 0;
+    volatile int rc = 0;
 
     /* FIXME check only one test or fixture is set */
 
@@ -2581,21 +5230,23 @@ static int cmocka_run_one_test_or_fixture(const char *function_name,
     handle_exceptions = !IsDebuggerPresent();
 #endif /* _WIN32 */
 #ifdef UNIT_TESTING_DEBUG
-    handle_exceptions = 0;
+    handle_exceptions = false;
 #endif /* UNIT_TESTING_DEBUG */
 
 
     if (handle_exceptions) {
-#ifndef _WIN32
+#ifdef HAVE_SIGNAL_H
         unsigned int i;
         for (i = 0; i < ARRAY_SIZE(exception_signals); i++) {
             default_signal_functions[i] = signal(
                     exception_signals[i], exception_handler);
         }
-#else /* _WIN32 */
+#else /* HAVE_SIGNAL_H */
+# ifdef _WIN32
         previous_exception_filter = SetUnhandledExceptionFilter(
                 exception_filter);
-#endif /* !_WIN32 */
+# endif /* _WIN32 */
+#endif /* HAVE_SIGNAL_H */
     }
 
     /* Init the test structure */
@@ -2603,7 +5254,7 @@ static int cmocka_run_one_test_or_fixture(const char *function_name,
 
     global_running_test = 1;
 
-    if (setjmp(global_run_test_env) == 0) {
+    if (cm_setjmp(global_run_test_env) == 0) {
         if (test_func != NULL) {
             test_func(state != NULL ? state : &current_state);
 
@@ -2629,21 +5280,29 @@ static int cmocka_run_one_test_or_fixture(const char *function_name,
         /* TEST FAILED */
         global_running_test = 0;
         rc = -1;
+        if (global_stop_test) {
+            if (has_leftover_values(function_name) == 0) {
+                rc = 0;
+            }
+            global_stop_test = 0;
+        }
     }
     teardown_testing(function_name);
 
     if (handle_exceptions) {
-#ifndef _WIN32
+#ifdef HAVE_SIGNAL_H
         unsigned int i;
         for (i = 0; i < ARRAY_SIZE(exception_signals); i++) {
             signal(exception_signals[i], default_signal_functions[i]);
         }
-#else /* _WIN32 */
+#else /* HAVE_SIGNAL_H */
+# ifdef _WIN32
         if (previous_exception_filter) {
             SetUnhandledExceptionFilter(previous_exception_filter);
             previous_exception_filter = NULL;
         }
-#endif /* !_WIN32 */
+# endif /* _WIN32 */
+#endif /* HAVE_SIGNAL_H */
     }
 
     return rc;
@@ -2703,7 +5362,7 @@ static int cmocka_run_one_tests(struct CMUnitTestState *test_state)
                                             test_state->check_point);
         if (rc != 0) {
             test_state->status = CM_TEST_ERROR;
-            cm_print_error("Test setup failed");
+            cmocka_print_error("Test setup failed");
         }
     }
 
@@ -2749,7 +5408,7 @@ static int cmocka_run_one_tests(struct CMUnitTestState *test_state)
                                             test_state->check_point);
         if (rc != 0) {
             test_state->status = CM_TEST_ERROR;
-            cm_print_error("Test teardown failed");
+            cmocka_print_error("Test teardown failed");
         }
     }
 
@@ -2768,33 +5427,64 @@ int _cmocka_run_group_tests(const char *group_name,
     struct CMUnitTestState *cm_tests;
     const ListNode *group_check_point = check_point_allocated_blocks();
     void *group_state = NULL;
+    size_t total_tests = 0;
     size_t total_failed = 0;
     size_t total_passed = 0;
     size_t total_executed = 0;
     size_t total_errors = 0;
     size_t total_skipped = 0;
     double total_runtime = 0;
+    const char *env = NULL;
     size_t i;
     int rc;
 
-    /* Make sure LargestIntegralType is at least the size of a pointer. */
-    assert_true(sizeof(LargestIntegralType) >= sizeof(void*));
-
-    cm_tests = (struct CMUnitTestState *)libc_malloc(sizeof(struct CMUnitTestState) * num_tests);
+    cm_tests = libc_calloc(1, sizeof(struct CMUnitTestState) * num_tests);
     if (cm_tests == NULL) {
         return -1;
     }
 
-    cmprintf_group_start(num_tests);
+    env = getenv("CMOCKA_TEST_FILTER");
+    if (env != NULL) {
+        cmocka_set_test_filter(env);
+    }
+
+    env = getenv("CMOCKA_SKIP_FILTER");
+    if (env != NULL) {
+        cmocka_set_skip_filter(env);
+    }
 
     /* Setup cmocka test array */
     for (i = 0; i < num_tests; i++) {
-        cm_tests[i] = (struct CMUnitTestState) {
-            .test = &tests[i],
-            .status = CM_TEST_NOT_STARTED,
-            .state = NULL,
-        };
+        if (tests[i].name != NULL &&
+            (tests[i].test_func != NULL
+             || tests[i].setup_func != NULL
+             || tests[i].teardown_func != NULL)) {
+            if (global_test_filter_pattern != NULL) {
+                int match;
+
+                match = c_strmatch(tests[i].name, global_test_filter_pattern);
+                if (!match) {
+                    continue;
+                }
+            }
+            if (global_skip_filter_pattern != NULL) {
+                int match;
+
+                match = c_strmatch(tests[i].name, global_skip_filter_pattern);
+                if (match) {
+                    continue;
+                }
+            }
+            cm_tests[total_tests] = (struct CMUnitTestState) {
+                .test = &tests[i],
+                .status = CM_TEST_NOT_STARTED,
+                .state = NULL,
+            };
+            total_tests++;
+        }
     }
+
+    cmprintf_group_start(group_name, total_tests);
 
     rc = 0;
 
@@ -2809,15 +5499,18 @@ int _cmocka_run_group_tests(const char *group_name,
 
     if (rc == 0) {
         /* Execute tests */
-        for (i = 0; i < num_tests; i++) {
+        for (i = 0; i < total_tests; i++) {
             struct CMUnitTestState *cmtest = &cm_tests[i];
             size_t test_number = i + 1;
 
             cmprintf(PRINTF_TEST_START, test_number, cmtest->test->name, NULL);
 
             if (group_state != NULL) {
-                cm_tests[i].state = group_state;
+                cmtest->state = group_state;
+            } else if (cmtest->test->initial_state  != NULL) {
+                cmtest->state = cmtest->test->initial_state;
             }
+
             rc = cmocka_run_one_tests(cmtest);
             total_executed++;
             total_runtime += cmtest->runtime;
@@ -2853,16 +5546,27 @@ int _cmocka_run_group_tests(const char *group_name,
                         break;
                 }
             } else {
+                char err_msg[2048] = {0};
+
+                snprintf(err_msg, sizeof(err_msg),
+                         "Could not run test: %s",
+                         cmtest->error_message);
+
                 cmprintf(PRINTF_TEST_ERROR,
                          test_number,
                          cmtest->test->name,
-                         "Could not run the test - check test fixtures");
+                         err_msg);
                 total_errors++;
             }
         }
     } else {
+        if (cm_error_message != NULL) {
+            print_error("[  ERROR   ] --- %s\n", cm_error_message);
+            vcm_free_error(cm_error_message);
+            cm_error_message = NULL;
+        }
         cmprintf(PRINTF_TEST_ERROR, 0,
-                 group_name, "Group setup failed");
+                 group_name, "[  FAILED  ] GROUP SETUP");
         total_errors++;
     }
 
@@ -2873,6 +5577,15 @@ int _cmocka_run_group_tests(const char *group_name,
                                       group_teardown,
                                       &group_state,
                                       group_check_point);
+        if (rc != 0) {
+            if (cm_error_message != NULL) {
+                print_error("[  ERROR   ] --- %s\n", cm_error_message);
+                vcm_free_error(cm_error_message);
+                cm_error_message = NULL;
+            }
+            cmprintf(PRINTF_TEST_ERROR, 0,
+                     group_name, "[  FAILED  ] GROUP TEARDOWN");
+        }
     }
 
     cmprintf_group_finish(group_name,
@@ -2884,392 +5597,11 @@ int _cmocka_run_group_tests(const char *group_name,
                           total_runtime,
                           cm_tests);
 
-    for (i = 0; i < num_tests; i++) {
+    for (i = 0; i < total_tests; i++) {
         vcm_free_error(discard_const_p(char, cm_tests[i].error_message));
     }
     libc_free(cm_tests);
     fail_if_blocks_allocated(group_check_point, "cmocka_group_tests");
 
-    return total_failed + total_errors;
+    return (int)(total_failed + total_errors);
 }
-
-/****************************************************************************
- * DEPRECATED TEST RUNNER
- ****************************************************************************/
-
-int _run_test(
-        const char * const function_name,  const UnitTestFunction Function,
-        void ** const volatile state, const UnitTestFunctionType function_type,
-        const void* const heap_check_point) {
-    const ListNode * const volatile check_point = (const ListNode*)
-        (heap_check_point ?
-         heap_check_point : check_point_allocated_blocks());
-    void *current_state = NULL;
-    volatile int rc = 1;
-    int handle_exceptions = 1;
-#ifdef _WIN32
-    handle_exceptions = !IsDebuggerPresent();
-#endif /* _WIN32 */
-#ifdef UNIT_TESTING_DEBUG
-    handle_exceptions = 0;
-#endif /* UNIT_TESTING_DEBUG */
-
-    cm_error_message_enabled = 0;
-
-    if (handle_exceptions) {
-#ifndef _WIN32
-        unsigned int i;
-        for (i = 0; i < ARRAY_SIZE(exception_signals); i++) {
-            default_signal_functions[i] = signal(
-                exception_signals[i], exception_handler);
-        }
-#else /* _WIN32 */
-        previous_exception_filter = SetUnhandledExceptionFilter(
-            exception_filter);
-#endif /* !_WIN32 */
-    }
-
-    if (function_type == UNIT_TEST_FUNCTION_TYPE_TEST) {
-        print_message("[ RUN      ] %s\n", function_name);
-    }
-    initialize_testing(function_name);
-    global_running_test = 1;
-    if (setjmp(global_run_test_env) == 0) {
-        Function(state ? state : &current_state);
-        fail_if_leftover_values(function_name);
-
-        /* If this is a setup function then ignore any allocated blocks
-         * only ensure they're deallocated on tear down. */
-        if (function_type != UNIT_TEST_FUNCTION_TYPE_SETUP) {
-            fail_if_blocks_allocated(check_point, function_name);
-        }
-
-        global_running_test = 0;
-
-        if (function_type == UNIT_TEST_FUNCTION_TYPE_TEST) {
-            print_message("[       OK ] %s\n", function_name);
-        }
-        rc = 0;
-    } else {
-        global_running_test = 0;
-        print_message("[  FAILED  ] %s\n", function_name);
-    }
-    teardown_testing(function_name);
-
-    if (handle_exceptions) {
-#ifndef _WIN32
-        unsigned int i;
-        for (i = 0; i < ARRAY_SIZE(exception_signals); i++) {
-            signal(exception_signals[i], default_signal_functions[i]);
-        }
-#else /* _WIN32 */
-        if (previous_exception_filter) {
-            SetUnhandledExceptionFilter(previous_exception_filter);
-            previous_exception_filter = NULL;
-        }
-#endif /* !_WIN32 */
-    }
-
-    return rc;
-}
-
-
-int _run_tests(const UnitTest * const tests, const size_t number_of_tests) {
-    /* Whether to execute the next test. */
-    int run_next_test = 1;
-    /* Whether the previous test failed. */
-    int previous_test_failed = 0;
-    /* Whether the previous setup failed. */
-    int previous_setup_failed = 0;
-    /* Check point of the heap state. */
-    const ListNode * const check_point = check_point_allocated_blocks();
-    /* Current test being executed. */
-    size_t current_test = 0;
-    /* Number of tests executed. */
-    size_t tests_executed = 0;
-    /* Number of failed tests. */
-    size_t total_failed = 0;
-    /* Number of setup functions. */
-    size_t setups = 0;
-    /* Number of teardown functions. */
-    size_t teardowns = 0;
-    size_t i;
-    /*
-     * A stack of test states.  A state is pushed on the stack
-     * when a test setup occurs and popped on tear down.
-     */
-    TestState* test_states =
-	    (TestState*)malloc(number_of_tests * sizeof(*test_states));
-    /* The number of test states which should be 0 at the end */
-    long number_of_test_states = 0;
-    /* Names of the tests that failed. */
-    const char** failed_names = (const char**)malloc(number_of_tests *
-                                       sizeof(*failed_names));
-    void **current_state = NULL;
-
-    /* Count setup and teardown functions */
-    for (i = 0; i < number_of_tests; i++) {
-        const UnitTest * const test = &tests[i];
-
-        if (test->function_type == UNIT_TEST_FUNCTION_TYPE_SETUP) {
-            setups++;
-        }
-
-        if (test->function_type == UNIT_TEST_FUNCTION_TYPE_TEARDOWN) {
-            teardowns++;
-        }
-    }
-
-    print_message("[==========] Running %"PRIdS " test(s).\n",
-                  number_of_tests - setups - teardowns);
-
-    /* Make sure LargestIntegralType is at least the size of a pointer. */
-    assert_true(sizeof(LargestIntegralType) >= sizeof(void*));
-
-    while (current_test < number_of_tests) {
-        const ListNode *test_check_point = NULL;
-        TestState *current_TestState;
-        const UnitTest * const test = &tests[current_test++];
-        if (!test->function) {
-            continue;
-        }
-
-        switch (test->function_type) {
-        case UNIT_TEST_FUNCTION_TYPE_TEST:
-            if (! previous_setup_failed) {
-                run_next_test = 1;
-            }
-            break;
-        case UNIT_TEST_FUNCTION_TYPE_SETUP: {
-            /* Checkpoint the heap before the setup. */
-            current_TestState = &test_states[number_of_test_states++];
-            current_TestState->check_point = check_point_allocated_blocks();
-            test_check_point = current_TestState->check_point;
-            current_state = &current_TestState->state;
-            *current_state = NULL;
-            run_next_test = 1;
-            break;
-        }
-        case UNIT_TEST_FUNCTION_TYPE_TEARDOWN:
-            /* Check the heap based on the last setup checkpoint. */
-            assert_true(number_of_test_states);
-            current_TestState = &test_states[--number_of_test_states];
-            test_check_point = current_TestState->check_point;
-            current_state = &current_TestState->state;
-            break;
-        default:
-            print_error("Invalid unit test function type %d\n",
-                        test->function_type);
-            exit_test(1);
-            break;
-        }
-
-        if (run_next_test) {
-            int failed = _run_test(test->name, test->function, current_state,
-                                   test->function_type, test_check_point);
-            if (failed) {
-                failed_names[total_failed] = test->name;
-            }
-
-            switch (test->function_type) {
-            case UNIT_TEST_FUNCTION_TYPE_TEST:
-                previous_test_failed = failed;
-                total_failed += failed;
-                tests_executed ++;
-                break;
-
-            case UNIT_TEST_FUNCTION_TYPE_SETUP:
-                if (failed) {
-                    total_failed ++;
-                    tests_executed ++;
-                    /* Skip forward until the next test or setup function. */
-                    run_next_test = 0;
-                    previous_setup_failed = 1;
-                }
-                previous_test_failed = 0;
-                break;
-
-            case UNIT_TEST_FUNCTION_TYPE_TEARDOWN:
-                /* If this test failed. */
-                if (failed && !previous_test_failed) {
-                    total_failed ++;
-                }
-                break;
-            default:
-#ifndef _HPUX
-                assert_null("BUG: shouldn't be here!");
-#endif
-                break;
-            }
-        }
-    }
-
-    print_message("[==========] %"PRIdS " test(s) run.\n", tests_executed);
-    print_error("[  PASSED  ] %"PRIdS " test(s).\n", tests_executed - total_failed);
-
-    if (total_failed > 0) {
-        print_error("[  FAILED  ] %"PRIdS " test(s), listed below:\n", total_failed);
-        for (i = 0; i < total_failed; i++) {
-            print_error("[  FAILED  ] %s\n", failed_names[i]);
-        }
-    } else {
-        print_error("\n %"PRIdS " FAILED TEST(S)\n", total_failed);
-    }
-
-    if (number_of_test_states != 0) {
-        print_error("[  ERROR   ] Mismatched number of setup %"PRIdS " and "
-                    "teardown %"PRIdS " functions\n", setups, teardowns);
-        total_failed = (size_t)-1;
-    }
-
-    free(test_states);
-    free((void*)failed_names);
-
-    fail_if_blocks_allocated(check_point, "run_tests");
-    return (int)total_failed;
-}
-
-int _run_group_tests(const UnitTest * const tests, const size_t number_of_tests)
-{
-    UnitTestFunction setup = NULL;
-    const char *setup_name;
-    size_t num_setups = 0;
-    UnitTestFunction teardown = NULL;
-    const char *teardown_name;
-    size_t num_teardowns = 0;
-    size_t current_test = 0;
-    size_t i;
-
-    /* Number of tests executed. */
-    size_t tests_executed = 0;
-    /* Number of failed tests. */
-    size_t total_failed = 0;
-    /* Check point of the heap state. */
-    const ListNode * const check_point = check_point_allocated_blocks();
-    const char** failed_names = (const char**)malloc(number_of_tests *
-                                       sizeof(*failed_names));
-    void **current_state = NULL;
-    TestState group_state;
-
-    /* Find setup and teardown function */
-    for (i = 0; i < number_of_tests; i++) {
-        const UnitTest * const test = &tests[i];
-
-        if (test->function_type == UNIT_TEST_FUNCTION_TYPE_GROUP_SETUP) {
-            if (setup == NULL) {
-                setup = test->function;
-                setup_name = test->name;
-                num_setups = 1;
-            } else {
-                print_error("[  ERROR   ] More than one group setup function detected\n");
-                exit_test(1);
-            }
-        }
-
-        if (test->function_type == UNIT_TEST_FUNCTION_TYPE_GROUP_TEARDOWN) {
-            if (teardown == NULL) {
-                teardown = test->function;
-                teardown_name = test->name;
-                num_teardowns = 1;
-            } else {
-                print_error("[  ERROR   ] More than one group teardown function detected\n");
-                exit_test(1);
-            }
-        }
-    }
-
-    print_message("[==========] Running %"PRIdS " test(s).\n",
-                  number_of_tests - num_setups - num_teardowns);
-
-    if (setup != NULL) {
-        int failed;
-
-        group_state.check_point = check_point_allocated_blocks();
-        current_state = &group_state.state;
-        *current_state = NULL;
-        failed = _run_test(setup_name,
-                           setup,
-                           current_state,
-                           UNIT_TEST_FUNCTION_TYPE_SETUP,
-                           group_state.check_point);
-        if (failed) {
-            failed_names[total_failed] = setup_name;
-        }
-
-        total_failed += failed;
-        tests_executed++;
-    }
-
-    while (current_test < number_of_tests) {
-        int run_test = 0;
-        const UnitTest * const test = &tests[current_test++];
-        if (test->function == NULL) {
-            continue;
-        }
-
-        switch (test->function_type) {
-        case UNIT_TEST_FUNCTION_TYPE_TEST:
-            run_test = 1;
-            break;
-        case UNIT_TEST_FUNCTION_TYPE_SETUP:
-        case UNIT_TEST_FUNCTION_TYPE_TEARDOWN:
-        case UNIT_TEST_FUNCTION_TYPE_GROUP_SETUP:
-        case UNIT_TEST_FUNCTION_TYPE_GROUP_TEARDOWN:
-            break;
-        default:
-            print_error("Invalid unit test function type %d\n",
-                        test->function_type);
-            break;
-        }
-
-        if (run_test) {
-            int failed;
-
-            failed = _run_test(test->name,
-                               test->function,
-                               current_state,
-                               test->function_type,
-                               NULL);
-            if (failed) {
-                failed_names[total_failed] = test->name;
-            }
-
-            total_failed += failed;
-            tests_executed++;
-        }
-    }
-
-    if (teardown != NULL) {
-        int failed;
-
-        failed = _run_test(teardown_name,
-                           teardown,
-                           current_state,
-                           UNIT_TEST_FUNCTION_TYPE_GROUP_TEARDOWN,
-                           group_state.check_point);
-        if (failed) {
-            failed_names[total_failed] = teardown_name;
-        }
-
-        total_failed += failed;
-        tests_executed++;
-    }
-
-    print_message("[==========] %"PRIdS " test(s) run.\n", tests_executed);
-    print_error("[  PASSED  ] %"PRIdS " test(s).\n", tests_executed - total_failed);
-
-    if (total_failed) {
-        print_error("[  FAILED  ] %"PRIdS " test(s), listed below:\n", total_failed);
-        for (i = 0; i < total_failed; i++) {
-            print_error("[  FAILED  ] %s\n", failed_names[i]);
-        }
-    } else {
-        print_error("\n %"PRIdS " FAILED TEST(S)\n", total_failed);
-    }
-
-    free((void*)failed_names);
-    fail_if_blocks_allocated(check_point, "run_group_tests");
-
-    return (int)total_failed;
-}
-
