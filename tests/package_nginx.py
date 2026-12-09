@@ -225,6 +225,7 @@ def check(nginx, package, root, am, upstream):
     config = root / "nginx.conf"
     module = package / "lib/openam_ngx_auth_module.so"
     user = "user root;" if os.getuid() == 0 else ""
+    events = "events { use eventport; }" if os.uname().sysname == "SunOS" else "events {}"
     config.write_text(f"""
 load_module "{module}";
 {user}
@@ -232,7 +233,7 @@ worker_processes 1;
 thread_pool access threads=2 max_queue=8;
 error_log "{root}/nginx.log" info;
 pid "{root}/nginx.pid";
-events {{}}
+{events}
 http {{
     openam_agent_instance {os.getpid()};
     access_log off;

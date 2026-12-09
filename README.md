@@ -77,6 +77,10 @@ have thread pools enabled (`nginx -V` reports `--with-threads`) and a binary
 configuration compatible with the module. The package checks load the module
 into nginx built from the same upstream sources.
 
+On Solaris, add `use eventport;` to the existing `events` block in
+`nginx.conf` before starting nginx with the agent. The default `/dev/poll`
+method cannot notify nginx when a thread pool task completes.
+
 On the target platform, use `ci/build-nginx.sh x64` from the repository root.
 Use `x86` or `arm64` for the other supported architectures. The build obtains
 the nginx OSS stable version and verifies the upstream PGP signature. Install

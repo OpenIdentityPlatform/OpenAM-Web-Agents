@@ -349,13 +349,14 @@ static am_status_t set_header(am_request_t *q, const char *name, const char *val
  * replacing every copy of a client-supplied cookie of the same name. */
 static am_status_t update_cookie(agent_job *j, const char *name, size_t name_len,
         const char *pair, size_t pair_len) {
-    const char *s = NOTNULL(j->cookies), *end, *next;
-    size_t old_len = strlen(s);
+    const char *entry = NOTNULL(j->cookies), *end, *next;
+    size_t old_len = strlen(entry);
     char *cookies, *p;
     if (old_len > SIZE_MAX - 2 || pair_len > SIZE_MAX - old_len - 2) return j->error = AM_ENOMEM;
     p = cookies = ngx_pnalloc(j->pool, old_len + pair_len + 2);
     if (p == NULL) return j->error = AM_ENOMEM;
-    for (; *s; s = next) {
+    for (; *entry; entry = next) {
+        const char *s = entry;
         while (*s == ' ' || *s == '\t') s++;
         end = strchr(s, ';');
         if (end == NULL) end = s + strlen(s);
@@ -798,17 +799,22 @@ static ngx_table_elt_t *append_header(ngx_pool_t *pool, ngx_list_t *list, const 
 }
 
 static void invalidate_variables(ngx_http_request_t *r) {
+    static const ngx_str_t names[] = {
+        ngx_string("openam_user"), ngx_string("content_type"),
+        ngx_string("content_length"), ngx_string("request_method")
+    };
     ngx_http_core_main_conf_t *cm = ngx_http_get_module_main_conf(r, ngx_http_core_module);
     ngx_http_variable_t *v = cm->variables.elts;
     ngx_uint_t i;
     for (i = 0; i < cm->variables.nelts; i++) {
         ngx_str_t k = v[i].name;
-        if ((k.len >= 5 && ngx_strncmp(k.data, "http_", 5) == 0) ||
-            (k.len >= 7 && ngx_strncmp(k.data, "cookie_", 7) == 0) ||
-            (k.len == 11 && ngx_strncmp(k.data, "openam_user", 11) == 0) ||
-            (k.len == 12 && ngx_strncmp(k.data, "content_type", 12) == 0) ||
-            (k.len == 14 && ngx_strncmp(k.data, "content_length", 14) == 0) ||
-            (k.len == 14 && ngx_strncmp(k.data, "request_method", 14) == 0))
+        int invalidate = (k.len >= 5 && ngx_strncmp(k.data, "http_", 5) == 0) ||
+                (k.len >= 7 && ngx_strncmp(k.data, "cookie_", 7) == 0);
+        size_t n;
+        for (n = 0; !invalidate && n < ARRAY_SIZE(names); n++) {
+            invalidate = k.len == names[n].len && ngx_strncmp(k.data, names[n].data, k.len) == 0;
+        }
+        if (invalidate)
             ngx_memzero(&r->variables[i], sizeof(r->variables[i]));
     }
 }

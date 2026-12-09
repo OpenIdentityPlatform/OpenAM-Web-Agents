@@ -192,10 +192,33 @@ jobs:
       ARCH: ${{ matrix.platform.arch }}
       NGINX_VERSION: ${{ needs.prepare-nginx-sources.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout the workflow revision
+        if: inputs.ref == ''
+        uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Checkout master for the release
+        if: inputs.ref != ''
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the prepared release commit
+        if: inputs.ref != ''
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/master || ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Release builds require a full commit SHA from master"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/master; then
+            echo "::error::The requested release commit is not in the repository's master history"
+            exit 1
+          fi
+          git switch --detach "$RELEASE_SHA"
       - uses: actions/download-artifact@v8
         with:
           name: nginx-sources
