@@ -82,6 +82,10 @@ jobs:
           brew list --formula pcre2 >/dev/null || brew install pcre2
           ./prepare-apache.sh apache24 "$RUNNER_TEMP/apache24" 64
 
+      - name: Configure nginx for the addon build on Linux
+        if: matrix.language == 'c-cpp' && runner.os == 'Linux'
+        run: ci/build-nginx.sh x64 --configure-only
+
       # Manual CodeQL extraction observes compilation after initialization.
       - name: Build bundled libraries before CodeQL tracing
         if: matrix.language == 'c-cpp' && runner.os != 'Windows'
@@ -105,6 +109,10 @@ jobs:
             "VARNISH_CPPFLAGS=-I$RUNNER_TEMP/varnish3/include -I$RUNNER_TEMP/varnish3/bin/varnishd"
           make -j"$(nproc)" varnish \
             "VARNISH_CPPFLAGS=-I$RUNNER_TEMP/varnish4/include -I$RUNNER_TEMP/varnish4/bin/varnishd"
+
+      - name: Compile the nginx dynamic module on Linux
+        if: matrix.language == 'c-cpp' && runner.os == 'Linux'
+        run: make -C build/nginx -j"$(nproc)" modules
 
       - name: Build the agent and Apache module on macOS
         if: matrix.language == 'c-cpp' && runner.os == 'macOS'

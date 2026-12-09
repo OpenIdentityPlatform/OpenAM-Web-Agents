@@ -16,7 +16,10 @@
 #
 
 set -eu
-[ "$#" -eq 1 ] || { echo "Usage: $0 x86|x64|arm64" >&2; exit 2; }
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != --configure-only ]; }; then
+    echo "Usage: $0 x86|x64|arm64 [--configure-only]" >&2
+    exit 2
+fi
 arch=$1
 case "$arch" in
     x86) flag64=; suffix=; pattern='80386|i386'; abi=-m32 ;;
@@ -64,8 +67,11 @@ tar -xzf "$prepared/nginx-$nginx_version.tar.gz" -C build/nginx --strip-componen
         --with-cc-opt="$abi -I$root/pcre2 -I$root/zlib" \
         --with-ld-opt="$abi -L$root/build/nginx-libs" \
         --add-dynamic-module="$root/source/nginx"
-    "$make_cmd" -j"${BUILD_JOBS:-4}"
 )
+if [ "${2:-}" = --configure-only ]; then
+    exit 0
+fi
+"$make_cmd" -C build/nginx -j"${BUILD_JOBS:-4}"
 nginx="$root/build/nginx/objs/nginx"
 "$nginx" -v 2>&1 | grep -Fx "nginx version: nginx/$nginx_version"
 "$make_cmd" "64=$flag64" "VERSION=$version" "NGINX_VERSION=$nginx_version" nginxzip
@@ -122,9 +128,14 @@ if [ -n "${WEBAGENT_GLIBC_ROOT:-}" ]; then
     "$python" ci/linux/check-package.py "$arch" "$dir" "$nginx" \
         --version "$version" --nginx-config "$scratch/nginx.conf"
 fi
-# Use native filesystem permissions when the checkout is bind-mounted.
-mkdir "$scratch/unit-tests"
-"$make_cmd" "64=$flag64" "CC=$cc" "VERSION=$version" "UNIT_TEST_DIR=$scratch/unit-tests" check
+set -- "64=$flag64" "CC=$cc" "VERSION=$version"
+# On Solaris, run in the checkout so the log rotation test can set ZFS ACLs.
+if [ "$platform" != SunOS ]; then
+    # Use native filesystem permissions when the checkout is bind-mounted.
+    mkdir "$scratch/unit-tests"
+    set -- "$@" "UNIT_TEST_DIR=$scratch/unit-tests"
+fi
+"$make_cmd" "$@" check
 "$python" tests/package_archive.py "$dir/bin/agentadmin"
 "$python" tests/package_nginx_admin.py "$zip"
 "$python" tests/package_nginx.py "$nginx" "$dir"

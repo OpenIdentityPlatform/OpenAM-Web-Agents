@@ -233,9 +233,12 @@ def main():
                         help="Temporarily hide the Homebrew OpenSSL 3 opt symlink from the server")
     args = parser.parse_args()
     args.package = args.package.resolve()
-    args.httpd = args.httpd.resolve()
     if args.nginx:
-        args.nginx = args.nginx.resolve(strict=True)
+        if not args.nginx.is_file():
+            parser.error("--nginx must point to a file: {}".format(args.nginx))
+        args.nginx = args.nginx.resolve()
+    else:
+        args.httpd = args.httpd.resolve()
     if args.hide_openssl3:
         args.hide_openssl3 = args.hide_openssl3.absolute()
         if sys.platform != "darwin" or args.abi != "4" or not args.hide_openssl3.is_symlink():
