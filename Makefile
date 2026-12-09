@@ -227,6 +227,12 @@ build:
 	$(MKDIR) $(OBJDIR)$(PS)source$(PS)varnish
 	$(MKDIR) $(OBJDIR)$(PS)source$(PS)varnish3
 
+# CodeQL traces only the subsequent agent build. The legacy HTTP parser is
+# vendored under source/ until it is replaced by the separate llhttp directory.
+.PHONY: codeql-dependencies
+codeql-dependencies: $(filter-out $(OBJDIR)/source/%,$(OUT_OBJS)) \
+	  $(filter $(OBJDIR)/source/http_parser.$(OBJ),$(OUT_OBJS))
+
 ifneq ($(filter Linux Darwin SunOS,$(OS_ARCH)),)
 PYTHON ?= python3
 .PHONY: check
