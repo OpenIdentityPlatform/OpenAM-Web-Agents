@@ -185,6 +185,51 @@ static struct mem_chunk *get_free_chunk_for_size(struct mem_pool *pool, uint64_t
     return NULL;
 }
 
+#ifndef _WIN32
+static int inherited_segments;
+
+void am_shm_use_inherited(void) {
+    inherited_segments = 1;
+}
+
+int am_shm_open_segment(const char *name, am_bool_t *opened) {
+    int fd;
+    *opened = AM_FALSE;
+    if (inherited_segments) {
+        static unsigned int serial;
+        char transient[32];
+        int i;
+        /* Open and unlink before publishing the descriptor. Only processes
+         * which inherit this mapping can see its data or its resize mutex. */
+        for (i = 0; i < 32; i++) {
+            snprintf(transient, sizeof(transient), "/am-%x-%x", (unsigned int)getpid(),
+                    __sync_add_and_fetch(&serial, 1));
+            fd = shm_open(transient, O_RDWR | O_CREAT | O_EXCL, 0600);
+            if (fd < 0 && errno == EEXIST) continue;
+            if (fd >= 0 && shm_unlink(transient) != 0) {
+                int error = errno;
+                close(fd);
+                errno = error;
+                return -1;
+            }
+            return fd;
+        }
+        errno = EEXIST;
+        return -1;
+    }
+    fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+    if (fd < 0 && errno == EEXIST) {
+        fd = shm_open(name, O_RDWR, 0666);
+        if (fd >= 0) *opened = AM_TRUE;
+    }
+    return fd;
+}
+
+void am_shm_unlink_segment(const char *name) {
+    if (!inherited_segments) shm_unlink(name);
+}
+#endif
+
 char *get_global_name(const char *name, int id) {
     static AM_THREAD_LOCAL char out[AM_PATH_SIZE];
     snprintf(out, sizeof(out), "%s_%d", name, id);
@@ -450,7 +495,7 @@ void am_shm_shutdown(am_shm_t *am) {
         close(am->fd);
     }
     if (open == 0) {
-        shm_unlink(am->name[1]);
+        am_shm_unlink_segment(am->name[1]);
         munmap(am->lock, sizeof (pthread_mutex_t));
         munmap(am->global_size, sizeof (uint64_t));
     }
@@ -539,7 +584,7 @@ static uint64_t am_shm_max_pool_size() {
 }
 
 #ifdef _WIN32
-static DWORD open_windows_pool(am_shm_t *shm, uint64_t *size, char *opened, void **area) {
+static DWORD open_windows_pool(am_shm_t *shm, uint64_t *size, am_bool_t *opened, void **area) {
     am_win_access_t access;
     am_win_security_t mutex_security = {0};
     am_win_security_t file_security = {0};
@@ -672,7 +717,7 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
     static const char *thisfunc = "am_shm_create():";
     struct mem_pool *pool = NULL;
     uint64_t size, max_size, sys_size, disk_size;
-    char opened = AM_FALSE;
+    am_bool_t opened = AM_FALSE;
     void *area = NULL;
     am_shm_t *ret = NULL;
 #ifdef _WIN32
@@ -834,11 +879,7 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
 
     am_shm_lock(ret);
 
-    ret->fd = shm_open(ret->name[1], O_CREAT | O_EXCL | O_RDWR, 0666);
-    if (ret->fd == -1 && errno == EEXIST) {
-        ret->fd = shm_open(ret->name[1], O_RDWR, 0666);
-        opened = AM_TRUE;
-    }
+    ret->fd = am_shm_open_segment(ret->name[1], &opened);
     if (ret->fd == -1) {
         error = errno;
         am_shm_unlock(ret);
@@ -849,10 +890,11 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
         return NULL;
     }
     if (opened) {
-        /* reset FD_CLOEXEC */
-        fdflags = fcntl(ret->fd, F_GETFD);
-        fdflags &= ~FD_CLOEXEC;
-        fcntl(ret->fd, F_SETFD, fdflags);
+        if (!inherited_segments) {
+            fdflags = fcntl(ret->fd, F_GETFD);
+            fdflags &= ~FD_CLOEXEC;
+            fcntl(ret->fd, F_SETFD, fdflags);
+        }
         /* try with just a header */
         area = mmap(NULL, SIZEOF_mem_pool, PROT_READ | PROT_WRITE, MAP_SHARED, ret->fd, 0);
         if (area == MAP_FAILED) {
@@ -873,10 +915,11 @@ am_shm_t *am_shm_create(const char *name, uint64_t usize, int use_new_initialise
             return ret;
         }
     } else {
-        /* reset FD_CLOEXEC */
-        fdflags = fcntl(ret->fd, F_GETFD);
-        fdflags &= ~FD_CLOEXEC;
-        fcntl(ret->fd, F_SETFD, fdflags);
+        if (!inherited_segments) {
+            fdflags = fcntl(ret->fd, F_GETFD);
+            fdflags &= ~FD_CLOEXEC;
+            fcntl(ret->fd, F_SETFD, fdflags);
+        }
         if (ftruncate(ret->fd, size) == -1) {
             ret->error = errno;
             am_shm_unlock(ret);

@@ -92,7 +92,7 @@ varnish3:
 	
 agentadmin: $(OUT_OBJS) $(ADMIN_OUT_OBJS)
 	@$(ECHO) "[*** Creating "$@" binary ***]"
-	${CC} $(LDFLAGS) $(OUT_OBJS) $(ADMIN_OUT_OBJS) $(LDLIBS) -o build/agentadmin
+	${CC} $(LDFLAGS) $(OUT_OBJS) $(ADMIN_OUT_OBJS) $(LDLIBS) -o $(OBJDIR)/agentadmin
 
 tests: CFLAGS += $(COMPILEFLAG)DUNIT_TEST
 tests: clean build version test_includes $(OUT_OBJS) $(TEST_OBJECTS) 

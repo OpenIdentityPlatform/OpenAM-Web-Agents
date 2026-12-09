@@ -24,7 +24,7 @@
 /*
  * Session and Policy response attribute cache
  * ===============================================================
- * key: 'token value'
+ * key: 'instance id:token value'
  * 
  * Policy Change event cache
  * ===============================================================
@@ -32,7 +32,7 @@
  * 
  * PDP cache:
  * ===============================================================
- * key: 'uuid value'
+ * key: 'instance id:uuid value'
  * 
  */
 
@@ -112,6 +112,23 @@ static int key_equality(void *a, void *b) {
 
 }
 
+/* A token or PDP key belongs to the profile that created the entry. */
+static uint32_t write_instance_key(struct cache_object_ctx *ctx, unsigned long instance,
+        const char *key) {
+    char *scoped_key = NULL;
+    uint32_t hash;
+
+    if (am_asprintf(&scoped_key, "%lu:%s", instance, key) < 0) {
+        ctx->error = AM_ENOMEM;
+        return 0;
+    }
+
+    cache_object_write_key(ctx, scoped_key);
+    hash = am_hash(scoped_key);
+    free(scoped_key);
+    return hash;
+}
+
 /*
  * delete cache entry. 
  *
@@ -122,10 +139,10 @@ int am_remove_cache_entry(unsigned long instance, const char *key) {
 
     int                                  status = AM_SUCCESS;
 
-    uint32_t                             hash = am_hash(key);
+    uint32_t                             hash;
 
     cache_object_ctx_init(&ctx);
-    cache_object_write_key(&ctx, (char *)key);
+    hash = write_instance_key(&ctx, instance, key);
 
     if (ctx.error) {
         status = ctx.error;
@@ -142,24 +159,27 @@ int am_remove_cache_entry(unsigned long instance, const char *key) {
  * get (readlocked) memory in shared cache
  *
  */
-static int cache_fetch_readable(uint32_t hash, char *key, void **data_addr, uint32_t *sz_addr) {
+static int cache_fetch_readable(uint32_t hash, struct cache_object_ctx *key,
+        void **data_addr, uint32_t *sz_addr) {
+    if (key->error) {
+        return key->error;
+    }
+    if (cache_get_readlocked_ptr(hash, data_addr, sz_addr, key->data, time(NULL), key_equality)) {
+        return AM_NOT_FOUND;
+    }
+    return AM_SUCCESS;
+}
 
-    struct cache_object_ctx              ctx;
-
-    int                                  status = 0;
+static int cache_fetch_instance_readable(unsigned long instance, const char *key,
+        uint32_t *hash, void **data_addr, uint32_t *sz_addr) {
+    struct cache_object_ctx ctx;
+    int status;
 
     cache_object_ctx_init(&ctx);
-    cache_object_write_key(&ctx, key);
-
-    if (ctx.error) {
-        status = ctx.error;
-    } else if (cache_get_readlocked_ptr(hash, data_addr, sz_addr, ctx.data, time(NULL), key_equality)) {
-        status = AM_NOT_FOUND;
-    }
-
+    *hash = write_instance_key(&ctx, instance, key);
+    status = cache_fetch_readable(*hash, &ctx, data_addr, sz_addr);
     cache_object_ctx_destroy(&ctx);
     return status;
-
 }
 
 /*
@@ -178,7 +198,11 @@ int am_check_policy_cache_epoch(uint64_t policy_created) {
 
     uint64_t                             epoch_start;
 
-    if (( status = cache_fetch_readable(hash, (char *)AM_POLICY_CHANGE_KEY, &shm_data, &shm_data_sz) )) {
+    cache_object_ctx_init(&ctx);
+    cache_object_write_key(&ctx, (char *)AM_POLICY_CHANGE_KEY);
+    status = cache_fetch_readable(hash, &ctx, &shm_data, &shm_data_sz);
+    cache_object_ctx_destroy(&ctx);
+    if (status) {
         if (status == AM_NOT_FOUND) {
             return AM_SUCCESS;                                                        /* no epoch set */
         }
@@ -243,13 +267,14 @@ int am_get_pdp_cache_entry(am_request_t *request, const char *key, char **url, c
     struct cache_object_ctx              ctx;
     int                                  status;
 
-    uint32_t                             hash = am_hash(key);
+    uint32_t                             hash;
 
     void                                *shm_data;                                    /* pointer into hash table */
     uint32_t                             shm_data_sz;
 
-    if (cache_fetch_readable(hash, (char *)key, &shm_data, &shm_data_sz)) {
-        return AM_NOT_FOUND;
+    status = cache_fetch_instance_readable(request->instance_id, key, &hash, &shm_data, &shm_data_sz);
+    if (status != AM_SUCCESS) {
+        return status;
     }
 
     cache_object_ctx_init_data(&ctx, shm_data, (size_t)shm_data_sz);
@@ -274,12 +299,12 @@ int am_add_pdp_cache_entry(am_request_t *request, const char *key, const char *u
     struct cache_object_ctx              ctx;
     int                                  status;
 
-    uint32_t                             hash = am_hash(key);
+    uint32_t                             hash;
 
     int64_t                              expires = time(NULL) + request->conf->pdp_cache_valid;
 
     cache_object_ctx_init(&ctx);
-    cache_object_write_key(&ctx, (char *)key);
+    hash = write_instance_key(&ctx, request->instance_id, key);
     am_pdp_entry_serialise(&ctx, url, file, content_type, method);
 
     if (ctx.error) {
@@ -323,7 +348,7 @@ static int get_session_ttl(am_request_t *request, struct am_namevalue *session) 
  */
 int am_get_session_policy_cache_entry(am_request_t *request, const char *key, struct am_policy_result **policy, struct am_namevalue **session, uint64_t *ts) {
 
-    uint32_t                             hash = am_hash(key);
+    uint32_t                             hash;
 
     struct cache_object_ctx              ctx;
     int                                  status;
@@ -331,8 +356,9 @@ int am_get_session_policy_cache_entry(am_request_t *request, const char *key, st
     void                                *shm_data;                                    /* pointer into hash table */
     uint32_t                             shm_data_sz;
 
-    if (cache_fetch_readable(hash, (char *)key, &shm_data, &shm_data_sz)) {
-        return AM_NOT_FOUND;
+    status = cache_fetch_instance_readable(request->instance_id, key, &hash, &shm_data, &shm_data_sz);
+    if (status != AM_SUCCESS) {
+        return status;
     }
 
     cache_object_ctx_init_data(&ctx, shm_data, (size_t)shm_data_sz);
@@ -357,7 +383,7 @@ int am_add_session_policy_cache_entry(am_request_t *request, const char *key, st
 
     int                                  status;
 
-    uint32_t                             hash = am_hash(key);
+    uint32_t                             hash;
 
     struct am_policy_result             *merged = policy;
 
@@ -366,19 +392,25 @@ int am_add_session_policy_cache_entry(am_request_t *request, const char *key, st
     void                                *shm_data;                                    /* pointer into hash table */
     uint32_t                             shm_data_sz;
 
-    if (cache_fetch_readable(hash, (char *)key, &shm_data, &shm_data_sz) == 0) {
+    struct cache_object_ctx              cached_ctx;
+
+    cache_object_ctx_init(&ctx);
+    hash = write_instance_key(&ctx, request->instance_id, key);
+    status = cache_fetch_readable(hash, &ctx, &shm_data, &shm_data_sz);
+    if (status == AM_SUCCESS) {
         struct am_policy_result         *cached;
 
-        cache_object_ctx_init_data(&ctx, shm_data, (size_t)shm_data_sz);
-        cache_object_skip_key(&ctx);
-        cached = am_policy_result_deserialise(&ctx);                                  /* read cached policy */
+        cache_object_ctx_init_data(&cached_ctx, shm_data, (size_t)shm_data_sz);
+        cache_object_skip_key(&cached_ctx);
+        cached = am_policy_result_deserialise(&cached_ctx);                            /* read cached policy */
 
         cache_release_readlocked_ptr(hash);
 
-        status = ctx.error;
-        cache_object_ctx_destroy(&ctx);
+        status = cached_ctx.error;
+        cache_object_ctx_destroy(&cached_ctx);
 
         if (status) {
+            cache_object_ctx_destroy(&ctx);
             return status;                                                            /* serialisation problem */
         }
 
@@ -402,12 +434,13 @@ int am_add_session_policy_cache_entry(am_request_t *request, const char *key, st
 
             cached = next;
         }
+    } else if (status != AM_NOT_FOUND) {
+        cache_object_ctx_destroy(&ctx);
+        return status;
     }
 
     int                                  ttl = get_session_ttl(request, session);
 
-    cache_object_ctx_init(&ctx);
-    cache_object_write_key(&ctx, (char *)key);
     am_policy_result_serialise(&ctx, merged);
     am_name_value_serialise(&ctx, session);
 

@@ -22,6 +22,10 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    outputs:
+      nginx-version:
+        description: nginx OSS stable version used for the nginx ZIPs
+        value: ${{ jobs.prepare-nginx-sources.outputs.version }}
     inputs:
       ref:
         description: Commit to build
@@ -123,6 +127,115 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  prepare-nginx-sources:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Restore the nginx sources on a retry
+        id: restore
+        if: github.run_attempt > 1
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: nginx-sources
+          path: ${{ runner.temp }}/nginx-sources
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - name: Require the original nginx sources after successful preparation
+        if: github.run_attempt > 1 && steps.restore.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          completed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "success" and (.name | endswith("prepare-nginx-sources"))) | .id')
+          if [ -n "$completed" ]; then
+            echo "::error::This run already resolved nginx stable. Its verified source artifact is unavailable. Start a new run to resolve a new version."
+            exit 1
+          fi
+      - name: Prepare the signed nginx stable source
+        id: prepare
+        run: |
+          python3 ci/test_nginx_sources.py
+          version=$(python3 ci/nginx_sources.py prepare "$RUNNER_TEMP/nginx-sources")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: steps.restore.outcome != 'success'
+        with:
+          name: nginx-sources
+          path: ${{ runner.temp }}/nginx-sources/
+          compression-level: 0
+          if-no-files-found: error
+          # Keep the source selection for the entire Actions rerun window.
+          retention-days: 30
+
+  nginx:
+    needs: prepare-nginx-sources
+    name: nginx / ${{ matrix.platform.runner }} / ${{ matrix.platform.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - {runner: ubuntu-latest, arch: x64, docker: linux/amd64}
+          - {runner: ubuntu-24.04, arch: x86, docker: linux/386}
+          - {runner: ubuntu-26.04-arm, arch: arm64, docker: linux/arm64}
+          - {runner: macos-26-intel, arch: x64}
+          - {runner: macos-latest, arch: arm64}
+    runs-on: ${{ matrix.platform.runner }}
+    env:
+      ARCH: ${{ matrix.platform.arch }}
+      NGINX_VERSION: ${{ needs.prepare-nginx-sources.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: nginx-sources
+          path: nginx-sources
+      - name: Build nginx ZIP, run unit tests and verify glibc compatibility
+        if: runner.os == 'Linux'
+        env:
+          PLATFORM: ${{ matrix.platform.docker }}
+        run: |
+          docker build --platform "$PLATFORM" --target glibc -t nginx-agent-builder -f ci/Dockerfile.apache ci
+          docker run --rm --shm-size=2g --user "$(id -u):$(id -g)" --platform "$PLATFORM" -v "$PWD:/src" \
+            -e WEB_AGENT_NGINX_SOURCES=/src/nginx-sources -e NGINX_VERSION nginx-agent-builder ci/build-nginx.sh "$ARCH"
+      - name: Test the packaged nginx module over HTTPS with distribution OpenSSL runtimes
+        if: runner.os == 'Linux' && matrix.platform.arch != 'x86'
+        run: ci/linux/test-package-https.sh build/NGINX_*_Linux_*.zip build/nginx/objs/nginx
+      - name: Prepare the Homebrew OpenSSL 4 fallback on macOS Intel
+        if: runner.os == 'macOS' && matrix.platform.arch == 'x64'
+        run: |
+          if brew list --formula --versions openssl@4 >/dev/null; then
+            brew unlink openssl@4
+          else
+            brew install --quiet --skip-link openssl@4
+          fi
+      - name: Build ZIP, run unit tests and test packaged HTTPS on macOS
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+          WEB_AGENT_NGINX_SOURCES: ${{ github.workspace }}/nginx-sources
+          WEB_AGENT_TEST_OPENSSL4_FALLBACK: ${{ matrix.platform.arch == 'x64' }}
+        run: |
+          brew list openssl@3 >/dev/null || brew install openssl@3
+          ci/build-nginx.sh "$ARCH"
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/NGINX_*.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 5
+
   varnish:
     name: ${{ matrix.target }} / Linux x64
     runs-on: ubuntu-latest
@@ -185,3 +298,18 @@ jobs:
       target: ${{ matrix.target }}
       arch: ${{ matrix.arch }}
       sources-artifact: apache-sources
+
+  nginx-solaris:
+    needs: prepare-nginx-sources
+    name: nginx (Solaris 11.4 ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
+    uses: ./.github/workflows/solaris.yml
+    with:
+      ref: ${{ inputs.ref }}
+      target: nginx
+      arch: ${{ matrix.arch }}
+      sources-artifact: nginx-sources
+      nginx-version: ${{ needs.prepare-nginx-sources.outputs.version }}

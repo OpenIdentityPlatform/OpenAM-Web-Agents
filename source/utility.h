@@ -210,6 +210,14 @@ uint32_t prev_pow_2(uint32_t v);
 uint64_t get_total_system_memory();
 uint64_t get_disk_free_space(const char *vol, uint64_t *);
 uint64_t get_log_buffer_size();
+#ifndef _WIN32
+/* For servers whose workers inherit all shared state through fork. */
+void am_shm_use_inherited(void);
+int am_configuration_init_inherited(int id);
+void am_worker_pool_drain(void);
+int am_shm_open_segment(const char *name, am_bool_t *opened);
+void am_shm_unlink_segment(const char *name);
+#endif
 void am_shm_unlock(am_shm_t *);
 int am_shm_lock(am_shm_t *);
 int am_shm_lock_timeout(am_shm_t *am, int timeout_msec);
@@ -315,9 +323,9 @@ void am_url_validator_publish(const struct url_validator_worker_data *worker,
 void am_url_validator_release(const struct url_validator_worker_data *worker);
 #ifdef _WIN32
 int am_url_validator_begin_probe(const struct url_validator_worker_data *worker);
-void am_url_validator_stop(void);
 void am_url_validator_release_instances(void);
 #endif
+void am_url_validator_stop(void);
 void am_url_validator_shutdown();
 
 int am_scope_to_num(const char *scope);

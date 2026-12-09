@@ -14,7 +14,7 @@
 # Copyright 2026 3A Systems, LLC.
 #
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS glibc
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl file git libarchive-tools perl python3 unzip \
     && rm -rf /var/lib/apt/lists/*
@@ -22,8 +22,10 @@ COPY linux/prepare-sysroot.py linux/glibc-packages.tsv linux/target-gcc /opt/web
 RUN python3 /opt/webagent-ci/prepare-sysroot.py
 ENV WEBAGENT_GLIBC_ROOT=/opt/webagent-glibc
 ENV PATH="/opt/webagent-glibc/bin:${PATH}"
+WORKDIR /src
+
+FROM glibc AS apache
 COPY linux/prepare-server-deps.sh /opt/webagent-ci/
 RUN sh /opt/webagent-ci/prepare-server-deps.sh apache
 RUN { sha256sum /opt/webagent-ci/* && /usr/bin/gcc -dumpmachine && \
         dpkg-query -W "gcc-$(/usr/bin/gcc -dumpversion)" binutils; } > /opt/webagent-glibc/toolchain-id
-WORKDIR /src
