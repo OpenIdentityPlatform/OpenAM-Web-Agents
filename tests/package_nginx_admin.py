@@ -158,9 +158,13 @@ def check_package(archive, nginx, root):
     assert not second.parent.parent.exists()
     assert "No agent configuration exists." in run(admin, "--l")
 
-    long_package = package_root.rename(package_root.with_name(package_root.name + "x"))
+    # A moved package can make the executable path unavailable in Solaris procfs.
+    long_package = package_root.with_name(package_root.name + "x")
+    with zipfile.ZipFile(archive) as package:
+        package.extractall(long_package)
     long_agent = long_package / agent_path
     long_admin = long_agent / "bin" / "agentadmin"
+    long_admin.chmod(0o700)
     long_config = long_agent / first_path
     assert len(os.fsencode(long_config)) == 256
     error = run(long_admin, "--s", nginx_conf, *options, successful=False)
