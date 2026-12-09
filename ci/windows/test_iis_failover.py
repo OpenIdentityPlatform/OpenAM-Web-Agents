@@ -115,9 +115,19 @@ def grant_pool_read_access(path, pool, created_at):
     remaining = POOL_SID_TIMEOUT_SECONDS
     deadline = time.monotonic() + remaining
     attempts = 0
+    result = None
     while True:
         attempts += 1
-        result = subprocess.run(args, capture_output=True, text=True, timeout=remaining)
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            elapsed = time.monotonic() - created_at
+            message = (f"icacls timed out granting {account} access to {path} "
+                       f"{elapsed:.2f}s after pool creation ({attempts} attempts)")
+            if result is not None:
+                message += (f"\nPrevious icacls attempt returned {result.returncode}\n"
+                            f"{result.stdout}{result.stderr}")
+            raise RuntimeError(message) from exc
         if result.returncode == 0:
             if attempts > 1:
                 elapsed = time.monotonic() - created_at
