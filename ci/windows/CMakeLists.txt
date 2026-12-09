@@ -44,11 +44,12 @@ list(REMOVE_ITEM core ${admin})
 file(GLOB pcre2 "${repo}/pcre2/*.c")
 set_source_files_properties(${pcre2} PROPERTIES COMPILE_DEFINITIONS HAVE_CONFIG_H)
 file(GLOB zlib "${repo}/zlib/*.c")
-add_library(agent_core OBJECT ${core} ${pcre2} ${expat} ${zlib})
+file(GLOB llhttp "${repo}/llhttp/*.c")
+add_library(agent_core OBJECT ${core} ${pcre2} ${expat} ${zlib} ${llhttp})
 target_compile_definitions(agent_core PUBLIC ZLIB_WINAPI AM_BINARY_LICENSE PCRE2_CODE_UNIT_WIDTH=8 PCRE2_STATIC
     "$<$<CONFIG:Debug>:DEBUG>")
 target_include_directories(agent_core PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${repo}/source" "${repo}/pcre2"
-    "${repo}/expat" "${repo}/zlib")
+    "${repo}/expat" "${repo}/zlib" "${repo}/llhttp")
 target_link_libraries(agent_core INTERFACE kernel32 user32 ws2_32 crypt32 advapi32 shlwapi shell32 secur32)
 
 # The generated header lives with the build, including when both IIS ABIs are built.

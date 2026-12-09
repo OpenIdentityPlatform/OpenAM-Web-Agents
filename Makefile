@@ -75,6 +75,7 @@ endif
 PS=$(strip $(PATHSEP))
 
 CFLAGS := $(COMPILEFLAG)I.$(PS)source $(COMPILEFLAG)I.$(PS)zlib $(COMPILEFLAG)I.$(PS)expat $(COMPILEFLAG)I.$(PS)pcre2 \
+	  $(COMPILEFLAG)I.$(PS)llhttp \
 	  $(COMPILEFLAG)DPCRE2_CODE_UNIT_WIDTH=8 $(COMPILEFLAG)DPCRE2_STATIC $(COMPILEFLAG)DAM_BINARY_LICENSE
 OBJDIR := build
 
@@ -96,7 +97,8 @@ else ifeq ($(OS_ARCH), Darwin)
 else
  EXPAT_SOURCES += expat/random_dev_urandom.c
 endif
-SOURCES := $(filter-out $(ADMIN_SOURCES), $(wildcard source/*.c)) $(EXPAT_SOURCES) $(PCRE2_SOURCES) $(wildcard zlib/*.c)
+SOURCES := $(filter-out $(ADMIN_SOURCES), $(wildcard source/*.c)) $(EXPAT_SOURCES) $(PCRE2_SOURCES) $(wildcard zlib/*.c) \
+	  $(wildcard llhttp/*.c)
 OBJECTS := $(SOURCES:.c=.$(OBJ))
 PCRE2_OBJECTS := $(PCRE2_SOURCES:.c=.$(OBJ))
 OUT_OBJS := $(addprefix $(OBJDIR)/,$(OBJECTS))
@@ -208,6 +210,7 @@ all: apachezip
 build:
 	$(MKDIR) $(OBJDIR)$(PS)expat
 	$(MKDIR) $(OBJDIR)$(PS)pcre2
+	$(MKDIR) $(OBJDIR)$(PS)llhttp
 	$(MKDIR) $(OBJDIR)$(PS)zlib
 	$(MKDIR) $(OBJDIR)$(PS)cmocka
 	$(MKDIR) $(OBJDIR)$(PS)tests
@@ -215,6 +218,7 @@ build:
 	$(MKDIR) $(OBJDIR)$(PS)64
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)expat
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)pcre2
+	$(MKDIR) $(OBJDIR)$(PS)64$(PS)llhttp
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)zlib
 	$(MKDIR) $(OBJDIR)$(PS)64$(PS)source
 	$(MKDIR) $(OBJDIR)$(PS)source$(PS)apache

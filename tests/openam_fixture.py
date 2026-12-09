@@ -52,6 +52,23 @@ def login_exchange(password):
 class OpenAMHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def send_chunked_after_continue(self, body):
+        self.send_response_only(100)
+        self.end_headers()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/xml; charset=UTF-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Trailer", "X-Test-Trailer")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+
+        if self.command != "HEAD":
+            split = len(body) // 2
+            for chunk in (body[:split], body[split:]):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+            self.wfile.write(b"0\r\nX-Test-Trailer: done\r\n\r\n")
+
     def handle_receive_test(self):
         prefix = "/am/receive/"
         if not self.path.startswith(prefix):
@@ -66,6 +83,22 @@ class OpenAMHandler(BaseHTTPRequestHandler):
                 self.rfile.read(1)
             except socket.timeout:
                 self.server.failed = True
+        elif outcome in ("headers-at-limit", "headers-over-limit", "header-name-over-limit"):
+            body = b"<Response/>"
+            start = (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                     + str(len(body)).encode("ascii") + b"\r\nX-Padding")
+            if outcome == "header-name-over-limit":
+                end = b": value\r\n\r\n"
+                excess = len(end) + 1  # Cross the limit before the field name ends.
+            else:
+                start += b": "
+                end = b"\r\n\r\n"
+                excess = int(outcome == "headers-over-limit")
+            padding = 80 * 1024 + excess - len(start) - len(end)
+            headers = start + b"x" * padding + end
+            self.wfile.write(headers + (b"" if self.command == "HEAD" else body))
+        elif outcome == "chunked-after-continue":
+            self.send_chunked_after_continue(b"<Response/>")
         elif outcome in ("complete", "close-delimited", "unavailable"):
             body = b"<Response/>"
             self.send_response(503 if outcome == "unavailable" else 200)
@@ -85,6 +118,13 @@ class OpenAMHandler(BaseHTTPRequestHandler):
         elif outcome != "eof":
             self.send_error(404)
         return True
+
+    def do_CONNECT(self):
+        if self.path != "127.0.0.1:%d" % self.server.server_port:
+            self.send_error(400)
+            return
+        self.send_response_only(200, "OK")
+        self.end_headers()
 
     def do_HEAD(self):
         if self.handle_receive_test():
@@ -122,6 +162,10 @@ class OpenAMHandler(BaseHTTPRequestHandler):
         server.step += 1
         body = ('<ResponseSet vers="1.0" svcid="%s" reqid="%s"><Response><![CDATA[%s]]>'
                 '</Response></ResponseSet>' % (service, packet.get("reqid"), response)).encode("ascii")
+        if service == "Session":
+            self.send_chunked_after_continue(body)
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", "text/xml; charset=UTF-8")
         self.send_header("Content-Length", str(len(body)))
