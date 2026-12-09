@@ -40,8 +40,9 @@
 #define APACHE_DEFAULT_CONF_FILE "/opt/apache/conf/httpd.conf"
 #define VARNISH_DEFAULT_VMODS_DIR "/usr/lib64/varnish/vmods"
 #define NGINX_MODULE_PATH "../lib/openam_ngx_auth_module.so"
-#define NGINX_AGENT_CONF_SUFFIX "/config/agent.conf"
 #endif
+
+#define AGENT_CONF_SUFFIX FILE_PATH_SEP"config"FILE_PATH_SEP"agent.conf"
 
 #ifdef AM_BINARY_LICENSE
 #define LICENSE_FILE ".."FILE_PATH_SEP"legal"FILE_PATH_SEP"CDDLv1.0.txt"
@@ -695,6 +696,25 @@ static am_bool_t nginx_configuration_path(const char *path, char *resolved) {
     return valid;
 }
 
+static int resolve_nginx_instance_directory(const char *path, char **resolved) {
+    *resolved = realpath(path, NULL);
+    if (*resolved == NULL) {
+        fprintf(stderr, "\nCould not resolve the nginx agent instance directory %s (%s).\n",
+                path, strerror(errno));
+        return AM_FILE_ERROR;
+    }
+    if (strlen(*resolved) + sizeof (AGENT_CONF_SUFFIX) > AM_BOOTSTRAP_PATH_SIZE) {
+        fprintf(stderr, "\nThe nginx agent bootstrap path exceeds %u bytes. Use a shorter installation path.\n",
+                (unsigned) AM_BOOTSTRAP_PATH_SIZE - 1);
+        return AM_EINVAL;
+    }
+    if (!nginx_path_valid(*resolved) || strchr(*resolved, '\\') != NULL) {
+        fprintf(stderr, "\nThe nginx agent instance directory cannot contain control characters or backslashes.\n");
+        return AM_EINVAL;
+    }
+    return AM_SUCCESS;
+}
+
 static void print_nginx_directive(const char *directive, const char *path, const char *suffix) {
     fprintf(stdout, "    %s \"", directive);
     for (; *path; path++) {
@@ -1012,6 +1032,8 @@ static int create_agent_instance(int status,
     am_bool_t registered = AM_FALSE;
     char* created_name_path = NULL;
     char* created_name_simple = NULL;
+    char *resolved_instance_path = NULL;
+    const char *configuration_directory;
     
     char* agent_conf_template = NULL;
     size_t agent_conf_template_sz = 0;
@@ -1033,6 +1055,15 @@ static int create_agent_instance(int status,
     }
 
     install_log("agent instance configuration directories created");
+    configuration_directory = created_name_path;
+    rv = AM_SUCCESS;
+#ifndef _WIN32
+    if (instance_type == AM_I_NGINX) {
+        rv = resolve_nginx_instance_directory(created_name_path, &resolved_instance_path);
+        configuration_directory = resolved_instance_path;
+    }
+#endif
+    if (rv != AM_SUCCESS) goto cleanup;
     
     /* create agent configuration file (from a template) */
     agent_conf_template = load_file(config_template, &agent_conf_template_sz);
@@ -1041,11 +1072,9 @@ static int create_agent_instance(int status,
         char* audit_log_path = NULL;
         char* conf_file_path = NULL;
 
-        rv = AM_SUCCESS;
-
-        am_asprintf(&conf_file_path, "%s"FILE_PATH_SEP"config"FILE_PATH_SEP"agent.conf", created_name_path);
-        am_asprintf(&log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"debug"FILE_PATH_SEP, created_name_path);
-        am_asprintf(&audit_log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"audit"FILE_PATH_SEP, created_name_path);
+        am_asprintf(&conf_file_path, "%s"AGENT_CONF_SUFFIX, configuration_directory);
+        am_asprintf(&log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"debug"FILE_PATH_SEP, configuration_directory);
+        am_asprintf(&audit_log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"audit"FILE_PATH_SEP, configuration_directory);
 
         do {
             struct url u;
@@ -1378,7 +1407,7 @@ static int create_agent_instance(int status,
     }
 
     if (rv == AM_SUCCESS) {
-        rv = append_instance_configuration(created_name_simple, created_name_path, web_conf_path);
+        rv = append_instance_configuration(created_name_simple, configuration_directory, web_conf_path);
         if (rv == AM_SUCCESS) {
             registered = AM_TRUE;
             install_log("agent instance configuration updated");
@@ -1397,7 +1426,7 @@ static int create_agent_instance(int status,
                 print_nginx_directive("load_module", app_path, NGINX_MODULE_PATH);
                 fprintf(stdout, "\nAdd these directives in the http, server or location block to protect:\n"
                         "    openam_agent on;\n");
-                print_nginx_directive("openam_agent_configuration", created_name_path, NGINX_AGENT_CONF_SUFFIX);
+                print_nginx_directive("openam_agent_configuration", configuration_directory, AGENT_CONF_SUFFIX);
                 fprintf(stdout, "\nGive the nginx worker access to read agent.conf and write to the instance logs\n"
                         "and the package log directory. Test the configuration with nginx -t and reload nginx.\n");
             }
@@ -1543,6 +1572,7 @@ static int create_agent_instance(int status,
         }
     }
 
+cleanup:
     /* Keep the inventory entry available for a retry if directory removal fails. */
     if (rv != AM_SUCCESS) {
         install_log("cleaning up agent configuration and directory %s", created_name_path);
@@ -1551,7 +1581,7 @@ static int create_agent_instance(int status,
         }
     }
 
-    AM_FREE(created_name_path, created_name_simple);
+    AM_FREE(created_name_path, created_name_simple, resolved_instance_path);
     fclose(lock);
     return rv;
 }
@@ -2817,7 +2847,7 @@ static void remove_instance(int argc, char **argv) {
                 {
                     char *input;
                     fprintf(stdout, "\nRemove this directive from %s and its included files:\n", e->web);
-                    print_nginx_directive("openam_agent_configuration", e->path, NGINX_AGENT_CONF_SUFFIX);
+                    print_nginx_directive("openam_agent_configuration", e->path, AGENT_CONF_SUFFIX);
                     fprintf(stdout, "Remove or disable the associated openam_agent directives.\n");
                     fprintf(stdout, "\nWhen no other instance uses the module, remove its load directive:\n");
                     print_nginx_directive("load_module", app_path, NGINX_MODULE_PATH);

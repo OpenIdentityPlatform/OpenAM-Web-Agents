@@ -137,7 +137,7 @@ if [ "$platform" != SunOS ]; then
 fi
 "$make_cmd" "$@" check
 "$python" tests/package_archive.py "$dir/bin/agentadmin"
-"$python" tests/package_nginx_admin.py "$zip"
+"$python" tests/package_nginx_admin.py "$zip" "$nginx"
 "$python" tests/package_nginx.py "$nginx" "$dir"
 
 if [ "$platform" = Darwin ]; then

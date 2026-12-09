@@ -1215,8 +1215,9 @@ int am_agent_logout(unsigned long instance_id, const char *openam, const char *t
 
     if (status == AM_SUCCESS) {
         status = am_net_sync_recv(conn, AM_NET_POOL_TIMEOUT);
-        if (status == AM_SUCCESS && conn->http_status >= 500 && conn->http_status < 600) {
-            status = AM_ERROR;
+        if (status == AM_SUCCESS) {
+            status = conn->http_status >= 200 && conn->http_status < 300
+                    ? parse_exception(req_data->data, NULL, token) : AM_ERROR;
         }
     } else {
         AM_LOG_DEBUG(instance_id, "%s closing connection after failure", thisfunc);

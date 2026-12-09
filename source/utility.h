@@ -351,15 +351,16 @@ am_config_t *am_parse_config_xml(unsigned long instance_id, const char *xml, siz
 
 int am_get_pdp_cache_entry(am_request_t *r, const char *key, char **url, char **file, char **content_type, int *method);
 int am_add_pdp_cache_entry(am_request_t *r, const char *key, const char *url, const char *file, const char *content_type, int method);
+int am_remove_pdp_cache_entry(unsigned long instance_id, const char *key);
 int am_add_session_policy_cache_entry(am_request_t *request, const char *key,
         struct am_policy_result *policy, struct am_namevalue *session);
 int am_get_session_policy_cache_entry(am_request_t *request, const char *key,
         struct am_policy_result **policy, struct am_namevalue **session, uint64_t *ts);
+int am_remove_session_policy_cache_entry(unsigned long instance_id, const char *key);
+void am_invalidate_session_cache_entries(const char *token);
 
 int am_get_cache_entry(unsigned long instance_id, int valid, const char *key);
 int am_add_cache_entry(unsigned long instance_id, const char *key);
-
-int am_remove_cache_entry(unsigned long instance_id, const char *key);
 
 void* mem2cpy(void* dest, const void* source1, size_t size1, const void* source2, size_t size2);
 void* mem3cpy(void* dest, const void* source1, size_t size1, const void* source2, size_t size2, const void* source3, size_t size3);

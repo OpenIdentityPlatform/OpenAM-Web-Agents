@@ -18,6 +18,7 @@
 
 from http.server import HTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -40,10 +41,11 @@ def run(admin, *args, input="", successful=True):
     return result.stdout + result.stderr
 
 
-def check_installation(output, module, config):
+def check_installation(output, module, config, nginx, root):
     # The package extraction path contains a literal quote to test nginx escaping.
     lines = {line.strip() for line in output.splitlines()}
     assert "openam_agent on;" in lines
+    directives = {}
     for directive, path in (
         ("load_module", module),
         ("openam_agent_configuration", config),
@@ -53,8 +55,22 @@ def check_installation(output, module, config):
         assert len(matches) == 1, f"missing quoted directive {directive!r}:\n{output}"
         value = json.loads(matches[0][len(directive) + 1:-1])
         assert Path(value).is_absolute() and Path(value).resolve() == path
+        directives[directive] = matches[0]
     assert config.is_file(), f"missing generated configuration: {config}"
     assert "fixture-agent" in config.read_text()
+
+    nginx_conf = root / "generated.nginx.conf"
+    nginx_conf.write_text(
+        f"{directives['load_module']}\n"
+        "pid nginx.pid;\nevents {}\nhttp {\n    access_log off;\n"
+        f"    openam_agent on;\n    {directives['openam_agent_configuration']}\n"
+        "    server { listen 127.0.0.1:8080; }\n}\n"
+    )
+    result = subprocess.run(
+        [nginx, "-t", "-e", "stderr", "-p", f"{root}/", "-c", nginx_conf],
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, f"nginx rejected the installer directives:\n{result.stderr}"
 
 
 def install_interactive(admin, nginx_conf, password_file, password):
@@ -81,11 +97,15 @@ def install_interactive(admin, nginx_conf, password_file, password):
     return output
 
 
-def check_package(archive, root):
+def check_package(archive, nginx, root):
     package_root = root / 'nginx "agent" package'
+    agent_path = Path("web_agents/nginx_agent")
+    first_path = Path("instances/agent_1/config/agent.conf")
+    padding = 255 - len(os.fsencode(package_root / agent_path / first_path))
+    package_root = package_root.with_name(package_root.name + "x" * padding)
     with zipfile.ZipFile(archive) as package:
         package.extractall(package_root)
-    agent = package_root / "web_agents" / "nginx_agent"
+    agent = package_root / agent_path
     admin = agent / "bin" / "agentadmin"
     module = agent / "lib" / "openam_ngx_auth_module.so"
     assert module.is_file()
@@ -105,9 +125,10 @@ def check_package(archive, root):
         "/", "fixture-agent", password_file, "--acceptLicence", "--forceInstall",
     ]
     instances = agent / "instances"
-    first = instances / "agent_1" / "config" / "agent.conf"
+    first = agent / first_path
     second = instances / "agent_2" / "config" / "agent.conf"
-    check_installation(run(admin, "--s", nginx_conf, *options), module, first)
+    assert len(os.fsencode(first)) == 255
+    check_installation(run(admin, "--s", nginx_conf, *options), module, first, nginx, root)
 
     for invalid in (nginx_conf.parent, nginx_conf.with_name("absent.conf")):
         error = run(admin, "--s", invalid, *options, successful=False)
@@ -115,7 +136,7 @@ def check_package(archive, root):
     assert not second.parent.parent.exists(), "invalid nginx path created an agent instance"
 
     check_installation(install_interactive(admin, nginx_conf, password_file, password),
-                       module, second)
+                       module, second, nginx, root)
     inventory = run(admin, "--l")
     for value in ("agent_1", "agent_2", str(nginx_conf)):
         assert value in inventory, f"missing {value!r} in instance list:\n{inventory}"
@@ -136,12 +157,23 @@ def check_package(archive, root):
     run(admin, "--r", "agent_2", input="yes\n")
     assert not second.parent.parent.exists()
     assert "No agent configuration exists." in run(admin, "--l")
+
+    long_package = package_root.rename(package_root.with_name(package_root.name + "x"))
+    long_agent = long_package / agent_path
+    long_admin = long_agent / "bin" / "agentadmin"
+    long_config = long_agent / first_path
+    assert len(os.fsencode(long_config)) == 256
+    error = run(long_admin, "--s", nginx_conf, *options, successful=False)
+    assert "bootstrap path" in error and "255 bytes" in error, error
+    assert 'openam_agent_configuration "' not in error
+    assert not long_config.parent.parent.exists(), "invalid bootstrap path left an instance directory"
+    assert "No agent configuration exists." in run(long_admin, "--l")
     assert nginx_conf.read_bytes() == nginx_config
     assert list(nginx_conf.parent.iterdir()) == [nginx_conf]
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: python3 package_nginx_admin.py NGINX_AGENT_ZIP")
+    if len(sys.argv) != 3:
+        sys.exit("usage: python3 package_nginx_admin.py NGINX_AGENT_ZIP NGINX")
     with tempfile.TemporaryDirectory() as work:
-        check_package(Path(sys.argv[1]), Path(work).resolve())
+        check_package(Path(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(work).resolve())

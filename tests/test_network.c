@@ -253,44 +253,51 @@ static void run_logout_worker(const char *receive_url, const char *scenario, con
     session_logout_worker(work);
 }
 
+static int logout_cache_status(am_request_t *request, const char *token) {
+    struct am_namevalue *session = NULL;
+    struct am_policy_result *policy = NULL;
+    uint64_t timestamp = 0;
+    int status = am_get_session_policy_cache_entry(request, token, &policy, &session, &timestamp);
+    delete_am_namevalue_list(&session);
+    delete_am_policy_result_list(&policy);
+    return status;
+}
+
 void test_logout_removes_cached_session_after_response(void **state) {
+    const char *const failures[] = { "eof", "unavailable", "forbidden", "logout-exception" };
     const char *receive_url = getenv("AM_TEST_RECEIVE_URL");
     const char *token = "fixture-logout-cache";
     struct am_namevalue value = { .ns = 3, .vs = 5, .n = "uid", .v = "agent" };
-    struct am_namevalue *session = NULL;
-    struct am_policy_result *policy = NULL;
     am_config_t config = { .token_cache_valid = 60 };
     am_request_t request = { .conf = &config };
-    uint64_t timestamp;
-    int after_eof, after_server_error, after_success;
+    am_request_t sibling = { .instance_id = 1, .conf = &config };
+    int after_failure[ARRAY_SIZE(failures)], sibling_after_failure[ARRAY_SIZE(failures)];
+    int after_success, sibling_after_success;
+    size_t i;
 
     if (receive_url == NULL) skip();
     am_cache_destroy();
     assert_int_equal(am_cache_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
     assert_int_equal(am_add_session_policy_cache_entry(&request, token, NULL, &value), AM_SUCCESS);
+    assert_int_equal(am_add_session_policy_cache_entry(&sibling, token, NULL, &value), AM_SUCCESS);
 
     am_net_init();
-    run_logout_worker(receive_url, "eof", token);
-    after_eof = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
-    delete_am_namevalue_list(&session);
-    delete_am_policy_result_list(&policy);
-    session = NULL;
-    policy = NULL;
-    run_logout_worker(receive_url, "unavailable", token);
-    after_server_error = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
-    delete_am_namevalue_list(&session);
-    delete_am_policy_result_list(&policy);
-    session = NULL;
-    policy = NULL;
+    for (i = 0; i < ARRAY_SIZE(failures); i++) {
+        run_logout_worker(receive_url, failures[i], token);
+        after_failure[i] = logout_cache_status(&request, token);
+        sibling_after_failure[i] = logout_cache_status(&sibling, token);
+    }
     run_logout_worker(receive_url, "complete", token);
-    after_success = am_get_session_policy_cache_entry(&request, token, &policy, &session, &timestamp);
-    delete_am_namevalue_list(&session);
-    delete_am_policy_result_list(&policy);
+    after_success = logout_cache_status(&request, token);
+    sibling_after_success = logout_cache_status(&sibling, token);
     am_net_shutdown();
     am_net_init_ssl_reset();
     am_cache_destroy();
 
-    assert_int_equal(after_eof, AM_SUCCESS);
-    assert_int_equal(after_server_error, AM_SUCCESS);
+    for (i = 0; i < ARRAY_SIZE(failures); i++) {
+        assert_int_equal(after_failure[i], AM_SUCCESS);
+        assert_int_equal(sibling_after_failure[i], AM_SUCCESS);
+    }
     assert_int_equal(after_success, AM_NOT_FOUND);
+    assert_int_equal(sibling_after_success, AM_NOT_FOUND);
 }

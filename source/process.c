@@ -1233,7 +1233,7 @@ static am_return_t validate_policy(am_request_t *r) {
                  * headers/cookies will be cleared in handle_exit->set_user_attributes
                  */
                 AM_LOG_DEBUG(r->instance_id, "%s fetch attributes for not enforced url failed", thisfunc);
-                am_remove_cache_entry(r->instance_id, r->token);
+                am_remove_session_policy_cache_entry(r->instance_id, r->token);
                 am_net_options_delete(&net_options);
                 am_free(pattrs);
                 r->status = AM_SUCCESS;
@@ -1244,11 +1244,11 @@ static am_return_t validate_policy(am_request_t *r) {
                     thisfunc, (retry - max_retry) + 1, am_strerror(status));
 
             if (status == AM_INVALID_SESSION) {
-                am_remove_cache_entry(r->instance_id, r->token);
+                am_remove_session_policy_cache_entry(r->instance_id, r->token);
                 break;
             }
             if (status == AM_INVALID_AGENT_SESSION) {
-                am_remove_cache_entry(r->instance_id, r->conf->token);
+                am_remove_session_policy_cache_entry(r->instance_id, r->conf->token);
                 break;
             }
 
@@ -1405,7 +1405,7 @@ static am_return_t validate_policy(am_request_t *r) {
                      * redo validate_policy in either case; remove session/policy cache entry.
                      */
 
-                    am_remove_cache_entry(r->instance_id, r->token);
+                    am_remove_session_policy_cache_entry(r->instance_id, r->token);
 
                     r->response_attributes = NULL;
                     r->response_decisions = NULL;
@@ -2369,7 +2369,7 @@ static am_return_t handle_exit(am_request_t *r) {
                 }
 
                 /* delete cache entry */
-                am_remove_cache_entry(r->instance_id, key);
+                am_remove_pdp_cache_entry(r->instance_id, key);
 
                 AM_FREE(url, file, content_type);
                 break;

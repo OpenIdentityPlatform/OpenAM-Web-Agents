@@ -72,7 +72,7 @@ void notification_worker(void *arg) {
     }
 
     if (ISVALID(token) && destroyed) {
-        am_remove_cache_entry(r->instance_id, token);
+        am_invalidate_session_cache_entries(token);
     }
 
     if (ISVALID(agentid)) {
@@ -90,7 +90,7 @@ void session_logout_worker(void *arg) {
     struct logout_worker_data *r = (struct logout_worker_data *) arg;
     int status = am_agent_logout(r->instance_id, r->openam, r->token, r->options);
     if (status == AM_SUCCESS) {
-        am_remove_cache_entry(r->instance_id, r->token);
+        am_invalidate_session_cache_entries(r->token);
     }
     am_net_options_delete(r->options);
     AM_FREE(r->openam, r->token, r->options, r);

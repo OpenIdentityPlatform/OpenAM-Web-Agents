@@ -358,19 +358,32 @@ void test_policy_cache_separates_agent_instances(void **state) {
     assert_int_equal(am_get_session_policy_cache_entry(&second, "session", &policy, &session,
             &timestamp), AM_NOT_FOUND);
     assert_int_equal(am_add_session_policy_cache_entry(&second, "session", NULL, &bob), AM_SUCCESS);
-    assert_int_equal(am_remove_cache_entry(first.instance_id, "session"), AM_SUCCESS);
+    assert_int_equal(am_remove_session_policy_cache_entry(first.instance_id, "session"), AM_SUCCESS);
     assert_int_equal(am_get_session_policy_cache_entry(&second, "session", &policy, &session,
             &timestamp), AM_SUCCESS);
     assert_non_null(session);
     assert_string_equal(session->v, "bob");
     delete_am_namevalue_list(&session);
 
-    assert_int_equal(am_add_pdp_cache_entry(&first, "post", "/first", "0", "text/plain",
+    assert_int_equal(am_add_pdp_cache_entry(&first, "session", "/first", "0", "text/plain",
             AM_REQUEST_POST), AM_SUCCESS);
-    assert_int_equal(am_get_pdp_cache_entry(&second, "post", &url, &file, &type, &method),
+    assert_int_equal(am_get_pdp_cache_entry(&second, "session", &url, &file, &type, &method),
             AM_NOT_FOUND);
-    assert_int_equal(am_remove_cache_entry(second.instance_id, "post"), AM_SUCCESS);
-    assert_int_equal(am_get_pdp_cache_entry(&first, "post", &url, &file, &type, &method),
+    assert_int_equal(am_remove_pdp_cache_entry(second.instance_id, "session"), AM_SUCCESS);
+
+    assert_int_equal(am_add_session_policy_cache_entry(&first, "session", NULL, &alice), AM_SUCCESS);
+    assert_int_equal(am_add_session_policy_cache_entry(&second, "session:other", NULL, &bob), AM_SUCCESS);
+    am_invalidate_session_cache_entries("session");
+    assert_int_equal(am_get_session_policy_cache_entry(&first, "session", &policy, &session,
+            &timestamp), AM_NOT_FOUND);
+    assert_int_equal(am_get_session_policy_cache_entry(&second, "session", &policy, &session,
+            &timestamp), AM_NOT_FOUND);
+    assert_int_equal(am_get_session_policy_cache_entry(&second, "session:other", &policy, &session,
+            &timestamp), AM_SUCCESS);
+    assert_non_null(session);
+    assert_string_equal(session->v, "bob");
+    delete_am_namevalue_list(&session);
+    assert_int_equal(am_get_pdp_cache_entry(&first, "session", &url, &file, &type, &method),
             AM_SUCCESS);
     assert_string_equal(url, "/first");
     AM_FREE(url, file, type);

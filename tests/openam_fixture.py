@@ -99,9 +99,11 @@ class OpenAMHandler(BaseHTTPRequestHandler):
             self.wfile.write(headers + (b"" if self.command == "HEAD" else body))
         elif outcome == "chunked-after-continue":
             self.send_chunked_after_continue(b"<Response/>")
-        elif outcome in ("complete", "close-delimited", "unavailable"):
+        elif outcome in ("complete", "close-delimited", "unavailable", "forbidden", "logout-exception"):
             body = b"<Response/>"
-            self.send_response(503 if outcome == "unavailable" else 200)
+            if outcome == "logout-exception":
+                body = b"<Response><Exception>Logout rejected</Exception></Response>"
+            self.send_response({"unavailable": 503, "forbidden": 403}.get(outcome, 200))
             if outcome != "close-delimited":
                 self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
