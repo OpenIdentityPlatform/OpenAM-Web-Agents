@@ -39,7 +39,10 @@
 #define LIB_FILE_EXT "so"
 #define APACHE_DEFAULT_CONF_FILE "/opt/apache/conf/httpd.conf"
 #define VARNISH_DEFAULT_VMODS_DIR "/usr/lib64/varnish/vmods"
+#define NGINX_MODULE_PATH "../lib/openam_ngx_auth_module.so"
 #endif
+
+#define AGENT_CONF_SUFFIX FILE_PATH_SEP"config"FILE_PATH_SEP"agent.conf"
 
 #ifdef AM_BINARY_LICENSE
 #define LICENSE_FILE ".."FILE_PATH_SEP"legal"FILE_PATH_SEP"CDDLv1.0.txt"
@@ -85,8 +88,8 @@ struct command_line {
 
 struct am_conf_entry {
     char name[AM_PATH_SIZE];
-    char path[AM_PATH_SIZE];
-    char web[AM_PATH_SIZE];
+    char path[AM_URI_SIZE];
+    char web[AM_URI_SIZE];
     struct am_conf_entry *next;
 };
 
@@ -94,7 +97,8 @@ enum {
     AM_I_UNKNOWN = 0,
     AM_I_APACHE,
     AM_I_IIS,
-    AM_I_VARNISH
+    AM_I_VARNISH,
+    AM_I_NGINX
 };
 
 /* forward declarations (IIS specific) */
@@ -111,6 +115,7 @@ static const char *am_container_str(int v) {
         case AM_I_APACHE: return "Apache";
         case AM_I_IIS: return "IIS";
         case AM_I_VARNISH: return "Varnish";
+        case AM_I_NGINX: return "nginx";
         default: return "Unknown";
     }
 }
@@ -658,8 +663,71 @@ static void show_version(int argc, char **argv) {
     check_system_resources(AM_TRUE);
 }
 
+#ifndef _WIN32
+static am_bool_t nginx_path_valid(const char *path) {
+    const unsigned char *p;
+    if (!ISVALID(path) || strlen(path) >= AM_URI_SIZE) return AM_FALSE;
+    for (p = (const unsigned char *) path; *p; p++) {
+        if (iscntrl(*p)) return AM_FALSE;
+    }
+    return AM_TRUE;
+}
+
+static am_bool_t nginx_configuration_path(const char *path, char *resolved) {
+    struct stat st;
+    char *full_path;
+    am_bool_t valid;
+
+    if (!nginx_path_valid(path)) {
+        fprintf(stderr, "\nEnter a valid path to the nginx configuration file.\n");
+        return AM_FALSE;
+    }
+    full_path = realpath(path, NULL);
+    valid = nginx_path_valid(full_path) && stat(full_path, &st) == 0 &&
+            S_ISREG(st.st_mode) && access(full_path, R_OK) == 0;
+    if (valid) {
+        strcpy(resolved, full_path);
+        install_log("server configuration file %s", resolved);
+    } else {
+        fprintf(stderr, "\nError reading nginx configuration file %s.\n", path);
+        install_log("nginx configuration file %s is not a readable regular file", path);
+    }
+    am_free(full_path);
+    return valid;
+}
+
+static int resolve_nginx_instance_directory(const char *path, char **resolved) {
+    *resolved = realpath(path, NULL);
+    if (*resolved == NULL) {
+        fprintf(stderr, "\nCould not resolve the nginx agent instance directory %s (%s).\n",
+                path, strerror(errno));
+        return AM_FILE_ERROR;
+    }
+    if (strlen(*resolved) + sizeof (AGENT_CONF_SUFFIX) > AM_BOOTSTRAP_PATH_SIZE) {
+        fprintf(stderr, "\nThe nginx agent bootstrap path exceeds %u bytes. Use a shorter installation path.\n",
+                (unsigned) AM_BOOTSTRAP_PATH_SIZE - 1);
+        return AM_EINVAL;
+    }
+    if (!nginx_path_valid(*resolved) || strchr(*resolved, '\\') != NULL) {
+        fprintf(stderr, "\nThe nginx agent instance directory cannot contain control characters or backslashes.\n");
+        return AM_EINVAL;
+    }
+    return AM_SUCCESS;
+}
+
+static void print_nginx_directive(const char *directive, const char *path, const char *suffix) {
+    fprintf(stdout, "    %s \"", directive);
+    for (; *path; path++) {
+        if (*path == '"' || *path == '\\') fputc('\\', stdout);
+        fputc(*path, stdout);
+    }
+    fprintf(stdout, "%s\";\n", suffix);
+}
+#endif
+
 static const char instance_whitespace[] = " \t\r\n\v\f";
-#define INSTANCE_LINE_SIZE (AM_PATH_SIZE * 3 + 2)
+#define INSTANCE_LINE_SIZE (AM_PATH_SIZE + 2 * AM_URI_SIZE + 2)
+#define LEGACY_INSTANCE_LINE_SIZE (AM_PATH_SIZE * 3 + 2)
 
 /* Preserve the newline and pass invalid lines through the inventory rewrite. */
 static int read_instance_line(FILE *file, char *buffer, size_t capacity, FILE *unparsed) {
@@ -691,6 +759,10 @@ static int read_instance_line(FILE *file, char *buffer, size_t capacity, FILE *u
 static int am_read_instances(const char *path, struct am_conf_entry **list) {
     int ret = 0, size;
     char buff[INSTANCE_LINE_SIZE];
+    /* nginx records use tabs so the two paths can contain spaces. */
+    const char *delimiters = instance_type == AM_I_NGINX ? "\t\n" : instance_whitespace;
+    size_t path_limit = instance_type == AM_I_NGINX ? AM_URI_SIZE : AM_PATH_SIZE;
+    size_t line_limit = instance_type == AM_I_NGINX ? sizeof(buff) : LEGACY_INSTANCE_LINE_SIZE;
     FILE *fin = open_instance_inventory(path, AM_FALSE);
     if (fin == NULL) {
 #ifdef _WIN32
@@ -702,7 +774,7 @@ static int am_read_instances(const char *path, struct am_conf_entry **list) {
         return AM_FILE_ERROR;
     }
 
-    while ((size = read_instance_line(fin, buff, sizeof (buff), NULL)) >= 0) {
+    while ((size = read_instance_line(fin, buff, line_limit, NULL)) >= 0) {
         char *next = NULL;
         char *name, *config_path, *web;
         struct am_conf_entry *entry;
@@ -711,11 +783,11 @@ static int am_read_instances(const char *path, struct am_conf_entry **list) {
             continue;
         }
 
-        name = strtok_r(buff, instance_whitespace, &next);
-        config_path = name == NULL ? NULL : strtok_r(NULL, instance_whitespace, &next);
-        web = config_path == NULL ? NULL : strtok_r(NULL, instance_whitespace, &next);
+        name = strtok_r(buff, delimiters, &next);
+        config_path = name == NULL ? NULL : strtok_r(NULL, delimiters, &next);
+        web = config_path == NULL ? NULL : strtok_r(NULL, delimiters, &next);
         if (web == NULL || strlen(name) >= AM_PATH_SIZE ||
-                strlen(config_path) >= AM_PATH_SIZE || strlen(web) >= AM_PATH_SIZE) {
+                strlen(config_path) >= path_limit || strlen(web) >= path_limit) {
             continue;
         }
         entry = malloc(sizeof (*entry));
@@ -803,11 +875,12 @@ static am_bool_t is_agent_directive(const char *line) {
 
 static int copy_inventory_without_instance(FILE *input, FILE *output, const char *name) {
     char line[INSTANCE_LINE_SIZE];
+    size_t line_limit = instance_type == AM_I_NGINX ? sizeof(line) : LEGACY_INSTANCE_LINE_SIZE;
     size_t name_len = strlen(name);
     am_bool_t removed = AM_FALSE;
     int size;
 
-    while ((size = read_instance_line(input, line, sizeof(line), output)) >= 0) {
+    while ((size = read_instance_line(input, line, line_limit, output)) >= 0) {
         const char *token;
         if (size == 0) continue;
         token = line + strspn(line, instance_whitespace);
@@ -895,7 +968,7 @@ static void remove_obsolete_properties(property_map_t* property_map) {
 
 /**
  * @param status For IIS
- * @param web_conf_path The path of the conf.d file (in the case of Apache)
+ * @param web_conf_path The server configuration file, site ID, or module directory
  * @param openam_url The URL of OpenAM
  * @param agent_realm The realm of the agent
  * @param agent_url The URL of the agent
@@ -926,7 +999,8 @@ static int append_instance_configuration(const char *name, const char *path, con
         return AM_FILE_ERROR;
     }
 
-    written = fprintf(stream, "%s %s %s\n", name, path, web);
+    written = fprintf(stream, instance_type == AM_I_NGINX ? "%s\t%s\t%s\n" : "%s %s %s\n",
+            name, path, web);
     status = fclose(stream) == 0 && written >= 0 ? AM_SUCCESS : AM_FILE_ERROR;
 #ifdef _WIN32
     if (status != AM_SUCCESS) restore_status = _chsize_s(rollback_fd, original_size);
@@ -958,6 +1032,8 @@ static int create_agent_instance(int status,
     am_bool_t registered = AM_FALSE;
     char* created_name_path = NULL;
     char* created_name_simple = NULL;
+    char *resolved_instance_path = NULL;
+    const char *configuration_directory;
     
     char* agent_conf_template = NULL;
     size_t agent_conf_template_sz = 0;
@@ -979,6 +1055,15 @@ static int create_agent_instance(int status,
     }
 
     install_log("agent instance configuration directories created");
+    configuration_directory = created_name_path;
+    rv = AM_SUCCESS;
+#ifndef _WIN32
+    if (instance_type == AM_I_NGINX) {
+        rv = resolve_nginx_instance_directory(created_name_path, &resolved_instance_path);
+        configuration_directory = resolved_instance_path;
+    }
+#endif
+    if (rv != AM_SUCCESS) goto cleanup;
     
     /* create agent configuration file (from a template) */
     agent_conf_template = load_file(config_template, &agent_conf_template_sz);
@@ -987,11 +1072,9 @@ static int create_agent_instance(int status,
         char* audit_log_path = NULL;
         char* conf_file_path = NULL;
 
-        rv = AM_SUCCESS;
-
-        am_asprintf(&conf_file_path, "%s"FILE_PATH_SEP"config"FILE_PATH_SEP"agent.conf", created_name_path);
-        am_asprintf(&log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"debug"FILE_PATH_SEP, created_name_path);
-        am_asprintf(&audit_log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"audit"FILE_PATH_SEP, created_name_path);
+        am_asprintf(&conf_file_path, "%s"AGENT_CONF_SUFFIX, configuration_directory);
+        am_asprintf(&log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"debug"FILE_PATH_SEP, configuration_directory);
+        am_asprintf(&audit_log_path, "%s"FILE_PATH_SEP"logs"FILE_PATH_SEP"audit"FILE_PATH_SEP, configuration_directory);
 
         do {
             struct url u;
@@ -1324,7 +1407,7 @@ static int create_agent_instance(int status,
     }
 
     if (rv == AM_SUCCESS) {
-        rv = append_instance_configuration(created_name_simple, created_name_path, web_conf_path);
+        rv = append_instance_configuration(created_name_simple, configuration_directory, web_conf_path);
         if (rv == AM_SUCCESS) {
             registered = AM_TRUE;
             install_log("agent instance configuration updated");
@@ -1335,6 +1418,20 @@ static int create_agent_instance(int status,
 
     /* container specific updates */
     switch (instance_type) {
+#ifndef _WIN32
+        case AM_I_NGINX:
+            if (rv == AM_SUCCESS) {
+                fprintf(stdout, "\nLoad the module once in the main context of %s before the http block:\n",
+                        web_conf_path);
+                print_nginx_directive("load_module", app_path, NGINX_MODULE_PATH);
+                fprintf(stdout, "\nAdd these directives in the http, server or location block to protect:\n"
+                        "    openam_agent on;\n");
+                print_nginx_directive("openam_agent_configuration", configuration_directory, AGENT_CONF_SUFFIX);
+                fprintf(stdout, "\nGive the nginx worker access to read agent.conf and write to the instance logs\n"
+                        "and the package log directory. Test the configuration with nginx -t and reload nginx.\n");
+            }
+            break;
+#endif
         case AM_I_APACHE: {
             if (rv == AM_SUCCESS && copy_file(web_conf_path, NULL) == AM_SUCCESS) {
                 /* update Apache httpd.conf (global context only) */
@@ -1475,6 +1572,7 @@ static int create_agent_instance(int status,
         }
     }
 
+cleanup:
     /* Keep the inventory entry available for a retry if directory removal fails. */
     if (rv != AM_SUCCESS) {
         install_log("cleaning up agent configuration and directory %s", created_name_path);
@@ -1483,7 +1581,7 @@ static int create_agent_instance(int status,
         }
     }
 
-    AM_FREE(created_name_path, created_name_simple);
+    AM_FREE(created_name_path, created_name_simple, resolved_instance_path);
     fclose(lock);
     return rv;
 }
@@ -1824,6 +1922,21 @@ static void install_interactive(int argc, char **argv) {
     am_bool_t error = AM_TRUE;
     do {
         switch (instance_type) {
+#ifndef _WIN32
+            case AM_I_NGINX:
+                input = prompt_and_read("\nEnter the path to the nginx configuration file.\n"
+                        "[ q or 'ctrl+c' to exit ]\n"
+                        "Configuration file:");
+                if (input == NULL) {
+                    install_log("installation exit");
+                    exit_status = EXIT_FAILURE;
+                    return;
+                }
+                check_if_quit_wanted(input);
+                error = !nginx_configuration_path(input, server_conf);
+                free(input);
+                break;
+#endif
             case AM_I_APACHE: {
                 char *conf = NULL;
 
@@ -2397,9 +2510,9 @@ static void install_interactive(int argc, char **argv) {
 
     if (validated) {
         fprintf(stdout, "\nCreating configuration...\n");
-        /* create agent instance and modify the server configuration */
+        /* create the agent instance and apply container-specific setup */
 
-        if (instance_type == AM_I_APACHE || instance_type == AM_I_IIS || instance_type == AM_I_VARNISH) {
+        if (instance_type != AM_I_UNKNOWN) {
             rv = create_agent_instance(instance_type == AM_I_IIS ? iis_status : 0,
                     server_conf /* site id for IIS */, openam_url, agent_realm, agent_url,
                     agent_user, agent_password, uid, gid, property_map);
@@ -2444,7 +2557,7 @@ static void install_interactive(int argc, char **argv) {
  * The important thing to know about the way this function works is that the arguments are:
  *
  * argv[1] == --s
- * argv[2] = Apache: path to httpd.conf file; IIS: SiteId; Varnish: path to VMODS directory
+ * argv[2] = Apache/nginx: path to configuration file; IIS: SiteId; Varnish: path to VMODS directory
  * argv[3] = OpenAM URL
  * argv[4] = Agent URL
  * argv[5] = Realm
@@ -2509,6 +2622,18 @@ static void install_silent(int argc, char** argv) {
         uid_t *uid = NULL;
         gid_t *gid = NULL;
         char *conf;
+        const char *server_conf = argv[2];
+#ifndef _WIN32
+        char nginx_conf[AM_URI_SIZE];
+
+        if (instance_type == AM_I_NGINX) {
+            if (!nginx_configuration_path(server_conf, nginx_conf)) {
+                exit_status = EXIT_FAILURE;
+                return;
+            }
+            server_conf = nginx_conf;
+        }
+#endif
 
         if (instance_type == AM_I_APACHE) {
             conf = load_file(argv[2], NULL);
@@ -2597,7 +2722,7 @@ static void install_silent(int argc, char** argv) {
             fprintf(stdout, "\nCreating configuration...\n");
             property_map_t *property_map = property_map_create();
 
-            if (instance_type == AM_I_APACHE || instance_type == AM_I_IIS || instance_type == AM_I_VARNISH) {
+            if (instance_type != AM_I_UNKNOWN) {
 
                 rv = AM_SUCCESS;
                 if (instance_type == AM_I_IIS) {
@@ -2614,7 +2739,7 @@ static void install_silent(int argc, char** argv) {
                 }
 
                 if (rv == AM_SUCCESS) {
-                    rv = create_agent_instance(0, argv[2], argv[3], argv[5],
+                    rv = create_agent_instance(0, server_conf, argv[3], argv[5],
                             argv[4], argv[6], agent_password, uid, gid, property_map);
                 }
 
@@ -2717,6 +2842,33 @@ static void remove_instance(int argc, char **argv) {
     AM_LIST_FOR_EACH(list, e, t) {
         if (strcmp(e->name, argv[2]) == 0) {
             switch (instance_type) {
+#ifndef _WIN32
+                case AM_I_NGINX:
+                {
+                    char *input;
+                    fprintf(stdout, "\nRemove this directive from %s and its included files:\n", e->web);
+                    print_nginx_directive("openam_agent_configuration", e->path, AGENT_CONF_SUFFIX);
+                    fprintf(stdout, "Remove or disable the associated openam_agent directives.\n");
+                    fprintf(stdout, "\nWhen no other instance uses the module, remove its load directive:\n");
+                    print_nginx_directive("load_module", app_path, NGINX_MODULE_PATH);
+                    fprintf(stdout, "\nTest the configuration. If nginx is running, reload it and wait "
+                            "for workers using this instance to exit.\n");
+                    input = prompt_and_read("\nHave you updated the configuration and stopped all workers using this instance?"
+                            " (yes/no): [no]:");
+                    rv = AM_SUCCESS;
+                    if (!ISVALID(input) || strcasecmp(input, "yes") != 0) {
+                        am_free(input);
+                        break;
+                    }
+                    am_free(input);
+
+                    fprintf(stdout, "\nRemoving %s configuration...\n", e->name);
+                    if (!remove_instance_directory(e->path)) break;
+                    if (!remove_instance_configuration(instance_config, e->name)) break;
+                    fprintf(stdout, "\nRemoving %s configuration... Done.\n", e->name);
+                    break;
+                }
+#endif
                 case AM_I_APACHE:
                 {
                     char *input = prompt_and_read("\nWarning! This procedure will remove all "DESCRIPTION" references from \nWeb server configuration."
@@ -3133,6 +3285,19 @@ int main(int argc, char **argv) {
         /* get agentadmin path */
         am_bin_path(app_path, sizeof (app_path) - 1);
 
+#ifndef _WIN32
+        struct stat nginx_module;
+        int nginx_module_len = snprintf(instance_type_mod, sizeof(instance_type_mod),
+                "%s"NGINX_MODULE_PATH, app_path);
+        am_bool_t nginx_package = nginx_module_len >= 0 &&
+                (size_t) nginx_module_len < sizeof(instance_type_mod) &&
+                stat(instance_type_mod, &nginx_module) == 0 && S_ISREG(nginx_module.st_mode);
+        if (nginx_package && (!nginx_path_valid(app_path) || strchr(app_path, '\\') != NULL)) {
+            fprintf(stderr, "\nThe nginx agent installation path cannot contain control characters or backslashes.\n");
+            return EXIT_FAILURE;
+        }
+#endif
+
         /* The shared runtime directory retains the worker grants. */
         snprintf(log_path_dir, sizeof(log_path_dir), "%s.."FILE_PATH_SEP"log", app_path);
         if (strcmp(argv[1], "--a") != 0) {
@@ -3218,6 +3383,9 @@ int main(int argc, char **argv) {
                     app_path);
             instance_type = AM_I_VARNISH;
         }
+#ifndef _WIN32
+        if (nginx_package) instance_type = AM_I_NGINX;
+#endif
 
         /* read environment variables and create am_net_options */
         memset(&net_options, 0, sizeof (am_net_options_t));

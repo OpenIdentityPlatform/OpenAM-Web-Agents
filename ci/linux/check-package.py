@@ -156,6 +156,9 @@ def check_runtime(runtime, version, args, admin, module, server_dirs):
         modules = execute(args.server, "-f", args.apache_config, "-M", require_module=True)
         if not re.search(r"^\s*amagent_module\s+\(shared\)\s*$", modules, re.MULTILINE):
             raise ValueError(f"{args.server}: module not loaded\n{modules}")
+    elif args.nginx_config:
+        execute(args.server, "-t", "-e", "stderr", "-p", args.nginx_config.parent,
+                "-c", args.nginx_config, require_module=True)
     else:
         with tempfile.TemporaryDirectory() as work:
             instance = Path(work) / "instance"
@@ -174,6 +177,7 @@ def main():
     parser.add_argument("--version", required=True, help="expected Web Agent version")
     configs = parser.add_mutually_exclusive_group(required=True)
     configs.add_argument("--apache-config", type=Path)
+    configs.add_argument("--nginx-config", type=Path)
     configs.add_argument("--varnish-vcl", type=Path)
     parser.add_argument("--library-dir", type=Path, action="append", default=[],
                         help="additional directory of server libraries built for the target")
@@ -181,7 +185,14 @@ def main():
     args.package = args.package.resolve(strict=True)
     args.server = args.server.resolve(strict=True)
     admin = args.package / "bin/agentadmin"
-    module = args.package / "lib" / ("mod_openam.so" if args.apache_config else "libvmod_am.so")
+    if args.apache_config:
+        module_name = "mod_openam.so"
+    elif args.nginx_config:
+        args.nginx_config = args.nginx_config.resolve(strict=True)
+        module_name = "openam_ngx_auth_module.so"
+    else:
+        module_name = "libvmod_am.so"
+    module = args.package / "lib" / module_name
     versions = ("2.17", "2.24", "2.34")
     for binary in (admin, module, args.server):
         check_elf(binary, args.arch, versions[0], executable=binary != module)

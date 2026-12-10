@@ -182,6 +182,21 @@ struct am_instance_entry_data {
 
 static am_shm_t *conf = NULL;
 
+#ifndef _WIN32
+/* nginx shares configuration across worker generations but has private log
+ * writers. Track outstanding bootstrap fetches in the configuration mapping. */
+struct config_fetch {
+    unsigned long instance_id;
+    pid_t owner;
+};
+static int inherited_config;
+
+int am_configuration_init_inherited(int id) {
+    inherited_config = 1;
+    return am_configuration_init(id);
+}
+#endif
+
 int am_configuration_init(int id) {
     int shm_status = AM_ERROR;
     if (conf != NULL) return AM_SUCCESS;
@@ -197,13 +212,17 @@ int am_configuration_init(int id) {
 
     if (conf->init) {
         /* allocate the table itself */
-        struct am_instance *instance_data = (struct am_instance *) am_shm_alloc(conf, sizeof (struct am_instance));
+        size_t bytes = sizeof(struct am_instance);
+#ifndef _WIN32
+        if (inherited_config) bytes += AM_MAX_INSTANCES * sizeof(struct config_fetch);
+#endif
+        struct am_instance *instance_data = (struct am_instance *) am_shm_alloc(conf, bytes);
         if (instance_data == NULL) {
             return AM_ENOMEM;
         }
         am_shm_lock(conf);
         /* initialize head node */
-        instance_data->list.next = instance_data->list.prev = 0;
+        memset(instance_data, 0, bytes);
         /* store instance_data offset (for other processes) */
         am_shm_set_user_offset(conf, AM_GET_OFFSET(conf->pool, instance_data));
         am_shm_unlock(conf);
@@ -1596,10 +1615,65 @@ static int am_set_agent_config(unsigned long instance_id, const char *xml,
     return ret;
 }
 
+/* Called with the configuration mapping locked. Release the mapping before
+ * networking so requests for other profiles can continue. */
+static int begin_config_fetch(unsigned long id) {
+#ifndef _WIN32
+    if (inherited_config) {
+        struct config_fetch *slots = (struct config_fetch *)(get_instance_data() + 1);
+        int i, free_slot = -1;
+        for (i = 0; i < AM_MAX_INSTANCES; i++) {
+            if (slots[i].owner && kill(slots[i].owner, 0) < 0 && errno == ESRCH)
+                slots[i].owner = 0;
+            if (!slots[i].owner) free_slot = i;
+            else if (slots[i].instance_id == id) {
+                am_shm_unlock(conf);
+                return AM_FALSE;
+            }
+        }
+        if (free_slot != -1) {
+            slots[free_slot].instance_id = id;
+            slots[free_slot].owner = getpid();
+        }
+        am_shm_unlock(conf);
+        return free_slot != -1;
+    }
+#endif
+    am_shm_unlock(conf);
+    am_agent_instance_init_lock();
+    if (am_agent_init_get_value(id)) {
+        am_agent_instance_init_unlock();
+        return AM_FALSE;
+    }
+    am_agent_init_set_value(id, AM_TRUE);
+    return AM_TRUE;
+}
+
+static void end_config_fetch(unsigned long id, int success) {
+#ifndef _WIN32
+    if (inherited_config) {
+        struct config_fetch *slots;
+        int i;
+        if (am_shm_lock(conf) != AM_SUCCESS) return;
+        slots = (struct config_fetch *)(get_instance_data() + 1);
+        for (i = 0; i < AM_MAX_INSTANCES; i++) {
+            if (slots[i].instance_id == id && slots[i].owner == getpid()) {
+                slots[i].owner = 0;
+                break;
+            }
+        }
+        am_shm_unlock(conf);
+        return;
+    }
+#endif
+    if (!success) am_agent_init_set_value(id, AM_FALSE);
+    am_agent_instance_init_unlock();
+}
+
 int am_get_agent_config(unsigned long instance_id, const char *config_file, am_config_t **cnf) {
     static const char *thisfunc = "am_get_agent_config():";
     struct am_instance_entry *c;
-    int rv = AM_ERROR, in_progress = AM_FALSE;
+    int rv = AM_ERROR;
     char *profile_xml = NULL;
     size_t profile_xml_sz = 0;
     int max_retry = 3;
@@ -1634,28 +1708,16 @@ int am_get_agent_config(unsigned long instance_id, const char *config_file, am_c
             am_config_t *ac = NULL;
             am_net_options_t net_options;
 
-            am_shm_unlock(conf);
-            am_agent_instance_init_lock();
-
-            in_progress = am_agent_init_get_value(instance_id);
-
-            AM_LOG_DEBUG(instance_id, "%s agent configuration fetch in progress: %d",
-                    thisfunc, in_progress);
-
-            if (in_progress) {
-                am_agent_instance_init_unlock();
+            if (!begin_config_fetch(instance_id)) {
                 AM_LOG_WARNING(instance_id, "%s retry %d",
                         thisfunc, (retry - max_retry) + 1);
                 sleep(retry_wait);
                 continue;
             }
 
-            am_agent_init_set_value(instance_id, AM_TRUE); /* configuration fetch in progress */
-
             ac = am_get_config_file(instance_id, config_file);
             if (ac == NULL) {
-                am_agent_init_set_value(instance_id, AM_FALSE);
-                am_agent_instance_init_unlock();
+                end_config_fetch(instance_id, AM_FALSE);
                 AM_LOG_ERROR(instance_id, "%s failed to load instance bootstrap %ld data",
                         thisfunc, instance_id);
                 return AM_FILE_ERROR; /* fatal */
@@ -1706,14 +1768,9 @@ int am_get_agent_config(unsigned long instance_id, const char *config_file, am_c
             profile_xml = agent_token = NULL;
             agent_session = NULL;
 
-            if (should_retry) {
-                am_agent_init_set_value(instance_id, AM_FALSE);
-                am_agent_instance_init_unlock();
-                sleep(retry_wait);
-                continue;
-            }
-
-            am_agent_instance_init_unlock();
+            end_config_fetch(instance_id, !should_retry);
+            if (should_retry) sleep(retry_wait);
+            continue;
 
         } else {
 

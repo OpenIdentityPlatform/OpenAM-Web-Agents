@@ -210,6 +210,14 @@ uint32_t prev_pow_2(uint32_t v);
 uint64_t get_total_system_memory();
 uint64_t get_disk_free_space(const char *vol, uint64_t *);
 uint64_t get_log_buffer_size();
+#ifndef _WIN32
+/* For servers whose workers inherit all shared state through fork. */
+void am_shm_use_inherited(void);
+int am_configuration_init_inherited(int id);
+void am_worker_pool_drain(void);
+int am_shm_open_segment(const char *name, am_bool_t *opened);
+void am_shm_unlink_segment(const char *name);
+#endif
 void am_shm_unlock(am_shm_t *);
 int am_shm_lock(am_shm_t *);
 int am_shm_lock_timeout(am_shm_t *am, int timeout_msec);
@@ -315,9 +323,9 @@ void am_url_validator_publish(const struct url_validator_worker_data *worker,
 void am_url_validator_release(const struct url_validator_worker_data *worker);
 #ifdef _WIN32
 int am_url_validator_begin_probe(const struct url_validator_worker_data *worker);
-void am_url_validator_stop(void);
 void am_url_validator_release_instances(void);
 #endif
+void am_url_validator_stop(void);
 void am_url_validator_shutdown();
 
 int am_scope_to_num(const char *scope);
@@ -343,15 +351,16 @@ am_config_t *am_parse_config_xml(unsigned long instance_id, const char *xml, siz
 
 int am_get_pdp_cache_entry(am_request_t *r, const char *key, char **url, char **file, char **content_type, int *method);
 int am_add_pdp_cache_entry(am_request_t *r, const char *key, const char *url, const char *file, const char *content_type, int method);
+int am_remove_pdp_cache_entry(unsigned long instance_id, const char *key);
 int am_add_session_policy_cache_entry(am_request_t *request, const char *key,
         struct am_policy_result *policy, struct am_namevalue *session);
 int am_get_session_policy_cache_entry(am_request_t *request, const char *key,
         struct am_policy_result **policy, struct am_namevalue **session, uint64_t *ts);
+int am_remove_session_policy_cache_entry(unsigned long instance_id, const char *key);
+void am_invalidate_session_cache_entries(const char *token);
 
 int am_get_cache_entry(unsigned long instance_id, int valid, const char *key);
 int am_add_cache_entry(unsigned long instance_id, const char *key);
-
-int am_remove_cache_entry(unsigned long instance_id, const char *key);
 
 void* mem2cpy(void* dest, const void* source1, size_t size1, const void* source2, size_t size2);
 void* mem3cpy(void* dest, const void* source1, size_t size1, const void* source2, size_t size2, const void* source3, size_t size3);

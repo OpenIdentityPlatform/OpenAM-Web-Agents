@@ -338,6 +338,59 @@ void test_policy_cache_simple(void **state) {
 }
 
 
+void test_policy_cache_separates_agent_instances(void **state) {
+    am_config_t config = { .token_cache_valid = 60, .pdp_cache_valid = 60 };
+    am_request_t first = { .instance_id = 101, .conf = &config };
+    am_request_t second = { .instance_id = 102, .conf = &config };
+    struct am_namevalue alice = { .n = "uid", .v = "alice", .ns = 3, .vs = 5 };
+    struct am_namevalue bob = { .n = "uid", .v = "bob", .ns = 3, .vs = 3 };
+    struct am_namevalue *session = NULL;
+    struct am_policy_result *policy = NULL;
+    uint64_t timestamp = 0;
+    char *url = NULL, *file = NULL, *type = NULL;
+    int method;
+
+    (void) state;
+    am_cache_destroy();
+    assert_int_equal(am_cache_init(AM_DEFAULT_AGENT_ID), AM_SUCCESS);
+
+    assert_int_equal(am_add_session_policy_cache_entry(&first, "session", NULL, &alice), AM_SUCCESS);
+    assert_int_equal(am_get_session_policy_cache_entry(&second, "session", &policy, &session,
+            &timestamp), AM_NOT_FOUND);
+    assert_int_equal(am_add_session_policy_cache_entry(&second, "session", NULL, &bob), AM_SUCCESS);
+    assert_int_equal(am_remove_session_policy_cache_entry(first.instance_id, "session"), AM_SUCCESS);
+    assert_int_equal(am_get_session_policy_cache_entry(&second, "session", &policy, &session,
+            &timestamp), AM_SUCCESS);
+    assert_non_null(session);
+    assert_string_equal(session->v, "bob");
+    delete_am_namevalue_list(&session);
+
+    assert_int_equal(am_add_pdp_cache_entry(&first, "session", "/first", "0", "text/plain",
+            AM_REQUEST_POST), AM_SUCCESS);
+    assert_int_equal(am_get_pdp_cache_entry(&second, "session", &url, &file, &type, &method),
+            AM_NOT_FOUND);
+    assert_int_equal(am_remove_pdp_cache_entry(second.instance_id, "session"), AM_SUCCESS);
+
+    assert_int_equal(am_add_session_policy_cache_entry(&first, "session", NULL, &alice), AM_SUCCESS);
+    assert_int_equal(am_add_session_policy_cache_entry(&second, "session:other", NULL, &bob), AM_SUCCESS);
+    am_invalidate_session_cache_entries("session");
+    assert_int_equal(am_get_session_policy_cache_entry(&first, "session", &policy, &session,
+            &timestamp), AM_NOT_FOUND);
+    assert_int_equal(am_get_session_policy_cache_entry(&second, "session", &policy, &session,
+            &timestamp), AM_NOT_FOUND);
+    assert_int_equal(am_get_session_policy_cache_entry(&second, "session:other", &policy, &session,
+            &timestamp), AM_SUCCESS);
+    assert_non_null(session);
+    assert_string_equal(session->v, "bob");
+    delete_am_namevalue_list(&session);
+    assert_int_equal(am_get_pdp_cache_entry(&first, "session", &url, &file, &type, &method),
+            AM_SUCCESS);
+    assert_string_equal(url, "/first");
+    AM_FREE(url, file, type);
+    assert_int_equal(am_cache_shutdown(), AM_SUCCESS);
+}
+
+
 const char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789*";
 
 

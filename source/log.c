@@ -1842,9 +1842,8 @@ int am_log_init(int id) {
 
 #else
 
-    log_handle->mapping = shm_open(get_global_name(AM_LOG_SHM_NAME_INT, id),
-            O_CREAT | O_EXCL | O_RDWR, 0666);
-    if (log_handle->mapping == -1 && errno != EEXIST) {
+    log_handle->mapping = am_shm_open_segment(get_global_name(AM_LOG_SHM_NAME_INT, id), &opened);
+    if (log_handle->mapping == -1) {
         fprintf(stderr, "am_log_init() shm_open failed (%d)\n", errno);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_URL_MUTEX]->lock);
@@ -1854,23 +1853,10 @@ int am_log_init(int id) {
         log_handle = NULL;
         return AM_SHM_ERROR;
     }
-    if (log_handle->mapping == -1) {
-        log_handle->mapping = shm_open(get_global_name(AM_LOG_SHM_NAME_INT, id), O_RDWR, 0666);
-        if (log_handle->mapping == -1) {
-            fprintf(stderr, "am_log_init() shm_open failed (%d)\n", errno);
-            AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);
-            AM_MUTEX_DESTROY(&log_handle->mutex[LOG_URL_MUTEX]->lock);
-            AM_MUTEX_DESTROY(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
-            AM_FREE(log_handle->mutex[LOG_MUTEX], log_handle->mutex[LOG_URL_MUTEX],
-                    log_handle->mutex[LOG_INIT_MUTEX], log_handle);
-            log_handle = NULL;
-            return AM_SHM_ERROR;
-        }
-        opened = AM_TRUE;
-    } else if (ftruncate(log_handle->mapping, log_handle->area_size) == -1) {
+    if (!opened && ftruncate(log_handle->mapping, log_handle->area_size) == -1) {
         fprintf(stderr, "am_log_init() ftruncate failed (%d)\n", errno);
         close(log_handle->mapping);
-        shm_unlink(get_global_name(AM_LOG_SHM_NAME_INT, id));
+        am_shm_unlink_segment(get_global_name(AM_LOG_SHM_NAME_INT, id));
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_URL_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
@@ -1885,7 +1871,7 @@ int am_log_init(int id) {
     if (log_handle->area == MAP_FAILED) {
         fprintf(stderr, "am_log_init() mmap failed (%d)\n", errno);
         close(log_handle->mapping);
-        shm_unlink(get_global_name(AM_LOG_SHM_NAME_INT, id));
+        am_shm_unlink_segment(get_global_name(AM_LOG_SHM_NAME_INT, id));
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_URL_MUTEX]->lock);
         AM_MUTEX_DESTROY(&log_handle->mutex[LOG_INIT_MUTEX]->lock);
@@ -2148,7 +2134,7 @@ void am_log_shutdown(int id) {
 #else
     munmap(log_handle->area, log_handle->area_size);
     close(log_handle->mapping);
-    shm_unlink(get_global_name(AM_LOG_SHM_NAME_INT, id));
+    am_shm_unlink_segment(get_global_name(AM_LOG_SHM_NAME_INT, id));
 #endif
 
     AM_MUTEX_DESTROY(&log_handle->mutex[LOG_MUTEX]->lock);

@@ -398,20 +398,15 @@ int am_url_validator_init() {
     return AM_SUCCESS;
 }
 
-#ifdef _WIN32
 void am_url_validator_stop(void) {
     am_close_timer_event(validator_timer);
     validator_timer = NULL;
 }
-#endif
 
 void am_url_validator_shutdown() {
-#ifdef _WIN32
     am_url_validator_stop();
+#ifdef _WIN32
     am_url_validator_release_instances();
-#else
-    am_close_timer_event(validator_timer);
-    validator_timer = NULL;
 #endif
     if (table_initialized) {
         AM_MUTEX_DESTROY(&table_mutex);

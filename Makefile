@@ -161,7 +161,7 @@ else
 endif
 
 # ZIP recipes clean the shared build tree before compiling and packaging.
-ifneq ($(filter all %zip tests,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(filter all %zip tests nginxcore-build,$(or $(MAKECMDGOALS),all)),)
  .NOTPARALLEL:
 endif
 
@@ -238,7 +238,8 @@ PYTHON ?= python3
 .PHONY: check
 check:
 	$(MAKE) OBJDIR=$(OBJDIR)/unit tests
-	cd $(OBJDIR)/unit && $(PYTHON) "$(CURDIR)/tests/openam_fixture.py" $(UNIT_TEST_ENV) ./test </dev/null
+	cd "$(or $(UNIT_TEST_DIR),$(OBJDIR)/unit)" && $(PYTHON) "$(CURDIR)/tests/openam_fixture.py" \
+	    $(UNIT_TEST_ENV) "$(abspath $(OBJDIR)/unit/test)" </dev/null
 endif
 
 version:
@@ -265,6 +266,36 @@ test_includes:
 	$(SED) -$(SED_ROPT)n "s/void (test_.*[^\(])\(.*/cmocka_unit_test(\1),/p" $(OBJDIR)$(PS)tests$(PS)tests.h.template >> $(OBJDIR)$(PS)tests$(PS)tests.h
 	$(ECHO) "};" >> $(OBJDIR)$(PS)tests$(PS)tests.h
 	$(SED) -ie "s$(SUB)\"$(SUB) $(SUB)g" $(OBJDIR)$(PS)tests$(PS)tests.h
+
+ifneq ($(filter Linux Darwin SunOS,$(OS_ARCH)),)
+NGINX_CORE_DIR ?= $(CURDIR)/build/nginx-core
+NGINX_MODULE ?= $(CURDIR)/build/nginx/objs/ngx_http_openam_module.so
+NGINX_PACKAGE := $(OBJDIR)/nginx-package
+NGINX_AGENT := $(NGINX_PACKAGE)/web_agents/nginx_agent
+NGINX_ZIP = NGINX_$(NGINX_VERSION)_$(ZIP_PLATFORM)_$(VERSION).zip
+
+.PHONY: nginxcore nginxcore-build nginxzip
+nginxcore:
+	$(MAKE) OBJDIR="$(NGINX_CORE_DIR)" nginxcore-build
+
+nginxcore-build: CFLAGS += -DAM_LOG_QUEUE_SIZE=1024
+nginxcore-build: CONTAINER = $(strip nginx $(NGINX_VERSION) $(OS_ARCH)$(OS_ARCH_EXT) $(subst _,,$(OS_BITS)))
+nginxcore-build: clean build version agentadmin
+	$(AR) rcs "$(OBJDIR)/libopenam-nginx.a" $(OUT_OBJS)
+
+# Assemble the module built against the upstream nginx source tree.
+nginxzip:
+	test -n "$(NGINX_VERSION)"
+	$(RMDIR) "$(NGINX_PACKAGE)"
+	$(MKDIR) "$(NGINX_AGENT)/bin" "$(NGINX_AGENT)/lib" "$(NGINX_AGENT)/legal" \
+	    "$(NGINX_AGENT)/instances" "$(NGINX_AGENT)/log" "$(NGINX_AGENT)/config"
+	$(CP) "$(NGINX_CORE_DIR)/agentadmin" "$(NGINX_AGENT)/bin/"
+	$(CP) "$(NGINX_MODULE)" "$(NGINX_AGENT)/lib/openam_ngx_auth_module.so"
+	$(CP) config/agent.conf.template "$(NGINX_AGENT)/config/"
+	$(CP) legal/* "$(NGINX_AGENT)/legal/"
+	cd "$(NGINX_PACKAGE)" && ./web_agents/nginx_agent/bin/agentadmin --a "$(NGINX_ZIP)" web_agents
+	mv "$(NGINX_PACKAGE)/$(NGINX_ZIP)" "$(OBJDIR)/"
+endif
 
 ifneq ($(OS_ARCH),WINNT)
 apachezip: CFLAGS += $(COMPILEFLAG)DSERVER_VERSION='"2.4.x"'

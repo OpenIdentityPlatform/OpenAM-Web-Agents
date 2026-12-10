@@ -212,7 +212,7 @@ void test_session_notification_on_policy_cache(void **state) {
     
     am_config_t config = {
         .instance_id                = 0,
-        .token_cache_valid          = 0,
+        .token_cache_valid          = 60,
         
         .notif_enable               = AM_TRUE,
         .notif_url                  = "https://www.notify.com:1234/am",
@@ -239,6 +239,7 @@ void test_session_notification_on_policy_cache(void **state) {
         
         .am_set_custom_response_f   = set_custom_response,
     };
+    am_request_t sibling = { .instance_id = 1, .conf = &config };
 
     char * xml =
         "<PolicyService version='1.0' revisionNumber='60'>"
@@ -317,6 +318,7 @@ void test_session_notification_on_policy_cache(void **state) {
     sleep(2); /* must wait till worker pool is all set */
     
     assert_int_equal(am_add_session_policy_cache_entry(&request, session_id, result, NULL), AM_SUCCESS);
+    assert_int_equal(am_add_session_policy_cache_entry(&sibling, session_id, result, NULL), AM_SUCCESS);
     
     delete_am_policy_result_list(&result);
 
@@ -331,6 +333,7 @@ void test_session_notification_on_policy_cache(void **state) {
     sleep(2);
     
     assert_int_equal(am_get_session_policy_cache_entry(&request, session_id, &r, &session, &ets), AM_NOT_FOUND);
+    assert_int_equal(am_get_session_policy_cache_entry(&sibling, session_id, &r, &session, &ets), AM_NOT_FOUND);
     
     am_shutdown_worker();
     am_shutdown(AM_DEFAULT_AGENT_ID);

@@ -7,29 +7,32 @@
 [![Top language](https://img.shields.io/github/languages/top/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents)
 [![Code size in bytes](https://img.shields.io/github/languages/code-size/OpenIdentityPlatform/OpenAM-Web-Agents.svg)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents)
 
-OpenAM Web Policy Agents provide single sign-on (SSO) and access control for web applications served by Apache HTTP Server, Microsoft IIS, or Varnish Cache. Each agent acts as a policy enforcement point (PEP), checking the user's OpenAM session and applying the access policy for the requested resource.
+OpenAM Web Policy Agents provide single sign-on (SSO) and access control for web applications served by Apache HTTP Server, nginx, Microsoft IIS, or Varnish Cache. Each agent acts as a policy enforcement point (PEP), checking the user's OpenAM session and applying the access policy for the requested resource.
 
 ## License
 This project is licensed under the [Common Development and Distribution License (CDDL)](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/blob/master/LICENSE.md). 
 
 <a id="downloads"></a>
 
-## Web Agent downloads by platform
+## Supported web server containers
 
-The table lists the current build targets. To download a published ZIP, find your web server and its architecture under **Assets** in the [latest release](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases/latest).
+The table lists the supported server, operating system and CPU combinations. Choose a matching ZIP under **Assets** in the [latest release](https://github.com/OpenIdentityPlatform/OpenAM-Web-Agents/releases/latest).
 
-| Web server | Operating system | Architecture |
+| Web server container | Operating system | Architecture |
 | --- | --- | --- |
 | Apache HTTP Server 2.2 or 2.4 | Linux | x86, x86-64, ARM64 |
 | Apache HTTP Server 2.2 or 2.4 | Windows | x86, x64, ARM64 |
 | Apache HTTP Server 2.2 or 2.4 | macOS | Intel (x86-64), Apple silicon (ARM64) |
 | Apache HTTP Server 2.2 or 2.4 | Oracle Solaris 11.4 | x86, x86-64 |
+| nginx OSS stable | Linux | x86, x86-64, ARM64 |
+| nginx OSS stable | macOS 15+ | Intel (x86-64), Apple silicon (ARM64) |
+| nginx OSS stable | Oracle Solaris 11.4 | x86, x86-64 |
 | Microsoft IIS | Windows | x86 and x64 in one ZIP |
 | Varnish Cache 3.0 or 4.1 | Linux | x86-64 |
 
 **glibc 2.17 is the minimum supported version** for Linux packages on x86, x86-64, and ARM64.
 
-For outbound HTTPS, the agent loads the installed OpenSSL libraries at runtime. On Linux, Ubuntu 26.10's `libssl4` provides `libssl.so.4` and `libcrypto.so.4`. Distributions using OpenSSL 3 provide `libssl.so.3` and `libcrypto.so.3`, and Debian 9's `libssl1.1` provides the OpenSSL 1.1 libraries. On macOS, install Homebrew `openssl@3` or `openssl@4` for the architecture of Apache. The default macOS build tries Homebrew OpenSSL 3 before 4.
+For outbound HTTPS, the agent loads the installed OpenSSL libraries at runtime. On Linux, Ubuntu 26.10's `libssl4` provides `libssl.so.4` and `libcrypto.so.4`. Distributions using OpenSSL 3 provide `libssl.so.3` and `libcrypto.so.3`, and Debian 9's `libssl1.1` provides the OpenSSL 1.1 libraries. On macOS, install Homebrew `openssl@3` or `openssl@4` for the architecture of your web server. The default macOS build tries Homebrew OpenSSL 3 before 4.
 
 With OpenSSL 1.1.1, 3.x and 4.x, the agent can negotiate TLS 1.3 by default. An explicit `com.forgerock.agents.config.ciphers` list restricts negotiation to TLS 1.2 and earlier, where OpenSSL can apply that list.
 
@@ -66,6 +69,84 @@ ci/build-apache.sh apache24 x64
 
 The first build installs private copies of Apache and APR under `.deps/`. The verified ZIP is in `build/`. Copy it before building another Unix package in the same checkout, since each ZIP target cleans that directory. To build just the package, use `make apachezip` or `make apache22zip`.
 
+### nginx OSS stable on Linux, macOS and Oracle Solaris
+
+The nginx ZIP name includes the exact nginx version, platform and agent version.
+Install the ZIP for your nginx version and architecture. The running nginx must
+have thread pools enabled (`nginx -V` reports `--with-threads`) and a binary
+configuration compatible with the module. The package checks load the module
+into nginx built from the same upstream sources.
+
+On Solaris, add `use eventport;` to the existing `events` block in
+`nginx.conf` before starting nginx with the agent. The default `/dev/poll`
+method cannot notify nginx when a thread pool task completes.
+
+On the target platform, use `ci/build-nginx.sh x64` from the repository root.
+Use `x86` or `arm64` for the other supported architectures. The build obtains
+the nginx OSS stable version and verifies the upstream PGP signature. Install
+GnuPG, Python 3.11 or later, curl, a C toolchain, make and unzip. On Solaris use
+the same GCC and GNU make environment described below. On macOS set
+`MACOSX_DEPLOYMENT_TARGET=15.0` and install a supported Homebrew OpenSSL.
+
+To build the module for a different nginx package, use that package's exact
+source tree, including its distribution patches, and the build options reported
+by `nginx -V`. Run `make nginxcore NGINX_VERSION=<version>` from this checkout.
+Configure the nginx sources with the matching options and
+`--add-dynamic-module=/absolute/path/to/OpenAM-Web-Agents/source/nginx`, then
+run `make modules` in the nginx source tree. Use the resulting
+`objs/ngx_http_openam_module.so` as `lib/openam_ngx_auth_module.so` in the
+agent directory and verify it with `nginx -t`.
+
+#### Install the nginx agent
+
+Create a Web Agent profile in OpenAM. Unzip the distribution and run
+`agentadmin --i` in `web_agents/nginx_agent/bin`, or install unattended with
+the following arguments.
+
+```sh
+./agentadmin --s /etc/nginx/nginx.conf https://am.example.com/openam \
+  https://app.example.com / nginx-agent /secure/agent-password
+```
+
+Add the `load_module` line printed by the installer to the main nginx
+configuration. Add the instance directives under `http`, `server` or
+`location`. For example, inside an existing `http` block:
+
+```nginx
+server {
+    listen 8080;
+    openam_agent on;
+    openam_agent_configuration /opt/web_agents/nginx_agent/instances/agent_1/config/agent.conf;
+    proxy_set_header X-OpenAM-User $openam_user;
+
+    location / {
+        proxy_pass http://app_backend;
+    }
+
+    location /public/ {
+        openam_agent off;
+        proxy_pass http://app_backend;
+    }
+}
+```
+
+Settings inherit into nested contexts. Use a content handler such as
+`proxy_pass` or static file serving for protected locations. A rewrite-phase
+`return` completes the request before the agent's access check. If `try_files`
+selects another protected resource, use a final internal redirect into a
+protected location so it receives its own check. Keep the agent enabled on the
+endpoint used to return from OpenAM. You can set an optional
+`openam_agent_instance` number in the `http` block. Restart nginx to change
+it. To choose another nginx thread pool, declare it with `thread_pool` and
+reference it with `openam_threadpool` in a protected context. With
+`master_process off`, restart nginx to apply configuration changes.
+
+Give the nginx worker search access to the agent directories, read access to
+`agent.conf`, and write access to instance log and POST preservation
+directories. Verify the configuration with `nginx -t` and reload nginx. To
+remove an instance, remove its directives, reload or stop nginx and wait for
+its old workers to exit before running `agentadmin --r agent_N`.
+
 ### Linux packages with Docker
 
 For Apache 2.4 on Linux x86-64, use the same Debian image as CI. Its GCC toolchain compiles against the target glibc headers and libraries. The build verifies the extracted ZIP on the supported glibc versions and writes it to `build/`. A native build uses the host development libraries.
@@ -75,6 +156,19 @@ docker build --platform linux/amd64 -t web-agent-builder -f ci/Dockerfile.apache
 docker run --rm --platform linux/amd64 --shm-size=2g --user "$(id -u):$(id -g)" \
   -v "$PWD:/src" web-agent-builder ci/build-apache.sh apache24 x64
 ci/linux/test-package-https.sh build/Apache_v24_Linux_64bit_*.zip
+```
+
+For nginx stable, prepare the signed sources and use the same glibc build image
+as CI. Use `linux/386` and `x86` for the 32-bit build or `linux/arm64` and
+`arm64` on an ARM64 builder.
+
+```sh
+python3 ci/nginx_sources.py prepare .deps/nginx-sources
+docker build --platform linux/amd64 --target glibc -t nginx-agent-builder -f ci/Dockerfile.apache ci
+docker run --rm --platform linux/amd64 --shm-size=2g --user "$(id -u):$(id -g)" \
+  -v "$PWD:/src" -e WEB_AGENT_NGINX_SOURCES=/src/.deps/nginx-sources \
+  nginx-agent-builder ci/build-nginx.sh x64
+ci/linux/test-package-https.sh build/NGINX_*_Linux_64bit_*.zip build/nginx/objs/nginx
 ```
 
 For Varnish 4.1, use the Varnish image. The script compiles the packaged VCL against the matching daemon and copies the verified ZIP to `artifacts/`. Use `varnish3` for Varnish 3.0.

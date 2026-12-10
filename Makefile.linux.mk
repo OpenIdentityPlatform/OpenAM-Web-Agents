@@ -74,7 +74,7 @@ varnish3: $(OUT_OBJS) $(VARNISH3_OUT_OBJS) $(VARNISH3_ASM_OBJS)
 	
 agentadmin: $(OUT_OBJS) $(ADMIN_OUT_OBJS)
 	@$(ECHO) "[*** Creating "$@" binary ***]"
-	${CC} $(CFLAGS) $(LDFLAGS) $(OUT_OBJS) $(ADMIN_OUT_OBJS) -o build/agentadmin
+	${CC} $(CFLAGS) $(LDFLAGS) $(OUT_OBJS) $(ADMIN_OUT_OBJS) -o $(OBJDIR)/agentadmin
 
 tests: CFLAGS += $(COMPILEFLAG)DUNIT_TEST
 tests: clean build version test_includes $(OUT_OBJS) $(TEST_OBJECTS) 

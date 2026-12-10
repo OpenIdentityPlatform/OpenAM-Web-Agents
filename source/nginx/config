@@ -1,0 +1,57 @@
+#
+# The contents of this file are subject to the terms of the Common Development and
+# Distribution License (the License). You may not use this file except in compliance with the
+# License.
+#
+# You can obtain a copy of the License at legal/CDDLv1.0.txt. See the License for the
+# specific language governing permission and limitations under the License.
+#
+# When distributing Covered Software, include this CDDL Header Notice in each file and include
+# the License file at legal/CDDLv1.0.txt. If applicable, add the following below the CDDL
+# Header, with the fields enclosed by brackets [] replaced by your own identifying
+# information: "Portions copyright [year] [name of copyright owner]".
+#
+# Copyright 2026 3A Systems, LLC.
+#
+
+ngx_addon_name=ngx_http_openam_module
+
+if [ "$ngx_module_link" != DYNAMIC ] || [ "$USE_THREADS" != YES ]; then
+    echo "$0: error: the OpenAM Web Agent requires --add-dynamic-module and --with-threads" >&2
+    exit 1
+fi
+
+openam_root=$(cd "$ngx_addon_dir/../.." && pwd)
+openam_core=${NGINX_CORE_DIR:-"$openam_root/build/nginx-core"}/libopenam-nginx.a
+if [ ! -f "$openam_core" ]; then
+    echo "$0: error: run 'make nginxcore' in $openam_root before configuring nginx" >&2
+    exit 1
+fi
+
+# Export the nginx loader metadata and keep the bundled libraries private.
+case "$NGX_PLATFORM" in
+    Linux:*)
+        openam_exports=$ngx_addon_dir/agent.map
+        openam_libs="-Wl,--version-script=$openam_exports -pthread -lresolv -lrt -ldl"
+        ;;
+    Darwin:*)
+        openam_exports=$ngx_addon_dir/agent.exp
+        openam_libs="-Wl,-exported_symbols_list,$openam_exports -lpthread -ldl"
+        ;;
+    SunOS:*)
+        openam_exports=$ngx_addon_dir/agent.map
+        openam_libs="-Wl,-M,$openam_exports -pthread -lsocket -lnsl -ldl -lrt -lsendfile -lresolv -lsec -lm"
+        ;;
+    *)
+        echo "$0: error: the OpenAM nginx module supports Linux, macOS and Solaris" >&2
+        exit 1
+        ;;
+esac
+
+ngx_module_type=HTTP
+ngx_module_name=ngx_http_openam_module
+ngx_module_srcs="$ngx_addon_dir/agent.c"
+ngx_module_incs="$openam_root/source $openam_root/pcre2 $openam_root/llhttp"
+ngx_module_deps="$openam_core $openam_exports"
+ngx_module_libs="$openam_core $openam_libs"
+. auto/module

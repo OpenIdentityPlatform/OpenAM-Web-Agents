@@ -24,6 +24,8 @@ import re
 import subprocess
 import sys
 
+from nginx_sources import VERSION as NGINX_VERSION_FORMAT
+
 
 def output(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -83,10 +85,14 @@ def prepare(release, development):
         print(f"sha={sha}", file=outputs)
 
 
-def expected_assets(release):
-    platforms = ("Linux", "Linux_64bit", "Linux_arm64", "Darwin_64bit", "Darwin_arm64",
-                 "SunOS_X86", "SunOS_X86_64bit", "WINNT", "WINNT_64bit", "WINNT_arm64")
+def expected_assets(release, nginx_version):
+    if not NGINX_VERSION_FORMAT.fullmatch(nginx_version):
+        raise ValueError(f"Missing or invalid nginx version from Build: {nginx_version!r}")
+    unix_platforms = ("Linux", "Linux_64bit", "Linux_arm64", "Darwin_64bit", "Darwin_arm64",
+                      "SunOS_X86", "SunOS_X86_64bit")
+    platforms = unix_platforms + ("WINNT", "WINNT_64bit", "WINNT_arm64")
     packages = [f"Apache_v{apache}_{platform}" for apache in (22, 24) for platform in platforms]
+    packages.extend(f"NGINX_{nginx_version}_{platform}" for platform in unix_platforms)
     packages.extend(("IIS_WINNT", "Varnish_v3_Linux_64bit", "Varnish_v4_Linux_64bit"))
     return {f"{package}_{release}.zip" for package in packages}
 
@@ -96,9 +102,12 @@ def uploaded_digests(info):
             for asset in info["assets"]}
 
 
-def publish(release):
+def publish(release, nginx_version):
     assets = sorted(Path("artifacts").glob("*.zip"))
-    expected = expected_assets(release)
+    try:
+        expected = expected_assets(release, nginx_version)
+    except ValueError as error:
+        sys.exit(str(error))
     names = {path.name for path in assets}
     if names != expected:
         sys.exit(f"Missing ZIPs: {sorted(expected - names)}. Unexpected ZIPs: {sorted(names - expected)}")
@@ -160,7 +169,7 @@ if __name__ == "__main__":
     if command == "prepare":
         prepare(release, development)
     elif command == "publish":
-        publish(release)
+        publish(release, os.environ.get("NGINX_VERSION", ""))
     elif command == "develop":
         develop(release, development)
     else:

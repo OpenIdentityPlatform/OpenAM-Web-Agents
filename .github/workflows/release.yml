@@ -58,6 +58,9 @@ jobs:
 
   build:
     needs: prepare
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/build.yml
     with:
       ref: ${{ needs.prepare.outputs.sha }}
@@ -66,7 +69,7 @@ jobs:
   # (five days from upload). Rebuilding can change ZIP timestamps and SHA-256 digests.
   # If the artifacts expired after GitHub published the release, check the tag against
   # the commit used by the build jobs. Run `gh release view <tag> --json isDraft,assets`
-  # and verify that the release is public and contains exactly the 23 ZIPs listed by
+  # and verify that the release is public and contains exactly the 30 ZIPs listed by
   # expected_assets() in ci/release.py, all in the uploaded state. Download them with
   # `gh release download <tag> --pattern '*.zip'` and compare each SHA-256 to its digest.
   publish:
@@ -87,6 +90,7 @@ jobs:
           skip-decompress: true
       - name: Publish the verified distribution ZIPs
         env:
+          NGINX_VERSION: ${{ needs.build.outputs.nginx-version }}
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: python3 ci/release.py publish

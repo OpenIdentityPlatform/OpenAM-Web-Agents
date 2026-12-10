@@ -61,7 +61,7 @@ def certificates():
                            "-extfile", "server.ext", "-out", "server.pem"])
 
 
-def request(port, apache):
+def request(port, process):
     deadline = time.monotonic() + 15
     with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as client:
         while True:
@@ -69,7 +69,7 @@ def request(port, apache):
                 client.connect()
                 break
             except ConnectionRefusedError:
-                if apache.poll() is not None or time.monotonic() >= deadline:
+                if process.poll() is not None or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.1)
         client.request("GET", "/probe.txt")
@@ -86,6 +86,48 @@ def openssl_libraries(pid):
     maps = Path("/proc/%d/maps" % pid).read_text()
     return {Path(line.split()[-1]).resolve() for line in maps.splitlines()
             if "/libssl.so" in line or "/libcrypto.so" in line}
+
+
+def server_command(args, root, port):
+    if args.nginx:
+        (root / "logs").mkdir()
+        (root / "nginx.conf").write_text("""
+daemon off;
+master_process off;
+load_module "{package}/lib/openam_ngx_auth_module.so";
+error_log "{root}/server.log";
+pid "{root}/nginx.pid";
+events {{}}
+http {{
+    openam_agent_instance {agent_id};
+    access_log off;
+    server {{
+        listen 127.0.0.1:{port};
+        root "{root}";
+        openam_agent on;
+        openam_agent_configuration "{root}/agent.conf";
+    }}
+}}
+""".format(root=root, port=port, package=args.package, agent_id=os.getpid()))
+        return [str(args.nginx), "-p", str(root) + "/", "-c", str(root / "nginx.conf")]
+
+    (root / "httpd.conf").write_text("""
+ServerRoot "{root}"
+ServerName 127.0.0.1
+Listen 127.0.0.1:{port}
+PidFile "{root}/httpd.pid"
+{modules}
+LoadModule amagent_module "{package}/lib/mod_openam.so"
+<IfModule mime_module>
+    TypesConfig /dev/null
+</IfModule>
+ErrorLog "{root}/server.log"
+DocumentRoot "{root}"
+AmAgent On
+AmAgentId {agent_id}
+AmAgentConf "{root}/agent.conf"
+""".format(root=root, port=port, package=args.package, modules=args.modules, agent_id=os.getpid()))
+    return [str(args.httpd), "-X", "-f", str(root / "httpd.conf")]
 
 
 def check(args, server, ca, cipher="", tls_options="", expected_protocol=None):
@@ -118,39 +160,25 @@ com.sun.identity.agents.config.notenforced.url[0] = http://127.0.0.1:{port}/prob
 org.forgerock.agents.config.keepalive.disable = true
 """.format(openam=server.server_port, password=server.password, root=root,
            work=work, ca=ca, port=port, cipher=cipher, tls_options=tls_options))
-    (root / "httpd.conf").write_text("""
-ServerRoot "{root}"
-ServerName 127.0.0.1
-Listen 127.0.0.1:{port}
-PidFile "{root}/httpd.pid"
-{modules}
-LoadModule amagent_module "{package}/lib/mod_openam.so"
-<IfModule mime_module>
-    TypesConfig /dev/null
-</IfModule>
-ErrorLog "{root}/apache.log"
-DocumentRoot "{root}"
-AmAgent On
-AmAgentId {agent_id}
-AmAgentConf "{root}/agent.conf"
-""".format(root=root, port=port, package=args.package, modules=args.modules, agent_id=os.getpid()))
     env = dict(os.environ, AM_MAX_SESSION_CACHE_SIZE=str(64 << 20),
                AM_MAX_SHARED_POOL_SIZE=str(128 << 20))
     if args.hide_openssl3:
         env.pop("DYLD_LIBRARY_PATH", None)
         env.pop("DYLD_FALLBACK_LIBRARY_PATH", None)
-    with (root / "apache.log").open("ab") as stream:
-        apache = subprocess.Popen([str(args.httpd), "-X", "-f", str(root / "httpd.conf")],
-                                  stderr=stream, env=env)
+    with (root / "server.log").open("ab") as stream:
+        process = subprocess.Popen(server_command(args, root, port), stderr=stream, env=env)
         try:
-            status, body = request(port, apache)
-            libraries = openssl_libraries(apache.pid)
+            status, body = request(port, process)
+            libraries = openssl_libraries(process.pid)
         except Exception:
-            print((root / "apache.log").read_text(), flush=True)
+            print((root / "server.log").read_text(), flush=True)
             raise
         finally:
-            apache.terminate()
-            apache.wait(timeout=15)
+            if args.nginx:
+                process.send_signal(signal.SIGQUIT)
+            else:
+                process.terminate()
+            process.wait(timeout=15)
     debug_file = root / "debug.log"
     debug = debug_file.read_text() if debug_file.exists() else ""
     if ca == "trusted":
@@ -195,15 +223,22 @@ def main():
     parser.add_argument("package", type=Path)
     parser.add_argument("abi", choices=["1.1", "1.0.2", "3", "4"])
     parser.add_argument("--expect-tls13", action="store_true", help="Check TLS 1.3 negotiation and opt-out")
-    parser.add_argument("--httpd", type=Path, default=Path("/usr/sbin/apache2"))
+    servers = parser.add_mutually_exclusive_group()
+    servers.add_argument("--httpd", type=Path, default=Path("/usr/sbin/apache2"))
+    servers.add_argument("--nginx", type=Path, help="nginx built for the packaged module")
     parser.add_argument("--modules-dir", type=Path, default=Path("/usr/lib/apache2/modules"),
                         help="Directory containing the distribution's Apache modules")
     parser.add_argument("--openssl-lib-dir", type=Path, help="Directory containing the expected runtime libraries")
     parser.add_argument("--hide-openssl3", type=Path,
-                        help="Temporarily hide the Homebrew OpenSSL 3 opt symlink from Apache")
+                        help="Temporarily hide the Homebrew OpenSSL 3 opt symlink from the server")
     args = parser.parse_args()
     args.package = args.package.resolve()
-    args.httpd = args.httpd.resolve()
+    if args.nginx:
+        if not args.nginx.is_file():
+            parser.error("--nginx must point to a file: {}".format(args.nginx))
+        args.nginx = args.nginx.resolve()
+    else:
+        args.httpd = args.httpd.resolve()
     if args.hide_openssl3:
         args.hide_openssl3 = args.hide_openssl3.absolute()
         if sys.platform != "darwin" or args.abi != "4" or not args.hide_openssl3.is_symlink():
@@ -217,7 +252,8 @@ def main():
             lib_dir = Path(prefix) / "lib"
         suffix = "." + args.abi + ".dylib"
     else:
-        args.modules = "\n".join('<IfModule !{0}_module>\nLoadModule {0}_module "{1}/mod_{0}.so"\n</IfModule>'
+        if not args.nginx:
+            args.modules = "\n".join('<IfModule !{0}_module>\nLoadModule {0}_module "{1}/mod_{0}.so"\n</IfModule>'
                                  .format(name, args.modules_dir.resolve()) for name in ("mpm_prefork", "unixd", "authz_core"))
         lib_dir = args.openssl_lib_dir or Path("/usr/lib") / sysconfig.get_config_var("MULTIARCH")
         suffix = ".so." + args.abi

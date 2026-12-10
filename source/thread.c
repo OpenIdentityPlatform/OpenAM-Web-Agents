@@ -439,6 +439,18 @@ int am_worker_dispatch(void (*worker_f)(void *), void *arg) {
 
 #ifndef _WIN32
 
+/* Called after the container stops its timers and request producers. */
+void am_worker_pool_drain(void) {
+    struct am_threadpool *pool = worker_pool;
+    if (pool == NULL) return;
+    pthread_mutex_lock(&pool->lock);
+    while (pool->num_threads && (pool->head || pool->active)) {
+        pool->flag |= AM_THREADPOOL_WAIT;
+        pthread_cond_wait(&pool->wait, &pool->lock);
+    }
+    pthread_mutex_unlock(&pool->lock);
+}
+
 static void worker_pool_shutdown(struct am_threadpool **threadpool) {
     struct am_threadpool_active *active;
     struct am_threadpool_work *work;
