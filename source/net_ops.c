@@ -170,12 +170,24 @@ static void create_cookie_header(am_net_t *conn, const char *token) {
     }
 }
 
+static am_bool_t contains_exception_tag(const char *data) {
+    const char prefix[] = "<Exception";
+
+    while ((data = strstr(data, prefix)) != NULL) {
+        data += sizeof (prefix) - 1;
+        if (*data != '\0' && strchr(" \t\r\n/>", *data) != NULL) {
+            return AM_TRUE;
+        }
+    }
+    return AM_FALSE;
+}
+
 static int parse_exception(const char *data, const char *apptoken, const char *usertoken) {
     int status = AM_ERROR;
     if (ISINVALID(data)) {
         return status;
     }
-    if (strstr(data, "<Exception>") == NULL) {
+    if (!contains_exception_tag(data)) {
         return AM_SUCCESS;
     }
     if (strstr(data, "Session was not obtained") != NULL) {
@@ -623,7 +635,7 @@ static int send_session_request(am_net_t *conn, char **token, const char *user_t
     }
 
     if (status == AM_SUCCESS && conn->http_status == 200 && ISVALID(req_data->data)) {
-        if (strstr(req_data->data, "<Exception>") != NULL) {
+        if (contains_exception_tag(req_data->data)) {
             char *temp = strdup(req_data->data);
             if (temp != NULL) {
                 /* we should care about the Exception in Session part only */

@@ -29,6 +29,17 @@ import threading
 import xml.etree.ElementTree as ET
 
 
+LOGOUT_COMPLETED = (
+    '<AuthContext version="1.0"><Response authIdentifier="fixture-session">'
+    '<LoginStatus status="completed"/></Response></AuthContext>'
+)
+
+
+def response_set(service, request_id, content):
+    return ('<ResponseSet vers="1.0" svcid="%s" reqid="%s"><Response><![CDATA[%s]]>'
+            '</Response></ResponseSet>' % (service, request_id, content)).encode("ascii")
+
+
 def login_exchange(password):
     auth = "AuthContext/Request[@authIdentifier='fixture-context']"
     callbacks = auth + "/SubmitRequirements/Callbacks"
@@ -45,7 +56,7 @@ def login_exchange(password):
         ("Policy", [policy + "/RemovePolicyListener", policy + "/AddPolicyListener"],
          '<PolicyService><PolicyResponse/></PolicyService>'),
         ("auth", ["AuthContext/Request[@authIdentifier='fixture-session']/Logout"],
-         '<AuthContext><Response><LogoutStatus status="success"/></Response></AuthContext>'),
+         LOGOUT_COMPLETED),
     ]
 
 
@@ -102,7 +113,12 @@ class OpenAMHandler(BaseHTTPRequestHandler):
         elif outcome in ("complete", "close-delimited", "unavailable", "forbidden", "logout-exception"):
             body = b"<Response/>"
             if outcome == "logout-exception":
-                body = b"<Response><Exception>Logout rejected</Exception></Response>"
+                body = response_set("auth", "0",
+                                    '<AuthContext version="1.0"><Response authIdentifier="fixture-session">'
+                                    '<Exception message="Logout rejected" errorCode="fixture-error"></Exception>'
+                                    '</Response></AuthContext>')
+            elif outcome == "complete" and self.path.endswith("/authservice"):
+                body = response_set("auth", "0", LOGOUT_COMPLETED)
             self.send_response({"unavailable": 503, "forbidden": 403}.get(outcome, 200))
             if outcome != "close-delimited":
                 self.send_header("Content-Length", str(len(body)))
@@ -162,8 +178,7 @@ class OpenAMHandler(BaseHTTPRequestHandler):
             return
 
         server.step += 1
-        body = ('<ResponseSet vers="1.0" svcid="%s" reqid="%s"><Response><![CDATA[%s]]>'
-                '</Response></ResponseSet>' % (service, packet.get("reqid"), response)).encode("ascii")
+        body = response_set(service, packet.get("reqid"), response)
         if service == "Session":
             self.send_chunked_after_continue(body)
             return

@@ -182,6 +182,7 @@ com.sun.identity.agents.config.polling.interval = 10
 com.sun.identity.agents.config.sso.cache.polling.interval = 10
 com.sun.identity.agents.config.policy.cache.polling.interval = 10
 com.sun.identity.agents.config.postdata.preserve.enable = true
+com.sun.identity.agents.config.postcache.entry.lifetime = 1
 org.forgerock.agents.config.postdata.preserve.dir = {root}/post
 org.forgerock.agents.config.keepalive.disable = true
 """)
